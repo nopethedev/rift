@@ -81,9 +81,19 @@ resolveHostUrl(link)  → the same capture, adapters, proxy and retries as a pas
 - Link: `GET /l?key=<key>` returns `{ link, host_id, host }`; `link` is the real host page (`https://voe.sx/e/…`).
 - Base URL: `WEB_DL_SOURCE_URL`, default `https://primesrc.me/api/v1`. Nothing else is hardcoded.
 - The API sits behind Cloudflare: a plain request gets `403`, `cf-mitigated: challenge` and `<title>Just a moment...</title>`.
-  The lookup therefore runs inside one Camoufox session: open the origin, pass the challenge, then ask for the JSON with the
-  page's own cookies. The clearance is kept in memory for the next request to the same origin, and the Primewire site
-  itself is never scraped.
+  Every request therefore tries three strategies in order, and the first JSON answer wins:
+  1. **same context** — the browser that passed the challenge loads the origin root and fetches the URL in that page
+     (`credentials: "include"`, `mode: "same-origin"`, referrer set).
+  2. **clearance + plain HTTP** — the browser's cookies (`cf_clearance`, `__cf_bm`, session) and user agent are used for a
+     plain Node request with `Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode: cors`, `Sec-Fetch-Dest: empty`, `Referer`,
+     `Origin`, `Accept: application/json`. One request, no browser: `fetchWithClearance` in `sources/http.ts`.
+  3. **navigate** — the tab loads the URL itself and the rendered body is read, with the usual challenge retry.
+  If all three fail, the last body, the headers and the strategy log are written to
+  `perf/webdl-<timestamp>/l-failure.{html,headers.txt}` and the error says one line: `source-challenge`. A challenge page is
+  never parsed as JSON and never returned as an empty server list.
+- The clearance is cached per origin for the process. Once strategy 2 worked, later requests on that origin skip the
+  browser entirely (`cached-clearance`).
+- The Primewire site itself is never scraped: only these two JSON endpoints.
 - Server names map to adapters in `hosts/index.ts` (`Voe` → voe, `Filemoon` → vidhide, `Dood` → dood). A name with no
   adapter (`Streamplay`, `Luluvdoo`) is listed as unsupported and skipped; the other servers stay usable.
 - `host` picks one server and resolves it right away. Without `host`, the action only lists the servers so the UI can show
@@ -319,9 +329,13 @@ WEB_DL_PROXY_VOE=http://user:pass@host:port npx tsx scripts/webdl-resolve.ts htt
   import, delete). Torrent rows go to the torrent manager as before.
 - `Download` rows use `infoHash = "web:" + sha1(streamUrl)` (the column is unique and non-null) and
   `magnet = "webdl:<pageUrl>"`, so a paused job can be resolved again.
-- The wizard (`src/app/admin/media/new/wizard.tsx`) has a fourth source, "From a video host": page URL, optional TV
-  season/episode, resolve card with variants and notes, then start. It uses the same TMDB search step as the other
-  sources.
+- The wizard (`src/app/admin/media/new/wizard.tsx`) has two host sources:
+  - **From a video host**: page URL, optional TV season/episode, resolve card with variants and notes, then start.
+  - **From an ID**: movie/TV toggle, TMDB id (filled from the picked title), IMDb id, season/episode for TV. It calls
+    `from-id` without `host`, shows one row per server (name, adapter, quality, size, file name) and a Download button per
+    row. A click calls `from-id` again with `host` and then `start`. A challenge answer shows its own amber note instead of
+    a generic error. Nothing in the browser talks to the source API directly.
+  Both use the same TMDB search step as the other sources.
 - Every route goes through `route("admin", …)`, so only an admin can use it.
 
 ## Verification
@@ -419,25 +433,36 @@ Through the Camoufox session the same URL came back as JSON: **10 servers** for 
 Luluvdoo, Dood, …), with keys, sizes and file names. So: the challenge pass, the in-page request and the parsing work
 against the real API.
 
-The link step did **not** pass. `GET /l?key=…` answered `403` with the same “Just a moment…” page on every try, both as a
-navigation from the cleared session and as an in-page fetch, with the session clearance restored and with the challenge
-waited on and clicked (three attempts, one per fresh context). The provider reports it as:
+The link step did **not** pass, and now it is measured instead of guessed. With a fresh key from a fresh `/s` call
+(`IJR_u`), all three strategies were tried in order:
 
 ```
-error: source-challenge  source link: the source answered with a challenge page (HTTP 403), not JSON.
-The browser session did not pass Cloudflare.
+strategy 1 (same context) failed:           HTTP 403, Cloudflare challenge page
+strategy 2 (clearance + plain HTTP) failed: HTTP 403, Cloudflare challenge page
+strategy 3 (navigate) failed:               HTTP 403, Cloudflare challenge page
+error: source-challenge  The source blocked the request: every strategy got a Cloudflare challenge instead of JSON
+(strategy 1: HTTP 403, Cloudflare challenge page; strategy 2: HTTP 403, Cloudflare challenge page;
+strategy 3: HTTP 403, Cloudflare challenge page).
+The last answer and the log are in perf/webdl-2026-12-11T14-33-27/l-failure.html.
 ```
 
-So `{action:"from-id"}` without `host` works live; with `host` it lists the servers and then stops at the link step. The
-full “title id → host page → manifest” chain is therefore **not proven**. It needs either a solved `cf_clearance` for
-`/api/v1/l` (a cookie import, not built) or a residential proxy. This is written down so nobody reads the search working
-as the whole feature working.
+What the saved page shows: Cloudflare's **managed challenge** (`challenge-platform` script, `cf_chl_*`), not a turnstile
+with a checkbox. A longer run (one navigation, 90 s, four challenge rounds, 8 s poll each) still found no turnstile frame,
+so there is nothing to click. The same key worked for `/s` seconds earlier, in the same browser build, from the same IP.
 
-**Tests.** `npx vitest run src/server/webdl` → 4 files, 59 tests passed (page-URL-only cases, the Dood `/d/` code, the dead
-domain fallback, the redirect chain, Mixdrop/Vidhide, and the PrimeSrc fixtures: movie, episode, adapter by name, unknown
-server skipped, challenge HTML). `npx tsc --noEmit` is clean and `npm run build` exits 0. The full suite `npm test` → 31
-files passed, 2 skipped, 329 tests passed, 8 skipped (with FFmpeg on `PATH`; without it the music tests that spawn FFmpeg
-fail, as before this change).
+So `{action:"from-id"}` without `host` works live; with `host` it lists the servers and stops at the link step. The full
+“title id → host page → manifest” chain is **not proven**. It needs a solved `cf_clearance` for `/api/v1/l` from a real
+browser (a cookie import, not built), a residential proxy, or a change on the source side.
+
+**Tests.** `npx vitest run src/server/webdl` → 5 files, 65 tests passed (page-URL-only cases, the Dood `/d/` code, the dead
+domain fallback, the redirect chain, Mixdrop/Vidhide, the PrimeSrc fixtures: movie, episode, adapter by name, unknown
+server skipped, challenge HTML, and one case per strategy: same-context JSON, same-context challenge → plain HTTP JSON,
+navigate, all three blocked, cached clearance, and “a challenge is never turned into JSON”). `npx tsc --noEmit` is clean
+and `npm run build` exits 0. The full suite `npm test` → 32 files passed, 2 skipped, 335 tests passed, 8 skipped (with
+FFmpeg on `PATH`; without it the music tests that spawn FFmpeg fail, as before this change).
+
+**The “From an ID” screen was not opened in a browser.** The route behind it is the same one used by the live tests above,
+and the component compiles, but nobody has clicked through it: the server here needs a setup and an admin session.
 
 **CI job not run.** There is no GitHub Actions runner here. The `webdl` job in `.github/workflows/docker.yml` was only
 checked by parsing the YAML (jobs `test`, `build`, `publish`, `webdl`; `needs: test`, `timeout-minutes: 90`, builds
