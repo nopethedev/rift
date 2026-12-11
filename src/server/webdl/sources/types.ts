@@ -50,7 +50,7 @@ export interface SourceProvider {
   label: string;
   /** Base URL from `WEB_DL_SOURCE_URL` (read at call time, never baked in). */
   baseUrl(): string;
-  lookup(query: SourceQuery, opts?: { fetchJson?: JsonFetch }): Promise<SourceServer[]>;
+  lookup(query: SourceQuery, opts?: { fetchJson?: JsonFetch; store?: import("../cache").CacheStore }): Promise<SourceServer[]>;
   link(key: string, opts?: { fetchJson?: JsonFetch }): Promise<SourceLink>;
 }
 

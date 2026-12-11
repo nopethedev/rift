@@ -19,6 +19,9 @@ export async function bootServices() {
     startMusicWatcher();
     const { resumeAiSubtitles } = await import("./subtitle-ai");
     await resumeAiSubtitles().catch(() => {});
+    // Cache rows that expired while the process was down are removed now, and the row cap is enforced.
+    const { sweepCache } = await import("./webdl/cache");
+    await sweepCache().catch((e) => console.error("[webdl] cache sweep failed:", e));
     // Host downloads that were mid-flight when the process stopped continue from their segment files.
     const { resumeHostDownloads } = await import("./webdl/manager");
     await resumeHostDownloads().catch((e) => console.error("[webdl] resume scan failed:", e));

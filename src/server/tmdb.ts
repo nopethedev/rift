@@ -1,6 +1,7 @@
 import "server-only";
 import { env } from "./config";
 import { getSettings } from "./settings";
+import { cachedLookup, defaultStore, keys } from "./webdl/cache";
 
 export class TmdbError extends Error {
   constructor(message: string, public status = 500) { super(message); }
@@ -40,8 +41,21 @@ export const searchMovie = (query: string, year?: number) =>
   tmdb("/search/movie", { query, year, include_adult: "false" });
 export const searchTv = (query: string, year?: number) =>
   tmdb("/search/tv", { query, first_air_date_year: year, include_adult: "false" });
-export const getMovie = (id: number) => tmdb(`/movie/${id}`, { append_to_response: "videos,credits,release_dates" });
-export const getTv = (id: number) => tmdb(`/tv/${id}`, { append_to_response: "videos,credits,content_ratings" });
+/** Title lookups are kept for 7 days (WEB_DL_TMDB_TTL_MS); a failed lookup is never stored. */
+const titleLookup = <T>(type: "movie" | "tv", id: number, produce: () => Promise<T>, store?: Parameters<typeof cachedLookup>[0]["store"]) =>
+  cachedLookup<T>({
+    kind: "tmdb",
+    key: keys.tmdb(type, id),
+    name: "tmdb",
+    store: store ?? defaultStore(),
+    keep: (v) => !!v,
+    produce,
+  });
+
+export const getMovie = (id: number, store?: Parameters<typeof cachedLookup>[0]["store"]) =>
+  titleLookup("movie", id, () => tmdb(`/movie/${id}`, { append_to_response: "videos,credits,release_dates" }), store);
+export const getTv = (id: number, store?: Parameters<typeof cachedLookup>[0]["store"]) =>
+  titleLookup("tv", id, () => tmdb(`/tv/${id}`, { append_to_response: "videos,credits,content_ratings" }), store);
 export const getSeason = (tvId: number, season: number) => tmdb(`/tv/${tvId}/season/${season}`);
 export const getRecommendations = (type: "movie" | "tv", id: number) => tmdb(`/${type}/${id}/recommendations`);
 

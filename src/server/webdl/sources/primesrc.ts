@@ -12,6 +12,7 @@
  */
 import { WebdlError } from "../types";
 import { fetchSourceJson } from "./session";
+import { cachedLookup, defaultStore, keys } from "../cache";
 import { parseProviderJson, type JsonFetch, type SourceProvider, type SourceQuery, type SourceLink, type SourceServer } from "./types";
 
 export const DEFAULT_SOURCE_URL = "https://primesrc.me/api/v1";
@@ -56,24 +57,35 @@ export const primesrcProvider: SourceProvider = {
   async lookup(query, opts = {}) {
     const fetchJson = opts.fetchJson ?? fetchSourceJson;
     const url = primesrcSearchUrl(query);
-    const res = await fetchJson(url);
-    const data = parseProviderJson<{ servers?: RawServer[] }>(res, `source lookup (${query.type})`);
-    const raw = Array.isArray(data.servers) ? data.servers : [];
-    const servers: SourceServer[] = [];
-    for (const s of raw) {
-      const name = text(s.name);
-      const key = text(s.key);
-      // A row without a name or a key cannot be resolved: skip it, keep the rest.
-      if (!name || !key) continue;
-      servers.push({
-        name,
-        key,
-        quality: text(s.quality),
-        fileName: text(s.file_name),
-        fileSize: text(s.file_size),
-      });
-    }
-    return servers;
+    const base = sourceBaseUrl();
+    return cachedLookup<SourceServer[]>({
+      kind: "source",
+      key: keys.source(query, base),
+      name: "source",
+      store: opts.store ?? defaultStore(),
+      // An empty server list is never kept: a source that was down must be asked again.
+      keep: (servers) => servers.length > 0,
+      produce: async () => {
+        const res = await fetchJson(url);
+        const data = parseProviderJson<{ servers?: RawServer[] }>(res, `source lookup (${query.type})`);
+        const raw = Array.isArray(data.servers) ? data.servers : [];
+        const servers: SourceServer[] = [];
+        for (const s of raw) {
+          const name = text(s.name);
+          const key = text(s.key);
+          // A row without a name or a key cannot be resolved: skip it, keep the rest.
+          if (!name || !key) continue;
+          servers.push({
+            name,
+            key,
+            quality: text(s.quality),
+            fileName: text(s.file_name),
+            fileSize: text(s.file_size),
+          });
+        }
+        return servers;
+      },
+    });
   },
 
   async link(key, opts = {}) {

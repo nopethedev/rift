@@ -6,6 +6,17 @@ import { findAdapter, adapterIds } from "./hosts";
 import { capturePage, type CaptureResult } from "./engine";
 import { fetchPlaylist, isLivePlaylist, isMasterPlaylist, isMediaPlaylist, parseMasterPlaylist, playlistDuration } from "./media";
 import { WebdlError, type HostAdapter, type ResolvedStream } from "./types";
+import {
+  fmtAge,
+  getEntry,
+  keys,
+  putEntry,
+  removeEntry,
+  ttlFor,
+  type CacheStore,
+  type CachedLink,
+} from "./cache";
+import { defaultStore } from "./cache";
 
 export interface ResolveOptions {
   timeoutMs?: number;
@@ -13,6 +24,8 @@ export interface ResolveOptions {
   fetchImpl?: typeof fetch;
   /** Tests / the CLI pass a fake capture. */
   capture?: (pageUrl: string, adapter: HostAdapter) => Promise<CaptureResult>;
+  /** Tests pass a memory store; production uses the WebCache table. */
+  store?: CacheStore;
 }
 
 export interface ResolveResult {
@@ -59,6 +72,28 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
     }
   }
 
+  const store = opts.store ?? defaultStore();
+  const linkKey = keys.link(pageUrl);
+  // A cached link means no browser at all. It is only served when the host still answers it and the size still matches.
+  const hit = await getEntry<CachedLink>(linkKey, store);
+  if (hit) {
+    const probe = await probeLink(hit.value.stream, opts.fetchImpl);
+    if (probe.dead) {
+      await removeEntry(linkKey, store);
+      console.log(`[webdl] host link cache hit (${fmtAge(hit.ageMs)}) but the host answered HTTP ${probe.status}: resolving`);
+    } else if (hit.value.total > 0 && probe.total !== null && probe.total !== hit.value.total) {
+      await removeEntry(linkKey, store);
+      console.log(
+        `[webdl] host link cache hit (${fmtAge(hit.ageMs)}) but the total changed (${hit.value.total} -> ${probe.total}): resolving`,
+      );
+    } else {
+      console.log(`[webdl] host link cache hit (${fmtAge(hit.ageMs)}): no browser started`);
+      return { stream: hit.value.stream as ResolvedStream, capture: cachedCapture(pageUrl, hit.value.stream) };
+    }
+  } else {
+    console.log("[webdl] host link cache miss: resolving");
+  }
+
   const capture = opts.capture
     ? await opts.capture(pageUrl, adapter)
     : await capturePage({
@@ -100,7 +135,52 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
   assertPublicUrl(stream.url);
   if (stream.kind === "hls" && stream.masterUrl) await expandHls(stream, opts.fetchImpl);
   if (stream.kind === "hls" && stream.durationSec === undefined) await readMediaPlaylist(stream, stream.url, opts.fetchImpl);
+  // Keep the link for the next five minutes. A live stream is never kept: its URL dies with the stream.
+  if (!stream.live) {
+    const total = await probeLink(stream, opts.fetchImpl);
+    await putEntry(linkKey, { stream, total: total.total ?? 0 } satisfies CachedLink, ttlFor("link"), store);
+  }
   return { stream, capture };
+}
+
+/**
+ * Ask the host for one byte: is the link still alive, and what total does it report? A 401/403/404/410 means the link is
+ * expired. A network error is not a death sentence: the caller keeps the cached link.
+ */
+async function probeLink(
+  stream: Pick<ResolvedStream, "url" | "headers">,
+  fetchImpl?: typeof fetch,
+): Promise<{ dead: boolean; status: number; total: number | null }> {
+  const doFetch = fetchImpl ?? fetch;
+  try {
+    const res = await doFetch(stream.url, {
+      headers: { ...stream.headers, Range: "bytes=0-0" },
+      redirect: "follow",
+      signal: AbortSignal.timeout(15_000),
+    });
+    const range = /\/(\d+)\s*$/.exec(res.headers.get("content-range") ?? "");
+    const length = Number(res.headers.get("content-length") ?? "");
+    const total = range ? Number(range[1]) : Number.isFinite(length) && length > 0 ? length : null;
+    await res.body?.cancel().catch(() => {});
+    return { dead: [401, 403, 404, 410].includes(res.status), status: res.status, total };
+  } catch {
+    return { dead: false, status: 0, total: null };
+  }
+}
+
+/** A capture-shaped result for a cached link: nothing was opened, so it carries only what is known. */
+function cachedCapture(pageUrl: string, stream: ResolvedStream): CaptureResult {
+  return {
+    finalUrl: pageUrl,
+    title: "",
+    html: "",
+    requests: [],
+    userAgent: stream.headers["User-Agent"] ?? "",
+    cookies: stream.headers.Cookie ?? "",
+    challenge: "none",
+    log: ["cached host link: no browser started"],
+    json: [],
+  };
 }
 
 /** Verify the master playlist and replace `url` with the best variant. Never fails the whole resolution. */

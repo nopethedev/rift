@@ -113,6 +113,17 @@ model CacheEntry {
   @@index([storedAt])
 }
 
+// Answers the web downloader would otherwise pay a browser or a network call for: source server lists, resolved host
+// links, and TMDb title lookups. Each row carries its own expiry; a failed lookup is never stored.
+model WebCache {
+  key       String   @id
+  value     String
+  expiresAt DateTime
+  storedAt  DateTime @default(now())
+
+  @@index([expiresAt])
+}
+
 // A movie or a TV show in the library (local) — metadata cached from TMDB.
 model Title {
   id           String    @id @default(cuid())
