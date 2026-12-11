@@ -1,0 +1,209 @@
+/**
+ * Camoufox sidecar driver.
+ *
+ * Node spawns `scripts/camoufox/capture.py` with a JSON job on stdin. The script opens the page in Camoufox (patched
+ * Firefox with a realistic fingerprint and humanized input), waits for the challenge, clicks the turnstile when it is
+ * there, and streams one NDJSON line per event on stdout. We keep every media request with the headers needed to replay
+ * it. Nothing else in the app depends on Python: without the sidecar the rest of Rift builds and runs, and this module
+ * throws a clear "engine unavailable" error.
+ */
+import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import type { CapturedRequest } from "./types";
+import { WebdlError } from "./types";
+
+export interface CaptureOptions {
+  pageUrl: string;
+  host: string;
+  /** Overall budget for loading the page and catching the stream. */
+  timeoutMs?: number;
+  headless?: boolean;
+  /** Proxy URL for a residential IP, when the host blocks datacenter ranges. */
+  proxy?: string;
+  /** Extra button labels to click before the player starts. */
+  clickText?: string[];
+  /** How long to keep listening after load for a media request. */
+  settleMs?: number;
+}
+
+export interface CaptureResult {
+  finalUrl: string;
+  title: string;
+  html: string;
+  requests: CapturedRequest[];
+  userAgent: string;
+  cookies: string;
+  challenge: "none" | "solved" | "unsolved" | "unknown";
+  log: string[];
+}
+
+const DEFAULT_TIMEOUT = 90_000;
+
+export const camoufoxPython = () => process.env.CAMOUFOX_PYTHON || "python3";
+export const camoufoxScript = () => process.env.CAMOUFOX_SCRIPT || path.join(process.cwd(), "scripts", "camoufox", "capture.py");
+
+/** Run one capture. Rejects with WebdlError when the sidecar is missing or the browser could not start. */
+export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> {
+  const fixture = process.env.WEB_DL_FIXTURE;
+  if (fixture) return readFixture(fixture);
+
+  if (process.env.WEB_DL_ENGINE === "off") {
+    throw new WebdlError("The browser engine is turned off (WEB_DL_ENGINE=off).", 503, "engine-off");
+  }
+
+  const timeoutMs = opts.timeoutMs ?? (Number(process.env.WEB_DL_TIMEOUT_MS) || DEFAULT_TIMEOUT);
+  const job = {
+    url: opts.pageUrl,
+    host: opts.host,
+    timeoutMs,
+    headless: opts.headless ?? process.env.WEB_DL_HEADLESS !== "false",
+    proxy: opts.proxy ?? process.env.WEB_DL_PROXY ?? null,
+    clickText: opts.clickText ?? [],
+    settleMs: opts.settleMs ?? 5000,
+    humanize: process.env.WEB_DL_HUMANIZE !== "false",
+    locale: process.env.WEB_DL_LOCALE || "en-US",
+  };
+
+  const child = spawn(camoufoxPython(), [camoufoxScript()], { stdio: ["pipe", "pipe", "pipe"] });
+  const requests: CapturedRequest[] = [];
+  const log: string[] = [];
+  let html = "";
+  let finalUrl = opts.pageUrl;
+  let title = "";
+  let userAgent = "";
+  let cookies = "";
+  let challenge: CaptureResult["challenge"] = "unknown";
+  let stderr = "";
+  let failure: string | null = null;
+
+  const killTimer = setTimeout(() => {
+    failure = failure ?? `the browser did not finish within ${Math.round(timeoutMs / 1000)} s`;
+    child.kill("SIGKILL");
+  }, timeoutMs + 15_000);
+
+  await new Promise<void>((resolve, reject) => {
+    const onFail = (e: NodeJS.ErrnoException) => {
+      clearTimeout(killTimer);
+      reject(
+        e.code === "ENOENT"
+          ? new WebdlError(
+              `The Camoufox sidecar is not installed (tried "${camoufoxPython()} ${camoufoxScript()}"). See docs/DOWNLOADER.md; everything else in Rift works without it.`,
+              503,
+              "engine-unavailable",
+            )
+          : e,
+      );
+    };
+    child.once("error", onFail);
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify(job));
+
+    let buffer = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString("utf8");
+      for (;;) {
+        const nl = buffer.indexOf("\n");
+        if (nl < 0) break;
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        let ev: Record<string, unknown>;
+        try {
+          ev = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        switch (ev.type) {
+          case "log":
+            log.push(String(ev.message));
+            break;
+          case "challenge":
+            challenge = (ev.state as CaptureResult["challenge"]) ?? "unknown";
+            log.push(`challenge: ${challenge}`);
+            break;
+          case "request":
+            requests.push({
+              url: String(ev.url),
+              method: String(ev.method ?? "GET"),
+              status: Number(ev.status ?? 0),
+              resourceType: ev.resourceType ? String(ev.resourceType) : undefined,
+              requestHeaders: (ev.requestHeaders as Record<string, string>) ?? {},
+              responseHeaders: (ev.responseHeaders as Record<string, string>) ?? undefined,
+              body: ev.body ? String(ev.body) : undefined,
+              at: Number(ev.at ?? 0),
+            });
+            break;
+          case "page":
+            html = String(ev.html ?? "");
+            title = String(ev.title ?? "");
+            finalUrl = String(ev.finalUrl ?? finalUrl);
+            userAgent = String(ev.userAgent ?? "");
+            challenge = (ev.challenge as CaptureResult["challenge"]) ?? challenge;
+            break;
+          case "cookies":
+            cookies = String(ev.value ?? "");
+            break;
+          case "error":
+            failure = String(ev.message ?? "unknown error");
+            break;
+          default:
+            break;
+        }
+      }
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString("utf8")).slice(-4000);
+    });
+    child.once("close", (code) => {
+      clearTimeout(killTimer);
+      if (code !== 0 && !requests.length && !html) {
+        const tail = stderr.trim().split("\n").slice(-4).join(" | ");
+        return reject(
+          new WebdlError(`Camoufox exited with code ${code}: ${failure ?? tail ?? "no output"}`, 502, "engine-failed"),
+        );
+      }
+      resolve();
+    });
+  });
+
+  if (!html && !requests.length) {
+    throw new WebdlError(`No page content came back (${failure ?? "empty capture"}).`, 502, "empty-capture");
+  }
+
+  return { finalUrl, title, html, requests, userAgent, cookies, challenge, log };
+}
+
+/** Read a saved capture (same shape capture.py emits) instead of driving a browser. Used by the CLI and live debugging. */
+async function readFixture(file: string): Promise<CaptureResult> {
+  const raw = JSON.parse(await readFile(path.resolve(file), "utf8")) as Partial<CaptureResult>;
+  return {
+    finalUrl: raw.finalUrl ?? "",
+    title: raw.title ?? "",
+    html: raw.html ?? "",
+    requests: raw.requests ?? [],
+    userAgent: raw.userAgent ?? "",
+    cookies: raw.cookies ?? "",
+    challenge: raw.challenge ?? "unknown",
+    log: raw.log ?? [`fixture: ${file}`],
+  };
+}
+
+/** Is the sidecar installed? (One short Python import check.) */
+export async function engineStatus(): Promise<{ available: boolean; detail: string }> {
+  if (process.env.WEB_DL_FIXTURE) return { available: true, detail: `fixture mode: ${process.env.WEB_DL_FIXTURE}` };
+  if (process.env.WEB_DL_ENGINE === "off") return { available: false, detail: "turned off with WEB_DL_ENGINE=off" };
+  return new Promise((resolve) => {
+    const child = spawn(camoufoxPython(), ["-c", "import camoufox; print(camoufox.__version__)"], { stdio: ["ignore", "pipe", "ignore"] });
+    let out = "";
+    child.stdout.on("data", (c: Buffer) => (out += c.toString()));
+    child.once("error", () => resolve({ available: false, detail: `python not found (${camoufoxPython()})` }));
+    child.once("close", (code) =>
+      resolve(
+        code === 0
+          ? { available: true, detail: `camoufox ${out.trim()}` }
+          : { available: false, detail: "the camoufox Python package is not installed" },
+      ),
+    );
+  });
+}
