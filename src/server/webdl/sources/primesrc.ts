@@ -91,7 +91,7 @@ export const primesrcProvider: SourceProvider = {
   async link(key, opts = {}) {
     const url = primesrcLinkUrl(key);
     // The browser page is the default: this endpoint answers a Node request with a Cloudflare 403.
-    const res: { status: number; body: string; cookies?: string; userAgent?: string } = opts.page
+    const res: { status: number; body: string; cookies?: string; userAgent?: string; clearance?: boolean } = opts.page
       ? await opts.page(url)
       : opts.fetchJson
         ? await opts.fetchJson(url)
@@ -107,6 +107,7 @@ export const primesrcProvider: SourceProvider = {
       hostId: typeof data.host_id === "number" ? data.host_id : null,
       cookies: res.cookies,
       userAgent: res.userAgent,
+      clearance: res.clearance,
     } satisfies SourceLink;
   },
 };

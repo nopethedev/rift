@@ -3,6 +3,7 @@
  * Pure-ish: the browser is injectable so the pipeline can be exercised with a saved capture.
  */
 import { findAdapter, adapterIds } from "./hosts";
+import { getClearance } from "./clearance";
 import { capturePage, type CaptureResult } from "./engine";
 import { fetchPlaylist, isLivePlaylist, isMasterPlaylist, isMediaPlaylist, parseMasterPlaylist, playlistDuration } from "./media";
 import { WebdlError, type HostAdapter, type ResolvedStream } from "./types";
@@ -96,6 +97,8 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
     console.log("[webdl] host link cache miss: resolving");
   }
 
+  // The saved cf_clearance pair (Settings or env) goes into the host page too: it saves the whole challenge round trip.
+  const clearance = opts.capture ? null : await getClearance();
   const capture = opts.capture
     ? await opts.capture(pageUrl, adapter)
     : await capturePage({
@@ -104,6 +107,8 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
         timeoutMs: opts.timeoutMs,
         clickText: adapter.clickText,
         settleMs: adapter.settleMs,
+        cookies: clearance?.cookie,
+        userAgent: clearance?.userAgent,
       });
 
   const stream = adapter.pick({

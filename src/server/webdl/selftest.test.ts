@@ -68,7 +68,7 @@ describe("test mode", () => {
     expect(view.running).toBe(true);
     await selfTestSettled();
     const final = selfTestView(0).run!;
-    expect(final.steps.map((s) => s.state)).toEqual(["pass", "pass", "pass", "pass", "pass"]);
+    expect(final.steps.map((s) => s.state)).toEqual(["pass", "pass", "pass", "pass", "pass", "pass"]);
     expect(final.outcome).toBe("passed");
     const source = final.steps[0];
     expect(source.detail).toContain("2 server(s): Streamtape, Unknownhost");
@@ -125,7 +125,8 @@ describe("test mode", () => {
     const final = selfTestView(0).run!;
     expect(final.outcome).toBe("failed");
     expect(final.error).toContain("None of the 2 servers resolved");
-    expect(final.error).toContain("Streamtape: The source blocked the request");
+    // Every row now says whether the saved clearance cookie was used, then the reason.
+    expect(final.error).toMatch(/Streamtape: (with|no) clearance · The source blocked the request/);
   });
 
   it("fails step 3 with one plain sentence when a challenge page blocks the host", async () => {

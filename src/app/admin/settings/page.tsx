@@ -13,6 +13,7 @@ type S = {
   onDemandMaxStreams: number; onDemandAccess: "admins" | "everyone"; streamSource: "torrent" | "web" | "both";
   opensubtitlesApiKey: string; opensubtitlesUsername: string; opensubtitlesPassword: string; subtitleLanguages: string[];
   whisperEnabled: boolean; whisperAuto: boolean; whisperModel: string; whisperLanguage: string; whisperTranslate: boolean; whisperAccess: "admins" | "everyone"; discordClientId: string;
+  webdlClearance: string; webdlClearanceUA: string; webdlClearanceSet?: boolean;
 };
 interface Resp { settings: S; ffmpeg: { ffmpeg: string | null; ffprobe: string | null; worker: { hwaccels: string[] } | null } }
 
@@ -45,6 +46,17 @@ export default function SettingsPage() {
       setOsTest({ ok: true, text: r.result.loggedIn ? `Connected${r.result.level ? ` (${r.result.level})` : ""}${r.result.remaining !== undefined ? ` · ${r.result.remaining} downloads left today` : ""}.` : "API key accepted. Add your username and password to download subtitles." });
     } catch (e) { setOsTest({ ok: false, text: (e as Error).message }); }
     setOsBusy(false);
+  }
+
+  async function clearClearance() {
+    if (!s) return;
+    setSaving(true); setMsg(null);
+    try {
+      const r = await api<{ settings: S }>("/api/admin/settings", { method: "PUT", body: { webdlClearance: "", webdlClearanceUA: "" } });
+      setS(r.settings);
+      setMsg({ ok: true, text: "Clearance cookie cleared. The browser must pass the challenge again." });
+    } catch (e) { setMsg({ ok: false, text: (e as Error).message }); }
+    setSaving(false);
   }
 
   async function save() {
@@ -218,6 +230,17 @@ export default function SettingsPage() {
         <Card className="space-y-4">
           <h2 className="font-semibold">Discord Rich Presence</h2>
           <Input label="Discord Application ID" value={s.discordClientId} onChange={(e) => set("discordClientId", e.target.value.replace(/\D/g, ""))} hint="Create an application at discord.com/developers, name it “Rift” (the name Discord shows after “Listening to”) and paste its Application ID here. Optional: upload an art asset called “rift” under Rich Presence. Then each profile can switch presence on under Account menu → Discord presence." />
+        </Card>
+
+        <Card className="space-y-4">
+          <h2 className="font-semibold">Video-host clearance (Cloudflare)</h2>
+          <p className="text-xs text-muted">Open the source site once in your own browser and pass the &ldquo;Just a moment...&rdquo; check. Then copy its <span className="text-white/80">cf_clearance</span> cookie and your browser&apos;s user agent here. Rift reuses the pair for the source link call and for the host pages, so it needs no proxy and no challenge from this server. The cookie expires after a while; when the site answers 401 or 403, Rift deletes it and falls back to the browser, and you paste a new one.</p>
+          <Input label="cf_clearance cookie" value={s.webdlClearance} onChange={(e) => set("webdlClearance", e.target.value)} hint="Name=value only, e.g. cf_clearance=abc123. Shown masked after saving; leave the masked value to keep it." />
+          <Input label="Browser user agent" value={s.webdlClearanceUA} onChange={(e) => set("webdlClearanceUA", e.target.value)} hint="From the same browser: navigator.userAgent. Cloudflare checks the pair together." />
+          <div className="flex items-center gap-3">
+            <Button variant="secondary" size="sm" onClick={clearClearance} disabled={!s.webdlClearanceSet && !s.webdlClearanceUA}>Clear cookie</Button>
+            <span className="text-xs text-muted">{s.webdlClearanceSet || s.webdlClearanceUA ? "A clearance pair is stored." : "No clearance pair stored."}</span>
+          </div>
         </Card>
 
         <Card className="space-y-4">

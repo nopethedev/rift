@@ -477,8 +477,21 @@ async def pump_frames(page, stop: asyncio.Event) -> None:
             pass
 
 
+def parse_cookie_header(value: str, domain: str) -> list[dict]:
+    """Cookie header -> Playwright cookie list for one origin. A value the site cannot use is simply skipped."""
+    cookies: list[dict] = []
+    for pair in str(value or "").split(";"):
+        if "=" in pair and domain:
+            name, val = pair.split("=", 1)
+            name, val = name.strip(), val.strip()
+            if name:
+                cookies.append({"name": name, "value": val, "domain": domain, "path": "/"})
+    return cookies
+
+
 async def run_attempt(
-    launch: dict, url: str, budget_s: float, settle_ms: int, click_text: list[str], rng: random.Random, frames: bool = False
+    launch: dict, url: str, budget_s: float, settle_ms: int, click_text: list[str], rng: random.Random,
+    frames: bool = False, cookie_header: str = "", user_agent: str = "",
 ) -> dict:
     """One fresh context: load, solve the challenge, wait for media. Returns data, never raises for a missing stream."""
     from camoufox.async_api import AsyncCamoufox
@@ -509,7 +522,11 @@ async def run_attempt(
         requests.append(info)
 
     async with AsyncCamoufox(**launch) as browser:
-        context = await browser.new_context()
+        context = await browser.new_context(**({"user_agent": user_agent} if user_agent else {}))
+        restored = parse_cookie_header(cookie_header, urlparse(url).hostname or "")
+        if restored:
+            await context.add_cookies(restored)
+            log(f"restored {len(restored)} cookie(s) from the saved clearance (user agent {'replayed' if user_agent else 'default'})")
         page = await context.new_page()
         page.on("response", lambda r: asyncio.create_task(handle_response(r)))
 
@@ -711,6 +728,7 @@ async def run_api_main(
     rng: random.Random,
     cookie_header: str = "",
     strategies: list[str] | None = None,
+    user_agent: str = "",
 ) -> int:
     """Source API mode: pass the challenge once, then run the JSON GETs inside that cleared page."""
     from camoufox.async_api import AsyncCamoufox
@@ -720,17 +738,11 @@ async def run_api_main(
         log(f"api attempt {n}/{attempts} ({int(budget_s)} s, fresh context)")
         try:
             async with AsyncCamoufox(**launch) as browser:
-                context = await browser.new_context()
-                if cookie_header:
-                    domain = urlparse(origin_url).hostname or ""
-                    cookies = []
-                    for pair in cookie_header.split(";"):
-                        if "=" in pair and domain:
-                            name, value = pair.split("=", 1)
-                            cookies.append({"name": name.strip(), "value": value.strip(), "domain": domain, "path": "/"})
-                    if cookies:
-                        await context.add_cookies(cookies)
-                        log(f"restored {len(cookies)} cookie(s) from the earlier session")
+                context = await browser.new_context(**({"user_agent": user_agent} if user_agent else {}))
+                cookies = parse_cookie_header(cookie_header, urlparse(origin_url).hostname or "")
+                if cookies:
+                    await context.add_cookies(cookies)
+                    log(f"restored {len(cookies)} cookie(s) from the saved clearance")
                 page = await context.new_page()
                 await page.goto(origin_url, wait_until="domcontentloaded", timeout=60_000)
                 log(f"api session on {page.url}")
@@ -820,6 +832,7 @@ async def main() -> int:
     humanize = bool(job.get("humanize", True))
     headless = bool(job.get("headless", True))
     cookie_header = str(job.get("cookies") or "")
+    user_agent = str(job.get("userAgent") or "")
     attempts = min(MAX_ATTEMPTS, max(1, int(job.get("attempts") or 3)))
     frames = bool(job.get("frames", False))
 
@@ -845,7 +858,7 @@ async def main() -> int:
     json_urls = [str(u) for u in (job.get("jsonUrls") or []) if u]
     if json_urls:
         strategies = [str(s) for s in (job.get("strategies") or ["same-context"]) if s]
-        return await run_api_main(launch, url, json_urls, timeout_ms, attempts, random.Random(), cookie_header, strategies)
+        return await run_api_main(launch, url, json_urls, timeout_ms, attempts, random.Random(), cookie_header, strategies, user_agent)
 
     # Every attempt needs its own slice of the Node-side budget.
     budget_s = max(20.0, (timeout_ms / 1000) / attempts)
@@ -855,7 +868,7 @@ async def main() -> int:
     for n in range(1, attempts + 1):
         log(f"attempt {n}/{attempts} ({int(budget_s)} s, fresh context)")
         try:
-            result = await run_attempt(launch, url, budget_s, settlement, click_text, rng, frames)
+            result = await run_attempt(launch, url, budget_s, settlement, click_text, rng, frames, cookie_header, user_agent)
         except Exception as e:  # noqa: BLE001
             reason = f"{type(e).__name__}: {e}"
             reasons.append(f"attempt {n}: {reason}")

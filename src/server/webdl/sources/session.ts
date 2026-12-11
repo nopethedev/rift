@@ -1,16 +1,20 @@
 /**
  * Ordered strategies for one source API request, and the per-process session that makes the second call cheap.
  *
- *   1. same-context      the browser that passed the challenge stays open; load the origin root, then fetch the URL in
- *                        that page with `credentials: "include"`, a referrer and `mode: "same-origin"`.
- *   2. clearance-http    export the cookies (cf_clearance, __cf_bm, …) and the browser user agent, then ask from Node as
- *                        a plain request with a full browser header set. Cheapest, and the one that usually works.
- *   3. navigate          load the URL in the tab itself and read the rendered JSON, with the challenge retry.
- *   4. persist           nothing worked: save the last body and headers to perf/webdl-<timestamp>/ and throw one clear error.
+ *   0. saved clearance  the `cf_clearance` pair the admin pasted in Settings (or WEB_DL_CLEARANCE) is restored in the
+ *                       browser context, with the user agent it was solved with. That is the cheapest way past
+ *                       "Just a moment..." and it needs no proxy. A 401/403 answer deletes the pair and falls through.
+ *   1. same-context     the browser that passed the challenge stays open; load the origin root, then fetch the URL in
+ *                       that page with `credentials: "include"`, a referrer and `mode: "same-origin"`.
+ *   2. clearance-http   export the cookies (cf_clearance, __cf_bm, …) and the browser user agent, then ask from Node as
+ *                       a plain request with a full browser header set. Cheapest, and the one that usually works.
+ *   3. navigate         load the URL in the tab itself and read the rendered JSON, with the challenge retry.
+ *   4. persist          nothing worked: save the last body and headers to perf/webdl-<timestamp>/ and throw one clear error.
  *
  * The first JSON answer wins. A challenge page is never parsed and never turned into an empty server list.
  */
 import { capturePage, type CaptureResult } from "../engine";
+import { clearanceRejected, getClearance, type Clearance } from "../clearance";
 import { WebdlError } from "../types";
 import { fetchWithClearance, persistSourceFailure } from "./http";
 import { isChallengeBody, type JsonResponse, type PageJson } from "./types";
@@ -19,12 +23,18 @@ export type StrategyName = "same-context" | "clearance-http" | "navigate" | "cac
 
 export interface SourceJson extends JsonResponse {
   strategy: StrategyName;
+  /** The saved `cf_clearance` pair was used for this answer. */
+  clearance?: boolean;
 }
 
 export interface SessionDeps {
-  capture: (opts: { url: string; origin: string; strategies: string[]; cookies?: string; timeoutMs?: number }) => Promise<CaptureResult>;
+  capture: (opts: { url: string; origin: string; strategies: string[]; cookies?: string; userAgent?: string; timeoutMs?: number }) => Promise<CaptureResult>;
   http: (url: string, cookies: string, ua: string) => Promise<JsonResponse>;
   persist: (info: { url: string; status: number; body: string; log: string[] }) => Promise<string>;
+  /** The saved pair (Settings or env); tests inject it. */
+  clearance?: () => Promise<Clearance | null>;
+  /** Delete the pair after a 401/403; tests inject it. */
+  clear?: (status: number, url: string) => Promise<unknown>;
 }
 
 interface Session {
@@ -59,6 +69,7 @@ const defaultCapture: SessionDeps["capture"] = (opts) =>
     json: [opts.url],
     strategies: opts.strategies,
     cookies: opts.cookies,
+    userAgent: opts.userAgent,
     timeoutMs: opts.timeoutMs ?? 45_000,
     attempts: 2,
   });
@@ -73,32 +84,63 @@ const remember = (origin: string, capture: CaptureResult): void => {
   });
 };
 
+const readClearance = (deps: { clearance?: SessionDeps["clearance"] }) => (deps.clearance ?? (() => getClearance()))();
+const dropClearance = (deps: { clear?: SessionDeps["clear"] }, status: number, url: string) =>
+  (deps.clear ?? ((s: number, u: string) => clearanceRejected(s, u)))(status, url);
+
 /**
  * A source API call that must happen inside a real page: open the URL itself (that is where Cloudflare asks for the
  * checkbox), clear the challenge, then read the answer from the document or ask for it again inside the page.
- * Cookies and UA come back so the caller can reuse them.
+ * Cookies and UA come back so the caller can reuse them. A saved clearance pair is restored first; a 401/403 answer
+ * deletes it and the normal challenge path runs once more without it.
  */
 export async function fetchJsonFromPage(
   url: string,
-  deps: { capture?: SessionDeps["capture"]; timeoutMs?: number } = {},
+  deps: { capture?: SessionDeps["capture"]; timeoutMs?: number; clearance?: SessionDeps["clearance"]; clear?: SessionDeps["clear"] } = {},
 ): Promise<PageJson> {
   const timeoutMs = deps.timeoutMs ?? (Number(process.env.WEB_DL_TIMEOUT_MS) || 90_000);
   const capture = deps.capture ?? defaultCapture;
   const origin = new URL(url).origin;
-  const cap = await capture({ url, origin, strategies: ["same-context", "navigate"], timeoutMs });
-  const text = (cap.bodyText ?? "").trim();
-  // Navigating straight to the endpoint puts the JSON in the document itself.
-  if ((text.startsWith("{") || text.startsWith("[")) && !isChallengeBody(text, 200)) {
-    return { status: 200, body: text, cookies: cap.cookies, userAgent: cap.userAgent, challengeClicked: cap.challengeClicked, strategy: "page" };
+  const preset = await readClearance(deps);
+
+  const run = (pair: Clearance | null) =>
+    capture({ url, origin, strategies: ["same-context", "navigate"], timeoutMs, cookies: pair?.cookie, userAgent: pair?.userAgent });
+
+  const read = (cap: CaptureResult, used: boolean): PageJson | null => {
+    const text = (cap.bodyText ?? "").trim();
+    // Navigating straight to the endpoint puts the JSON in the document itself.
+    if ((text.startsWith("{") || text.startsWith("[")) && !isChallengeBody(text, 200)) {
+      return { status: 200, body: text, cookies: cap.cookies, userAgent: cap.userAgent, challengeClicked: cap.challengeClicked, strategy: "page", clearance: used };
+    }
+    // Otherwise the in-page fetch (same context, credentials included) is the answer.
+    const hit = cap.json[0];
+    if (hit && hit.status >= 200 && hit.status < 300 && !isChallengeBody(hit.body, hit.status)) {
+      return { status: hit.status, body: hit.body, cookies: cap.cookies, userAgent: cap.userAgent, challengeClicked: cap.challengeClicked, strategy: "page-fetch", clearance: used };
+    }
+    return null;
+  };
+
+  let cap = await run(preset);
+  let used = !!preset;
+  let answer = read(cap, used);
+  if (answer) return answer;
+
+  // The pair was sent and Cloudflare refused it: delete it, log one line, and run the normal path without it.
+  if (preset) {
+    const status = cap.json[0]?.status ?? 0;
+    if (status === 401 || status === 403) {
+      await dropClearance(deps, status, url);
+      used = false;
+      cap = await run(null);
+      answer = read(cap, used);
+      if (answer) return answer;
+    }
   }
-  // Otherwise the in-page fetch (same context, credentials included) is the answer.
-  const hit = cap.json[0];
-  if (hit && hit.status >= 200 && hit.status < 300 && !isChallengeBody(hit.body, hit.status)) {
-    return { status: hit.status, body: hit.body, cookies: cap.cookies, userAgent: cap.userAgent, challengeClicked: cap.challengeClicked, strategy: "page-fetch" };
-  }
+
   const click = cap.challengeClicked ? "the checkbox was clicked once and the page did not move on" : "no checkbox could be clicked";
+  const withPair = preset ? " with the saved clearance" : "";
   throw new WebdlError(
-    `The source's link page stayed behind a Cloudflare challenge for ${Math.round(timeoutMs / 1000)} s (${click}).`,
+    `The source's link page stayed behind a Cloudflare challenge for ${Math.round(timeoutMs / 1000)} s (${click}${withPair}).`,
     502,
     "source-challenge",
   );
@@ -108,28 +150,35 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   const d: SessionDeps = { capture: defaultCapture, http: fetchWithClearance, persist: persistSourceFailure, ...deps };
   const origin = new URL(url).origin;
   const known = sessions.get(origin);
+  const preset = await readClearance(deps);
+  const seedCookie = known?.cookies || preset?.cookie || "";
+  const seedUa = known?.userAgent || preset?.userAgent || "";
+  const usedPreset = !known?.cookies && !!preset;
   const log: string[] = [];
+  if (preset) log.push(`saved clearance: ${preset.source === "env" ? "WEB_DL_CLEARANCE" : "Settings"}`);
 
   // A previous call on this origin proved that the plain request works: do not start a browser again.
-  if (known?.plainHttp && known.cookies) {
+  if (known?.plainHttp && seedCookie) {
     log.push("cached clearance: plain HTTP request, no browser");
-    const hit = await d.http(url, known.cookies, known.userAgent);
-    if (!challenged(hit)) return { ...hit, strategy: "cached-clearance" };
+    const hit = await d.http(url, seedCookie, seedUa);
+    if (!challenged(hit)) return { ...hit, strategy: "cached-clearance", clearance: usedPreset };
     known.plainHttp = false;
     log.push(`cached clearance rejected: ${describe(hit)}`);
+    if (hit.status === 401 || hit.status === 403) await dropClearance(d, hit.status, url);
   }
 
-  // 1. the browser context that just passed the challenge
-  const one = await d.capture({ url, origin, strategies: ["same-context"], cookies: known?.cookies, timeoutMs: 45_000 });
+  // 1. the browser context that just passed the challenge (seeded with the saved pair when there is one)
+  const one = await d.capture({ url, origin, strategies: ["same-context"], cookies: seedCookie, userAgent: seedUa, timeoutMs: 45_000 });
   log.push(...one.log.slice(-6));
   remember(origin, one);
   const hit1 = one.json[0];
   const reason1 = describe(hit1);
   if (!challenged(hit1)) {
     log.push(`strategy 1 (same context): ${reason1}`);
-    return { ...hit1!, strategy: "same-context" };
+    return { ...hit1!, strategy: "same-context", clearance: usedPreset };
   }
   log.push(`strategy 1 (same context) failed: ${reason1}`);
+  if (usedPreset && (hit1?.status === 401 || hit1?.status === 403)) await dropClearance(d, hit1.status, url);
 
   // 2. the clearance as a plain HTTP request
   const session = sessions.get(origin)!;
@@ -140,9 +189,10 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
     if (!challenged(hit2)) {
       session.plainHttp = true;
       log.push(`strategy 2 (clearance + plain HTTP): ${reason2}`);
-      return { ...hit2, strategy: "clearance-http" };
+      return { ...hit2, strategy: "clearance-http", clearance: usedPreset };
     }
     log.push(`strategy 2 (clearance + plain HTTP) failed: ${reason2}`);
+    if (usedPreset && (hit2.status === 401 || hit2.status === 403)) await dropClearance(d, hit2.status, url);
   } else {
     log.push(`strategy 2: ${reason2}`);
   }
@@ -155,7 +205,7 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   const reason3 = describe(hit3);
   if (!challenged(hit3)) {
     log.push(`strategy 3 (navigate): ${reason3}`);
-    return { ...hit3!, strategy: "navigate" };
+    return { ...hit3!, strategy: "navigate", clearance: usedPreset };
   }
   log.push(`strategy 3 (navigate) failed: ${reason3}`);
 

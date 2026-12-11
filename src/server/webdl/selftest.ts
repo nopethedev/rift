@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import { HttpError } from "@/server/api";
 import { adapterForSourceName, findAdapter, mapSourceServers } from "./hosts";
 import { capturePage, type CaptureResult } from "./engine";
+import { clearanceStatus, getClearance } from "./clearance";
 import { primesrcProvider } from "./sources/primesrc";
 import type { SourceServer } from "./sources/types";
 import { WebdlError, type HostAdapter, type ResolvedStream } from "./types";
@@ -96,6 +97,7 @@ const STEP_TITLES: Array<[string, string]> = [
   ["capture", "Open the host page (Camoufox)"],
   ["probe", "Probe the media URL"],
   ["headers", "Headers for replay"],
+  ["clearance", "Clearance cookie"],
 ];
 
 const MAX_FRAMES = 40;
@@ -259,6 +261,9 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   const lookup = deps.lookup ?? ((q, o) => primesrcProvider.lookup(q, o));
   const link = deps.link ?? ((key: string) => primesrcProvider.link(key));
   const doFetch = deps.fetchImpl ?? fetch;
+  const clearance = await getClearance();
+  const clearanceLine = await clearanceStatus();
+  const clearanceTag = clearance ? "with clearance" : "no clearance";
   const query = {
     type: state.input.type,
     imdbId: /^tt\d+$/i.test(state.input.id) ? state.input.id : undefined,
@@ -279,6 +284,9 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
     detail: `${servers.length} server(s): ${servers.map((s) => s.name).join(", ")} · ${cacheDetail(sourceHit)}`,
     cache: cacheLabel(sourceHit),
   });
+
+  // The saved cookie is not a step that can fail: it is either there or the browser has to solve the challenge.
+  setStep(state, "clearance", { state: "pass", detail: clearanceLine });
 
   // 2 — try every server in order: link through the browser page, then its host page, until one resolves.
   setStep(state, "adapter", { state: "running" });
@@ -330,6 +338,8 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
             onFrame,
             signal: state.abort.signal,
             timeoutMs: 120_000,
+            cookies: clearance?.cookie,
+            userAgent: clearance?.userAgent,
           });
       const picked = adapter.pick({
         pageUrl,
@@ -346,13 +356,13 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
         name: row.name,
         adapter: adapter.id,
         outcome: "resolved",
-        reason: `${picked.kind} · challenge ${capture.challenge}${capture.challengeClicked ? " · checkbox clicked" : ""}`,
+        reason: `${clearanceTag} · ${picked.kind} · challenge ${capture.challenge}${capture.challengeClicked ? " · checkbox clicked" : ""}`,
         mediaHost: new URL(picked.url).hostname,
       });
       winner ??= { adapter, stream: picked, pageUrl, linkHit: null };
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      state.servers.push({ name: row.name, adapter: adapter.id, outcome: "failed", reason: plainReason(message), mediaHost: null });
+      state.servers.push({ name: row.name, adapter: adapter.id, outcome: "failed", reason: `${clearanceTag} · ${plainReason(message)}`, mediaHost: null });
     }
   }
   const tried = state.servers.filter((s) => s.adapter).length;

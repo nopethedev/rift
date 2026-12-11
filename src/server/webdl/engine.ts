@@ -34,6 +34,8 @@ export interface CaptureOptions {
   json?: string[];
   /** Cookie header to restore before the first navigation (a clearance from an earlier API session on that origin). */
   cookies?: string;
+  /** User agent the clearance was solved with. Cloudflare checks the pair together. */
+  userAgent?: string;
   /** API mode only: which strategies to run in this session (`same-context`, `navigate`). Default: both. */
   strategies?: string[];
   /** Stream a JPEG screenshot about twice a second (admin test mode). Never written to disk. */
@@ -113,6 +115,7 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
     settleMs: opts.settleMs ?? 5000,
     jsonUrls: opts.json ?? [],
     cookies: opts.cookies ?? "",
+    userAgent: opts.userAgent ?? "",
     strategies: opts.strategies ?? [],
     frames: opts.frames ?? false,
     humanize: process.env.WEB_DL_HUMANIZE !== "false",

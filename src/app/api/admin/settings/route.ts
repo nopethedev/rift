@@ -38,6 +38,8 @@ const schema = z.object({
   whisperLanguage: z.string().regex(/^(auto|[a-z]{2,3})$/), whisperTranslate: z.boolean(), whisperAccess: z.enum(["admins", "everyone"]),
   discordClientId: z.string().trim().regex(/^(\d{15,25})?$/, "The Application ID is a number of 17 to 20 digits"),
   subtitleLanguages: z.array(z.string().regex(/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/)).min(1).max(8),
+  webdlClearance: z.string().trim().max(4096),
+  webdlClearanceUA: z.string().trim().max(512),
 }).partial();
 
 export const GET = route("admin", async () => ({ settings: publicSettings(await getSettings()), ffmpeg: await probeFfmpeg() }));
@@ -50,6 +52,9 @@ export const PUT = route("admin", async ({ req }) => {
   if (d.torznabApiKey?.startsWith("••••")) delete patch.torznabApiKey;
   if (d.opensubtitlesApiKey?.startsWith("••••")) delete patch.opensubtitlesApiKey;
   if (d.opensubtitlesPassword?.startsWith("••••")) delete patch.opensubtitlesPassword;
+  if (d.webdlClearance?.startsWith("••••")) delete patch.webdlClearance;
+  // The Clear button sends an empty cookie: drop the user agent with it.
+  if (d.webdlClearance !== undefined && !d.webdlClearance) patch.webdlClearanceUA = "";
   for (const dir of [...(d.libraryDirs ?? []), d.downloadDir, d.uploadDir].filter(Boolean) as string[]) {
     await mkdir(dir, { recursive: true }).catch((e) => { throw new HttpError(400, `Cannot create ${dir}: ${e.message}`); });
   }

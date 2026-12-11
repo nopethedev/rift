@@ -92,6 +92,9 @@ export interface Settings {
   musicLavalinkLyricsPlugins: boolean;
   /** Show lyrics in the player (looked up through a Lavalink node that has LavaLyrics). */
   musicLyrics: boolean;
+  /** Cloudflare clearance for the video source: a `cf_clearance` cookie and the user agent it was solved with. */
+  webdlClearance: string;
+  webdlClearanceUA: string;
   spotifyClientId: string;
   spotifyClientSecret: string;
 }
@@ -171,6 +174,8 @@ export const defaultSettings = (): Settings => ({
   musicLyrics: true,
   spotifyClientId: process.env.SPOTIFY_CLIENT_ID || "",
   spotifyClientSecret: process.env.SPOTIFY_CLIENT_SECRET || "",
+  webdlClearance: process.env.WEB_DL_CLEARANCE || "",
+  webdlClearanceUA: process.env.WEB_DL_CLEARANCE_UA || "",
 });
 
 let cache: { at: number; value: Settings } | null = null;
@@ -204,5 +209,5 @@ export async function updateSettings(patch: Partial<Settings>): Promise<Settings
 export function publicSettings(s: Settings) {
   const yt = { ...defaultSettings().musicLavalinkYoutube, ...s.musicLavalinkYoutube };
   const mask = (v: string) => (v ? "••••" : "");
-  return { ...s, musicLavalinkYoutube: { ...yt, refreshToken: mask(yt.refreshToken), poToken: mask(yt.poToken), cipherPassword: mask(yt.cipherPassword) }, musicLavalinkNodes: s.musicLavalinkNodes.map((n) => ({ ...n, password: n.password ? "••••" : "" })), spotifyClientSecret: s.spotifyClientSecret ? "••••" : "", tmdbApiKey: s.tmdbApiKey ? "••••" + s.tmdbApiKey.slice(-4) : "", torznabApiKey: s.torznabApiKey ? "••••" : "", opensubtitlesApiKey: s.opensubtitlesApiKey ? "••••" + s.opensubtitlesApiKey.slice(-4) : "", opensubtitlesPassword: s.opensubtitlesPassword ? "••••" : "" };
+  return { ...s, musicLavalinkYoutube: { ...yt, refreshToken: mask(yt.refreshToken), poToken: mask(yt.poToken), cipherPassword: mask(yt.cipherPassword) }, musicLavalinkNodes: s.musicLavalinkNodes.map((n) => ({ ...n, password: n.password ? "••••" : "" })), spotifyClientSecret: s.spotifyClientSecret ? "••••" : "", tmdbApiKey: s.tmdbApiKey ? "••••" + s.tmdbApiKey.slice(-4) : "", torznabApiKey: s.torznabApiKey ? "••••" : "", opensubtitlesApiKey: s.opensubtitlesApiKey ? "••••" + s.opensubtitlesApiKey.slice(-4) : "", opensubtitlesPassword: s.opensubtitlesPassword ? "••••" : "", webdlClearance: s.webdlClearance ? "••••" : "", webdlClearanceSet: !!s.webdlClearance };
 }

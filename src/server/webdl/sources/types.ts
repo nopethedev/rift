@@ -37,6 +37,8 @@ export interface PageJson {
   userAgent?: string;
   challengeClicked?: boolean;
   strategy?: string;
+  /** The saved `cf_clearance` pair was used for this call. */
+  clearance?: boolean;
 }
 
 /** One JSON call through the browser page (the link endpoint is behind Cloudflare). */
@@ -51,6 +53,8 @@ export interface SourceLink {
   /** Cookies and UA of the browser page that answered (the host checks them on the media request). */
   cookies?: string;
   userAgent?: string;
+  /** The saved `cf_clearance` pair was used for this call. */
+  clearance?: boolean;
 }
 
 export interface JsonResponse {

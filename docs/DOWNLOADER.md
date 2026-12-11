@@ -940,6 +940,31 @@ torrent step of the Play call always fails first and the web page is the fallbac
 library file (same `Player`, direct play) because no torrent can be started here. The 20 s idle limit is a test value, not
 the 10 min default.
 
+## Getting past Cloudflare with your own browser (no proxy)
+
+Source and host pages sit behind Cloudflare's "Just a moment..." check. Solving it in this server's headless browser is
+not reliable, so the admin can solve it once in a normal browser and give Rift the result:
+
+1. Open the source site (the page `WEB_DL_SOURCE_URL` points at, `https://primesrc.me` by default) in your own browser
+   and wait until the film/series page loads normally.
+2. Open the browser's developer tools → **Application** (Chrome/Edge) or **Storage** (Firefox) → Cookies → the site.
+   Copy the value of the cookie named **`cf_clearance`** (name and value, e.g. `cf_clearance=abc123…`).
+3. Copy your browser's user agent from the same browser: type `navigator.userAgent` in the console, or read the
+   **User-Agent** request header in the Network tab.
+4. Paste both in **Admin → Settings → Video-host clearance**, then **Save changes**. (Headless setups can use
+   `WEB_DL_CLEARANCE` and `WEB_DL_CLEARANCE_UA` instead; the Settings pair wins when both are set.)
+
+Rift stores the pair in the settings table, so it survives a restart. It restores the cookies **and** the user agent in
+the Camoufox context before the source page and before every host page, sends the same pair on the in-page `/l?key=`
+call, and uses the user agent on the plain server-side source request too. The value is never printed: the test mode
+shows one extra **Clearance cookie** step (`clearance saved (cf_clearance, from Settings)` or `no clearance saved`),
+and every server row starts with `with clearance` or `no clearance`.
+
+If a request that used the pair answers **401 or 403**, Rift deletes the pair, logs one line
+(`[webdl] clearance expired: <host> answered HTTP 403`) and runs the normal challenge path without it. Nothing about a
+failed or challenge page is cached, so the next attempt starts clean. A browser cookie expires on its own schedule
+(usually 30 minutes to a few hours); paste a new one when the rows say `no clearance` again.
+
 ## The host adapters, and the six new families
 
 Every adapter implements the same interface: `matches`, `pageUrl` and `pick(ctx)`, where `pick` sees the page HTML and every
