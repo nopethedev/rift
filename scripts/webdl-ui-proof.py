@@ -6,6 +6,7 @@ Every step asserts an element, screenshots it to perf/webdl-ui/, and the console
 import json
 import os
 import sys
+import time
 
 from camoufox.sync_api import Camoufox
 
@@ -77,6 +78,11 @@ with Camoufox(headless=True, i_know_what_im_doing=True) as browser:
         page.screenshot(path=f"{OUT}/02-after-login.png")
         record("admin login redirects to /profiles", True, page.url)
 
+        # Profile routes need an active profile: pick the seeded one, like a person does.
+        page.get_by_role("button", name="Admin").first.click()
+        page.wait_for_url(lambda url: "/profiles" not in url, timeout=30_000)
+        record("profile selected", True, page.url)
+
         page.goto(f"{BASE}/admin/media/new", wait_until="networkidle")
         page.get_by_role("heading", name="Add media").wait_for(timeout=30_000)
         page.screenshot(path=f"{OUT}/03-add-media.png")
@@ -122,6 +128,102 @@ with Camoufox(headless=True, i_know_what_im_doing=True) as browser:
         record("click-through", False, str(e).split("\n")[0])
         page.screenshot(path=f"{OUT}/99-failure.png")
 
+    # ---- part 2: Settings → On-demand streaming → Stream source, saved through the real UI ----
+    page.goto(f"{BASE}/admin/settings", wait_until="networkidle")
+    sel = page.get_by_label("Stream source")
+    sel.wait_for(timeout=30_000)
+    options = [sel.locator("option").nth(i).get_attribute("value") for i in range(sel.locator("option").count())]
+    record("settings shows Stream source with exactly torrent, web, both", options == ["torrent", "web", "both"], ",".join(options))
+    page.screenshot(path=f"{OUT}/10-settings-stream-source.png", full_page=True)
+
+    seen = []
+    for value, shot in [("torrent", "11-settings-torrent.png"), ("web", "12-settings-web.png"), ("both", "13-settings-both.png")]:
+        page.get_by_label("Stream source").select_option(value)
+        page.get_by_role("button", name="Save changes").click()
+        page.get_by_text("Settings saved.").wait_for(timeout=30_000)
+        page.reload(wait_until="networkidle")
+        got = page.get_by_label("Stream source").input_value()
+        seen.append(got)
+        page.screenshot(path=f"{OUT}/{shot}", full_page=True)
+        record(f"Stream source = {value} is saved and survives a reload", got == value, got)
+    time.sleep(3.5)  # the settings read cache is 3 s
+
+    local_id = os.environ.get("PROOF_LOCAL", "")
+    web_id = os.environ.get("PROOF_WEB", "")
+    none_id = os.environ.get("PROOF_NONE", "")
+
+
+    def call(method, path, body=None):
+        kw = {"method": method}
+        if body is not None:
+            kw["data"] = json.dumps(body)
+            kw["headers"] = {"content-type": "application/json"}
+        r = page.request.fetch(BASE + path, **kw)
+        text = r.text()
+        first = text.splitlines()[0] if text else ""
+        print(f"  {method} {path} {json.dumps(body) if body else ''} -> {r.status} {first[:160]}")
+        return r, text
+
+
+    def web_ready(stream_id, seconds=150):
+        for _ in range(seconds):
+            r = page.request.get(f"{BASE}/api/ondemand/web/{stream_id}")
+            if r.ok:
+                st = r.json()["stream"]
+                if st["status"] in ("ready", "error"):
+                    return st
+            time.sleep(1)
+        return {"status": "timeout"}
+
+
+    def stream_source(value):
+        r = page.request.fetch(f"{BASE}/api/admin/settings", method="PUT", data=json.dumps({"streamSource": value}),
+                               headers={"content-type": "application/json"})
+        assert r.ok, r.text()
+        time.sleep(3.5)
+
+
+    print("\n== stream source: torrent ==")
+    stream_source("torrent")
+    _, body = call("POST", "/api/ondemand/item", {"mediaFileId": web_id})
+    record("torrent: a library item with no torrent row reports the torrent path error (no web fallback)",
+           "no torrent source" in body)
+    _, body = call("POST", "/api/ondemand/auto", {"type": "movie", "tmdbId": 8587})
+    record("torrent: Play on a title asks the torrent path only", "TMDB" in body)
+    _, body = call("POST", "/api/ondemand/item", {"mediaFileId": local_id})
+    record("torrent: a file on disk is still served directly", '"local"' in body, body[:80])
+
+    print("\n== stream source: web ==")
+    stream_source("web")
+    r, body = call("POST", "/api/ondemand/item", {"mediaFileId": web_id})
+    sid = (json.loads(body).get("web") or {}).get("id") if r.ok else None
+    record("web: the stored page is used and no torrent is started", bool(sid), sid or body[:80])
+    st = web_ready(sid) if sid else {"status": "no-id"}
+    print(f"  GET /api/ondemand/web/{sid} -> {st.get('status')} {st.get('error') or ''} bytes={st.get('fileSize')}")
+    record("web: the page resolves to a ready stream", st.get("status") == "ready", str(st.get("error") or "")[:120])
+    if sid and st.get("status") == "ready":
+        r = page.request.get(f"{BASE}/api/ondemand/web/{sid}/file", headers={"Range": "bytes=0-99"})
+        head = r.body()
+        print(f"  GET /api/ondemand/web/{sid}/file (Range 0-99) -> {r.status} {r.headers.get('content-range')} {r.headers.get('content-type')} {len(head)} bytes")
+        record("web: the stream is proxied with ranges", r.status == 206 and len(head) == 100, r.headers.get("content-range") or "")
+    _, body = call("POST", "/api/ondemand/item", {"mediaFileId": none_id})
+    record("web: an item with no stored page gets the clear error", "No web host source for this item." in body, body[:80])
+    _, body = call("POST", "/api/ondemand/item", {"mediaFileId": local_id})
+    record("web: a file on disk is still served directly", '"local"' in body, body[:80])
+
+    print("\n== stream source: both ==")
+    stream_source("both")
+    r, body = call("POST", "/api/ondemand/item", {"mediaFileId": web_id})
+    fallback_id = (json.loads(body).get("web") or {}).get("id") if r.ok else None
+    record("both: the torrent path failed and the web host was used", bool(fallback_id), body[:100])
+    r, body = call("POST", "/api/ondemand/auto", {"type": "movie", "tmdbId": 8587})
+    auto_web = (json.loads(body).get("web") or {}).get("id") if r.ok else None
+    record("both: Play on a title falls back to the stored web host page", bool(auto_web), body[:100])
+    _, body = call("POST", "/api/ondemand/item", {"mediaFileId": local_id})
+    record("both: a file on disk is still served directly", '"local"' in body, body[:80])
+    stream_source("both")
+
+
     real_errors = [t for t in console_errors if "favicon" not in t and "React DevTools" not in t]
     record("the console has no errors", not real_errors and not page_errors, " | ".join(real_errors + page_errors) or "none")
     no_host = any(c.get("action") == "from-id" and not c.get("host") for c in calls)
@@ -129,6 +231,7 @@ with Camoufox(headless=True, i_know_what_im_doing=True) as browser:
     started = any(c.get("action") == "start" for c in calls)
     record("the wizard called the source, then the chosen host, then start", no_host and with_host and started,
            " -> ".join(str(c.get("action") or c.get("stub")) for c in calls))
+
 
 print("stub calls: " + json.dumps(calls))
 failed = [s for s in steps if not s[1]]

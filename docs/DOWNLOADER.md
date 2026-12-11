@@ -748,6 +748,72 @@ inside one job only).
 - The editor's live preview of the stream in the browser is not built; the file is downloaded, then played from the
   library.
 
+## On-demand playback: which source plays (`Stream source`)
+
+Settings → On-demand streaming has a **Stream source** select with exactly three values, stored in the same settings
+rows as `onDemandMaxStreams` / `onDemandAccess` (key `streamSource`, default `both`):
+
+| Value | What an on-demand stream does |
+| --- | --- |
+| `torrent` | Peer-to-peer streaming, exactly as before. No web host is touched. |
+| `web` | Never starts a torrent. The stored web host page is resolved with the Camoufox capture and proxied to the player. No stored page → `404 No web host source for this item.` |
+| `both` | Torrent first. When the torrent path cannot start (no source, no peers, any failure), one log line says why and the stored web host page is used instead. |
+
+A file that is already in the library **and on disk** is served by the library player under every setting. The order lives
+in `src/server/ondemand-source.ts` (`planOnDemand` / `startOnDemand`) with every side effect injected, so each value and the
+fallback are unit-tested without a torrent client, a browser or a database.
+
+The stored page needs no new column: a host download already keeps it in `Download.magnet = "webdl:<pageUrl>"`, written
+by the downloader. `src/server/ondemand-db.ts` reads it for a title (newest row with that TMDB id) or for a file (the row
+whose `savePath` is that file).
+
+Endpoints:
+
+- `POST /api/ondemand/auto` — Play on a title. Answers `{ stream: <torrent view> }` (unchanged bytes for `torrent`),
+  `{ local: { fileId } }`, or `{ web: { id } }`.
+- `POST /api/ondemand/item` — the same choice for one library file (`{ mediaFileId }`).
+- `GET/POST/DELETE /api/ondemand/web/:id` — status, heartbeat, stop. `GET /api/ondemand/web/:id/info` — player bootstrap.
+- `GET /api/ondemand/web/:id/file` — range proxy to the host with the captured `Referer` / `Origin` / `Cookie` /
+  `User-Agent`. It plays directly; a server transcode is not offered for this path.
+
+Only a plain `mp4` web stream can be played this way. An `hls` or `mpd` web stream answers `501` and asks you to add the
+item to the library, where the HLS segment path handles it.
+
+**Live proof, 2026-12-11.** A seeded admin on a temp SQLite database, `next start` on port 3123, the real Streamtape page
+`https://streamtape.com/e/LQYwpG81BwiRGOv` stored as `webdl:<pageUrl>` on three items (file on disk, file missing, no
+source). The UI saved each value, reloaded, and the select still showed it. Then the endpoints:
+
+```
+== torrent ==
+POST /api/ondemand/item {mediaFileId: <missing web item>} -> 500 {"error":"This item has no torrent source; it is a file in the library."}
+POST /api/ondemand/auto {movie, 8587}                    -> 502 {"error":"Could not look this title up on TMDB"}
+POST /api/ondemand/item {mediaFileId: <file on disk>}    -> 200 {"local":{"fileId":"…"}}
+
+== web ==
+POST /api/ondemand/item {mediaFileId: <missing web item>} -> 200 {"web":{"id":"735eefa31674b395ce44"}}
+GET  /api/ondemand/web/735eefa3…                         -> ready, bytes=1526089411
+GET  /api/ondemand/web/735eefa3…/file (Range 0-99)       -> 206 bytes 0-99/1526089411 video/mp4, 100 bytes
+POST /api/ondemand/item {mediaFileId: <no source>}       -> 404 {"error":"No web host source for this item."}
+POST /api/ondemand/item {mediaFileId: <file on disk>}    -> 200 {"local":{"fileId":"…"}}
+
+== both ==
+POST /api/ondemand/item {mediaFileId: <missing web item>} -> 200 {"web":{"id":"8c1ee8f1c357796e8c73"}}
+POST /api/ondemand/auto {movie, 8587}                    -> 200 {"web":{"id":"c46d24891a8421f6f487"}}
+POST /api/ondemand/item {mediaFileId: <file on disk>}    -> 200 {"local":{"fileId":"…"}}
+
+server log:
+[ondemand] web 735eefa31674b395ce44: streamtape -> 1526089411 byte(s) (video/mp4)
+[ondemand] torrent failed (This item has no torrent source; it is a file in the library.): falling back to the web host https://streamtape.com/e/LQYwpG81BwiRGOv
+[ondemand] torrent failed (Could not look this title up on TMDB): falling back to the web host https://streamtape.com/e/LQYwpG81BwiRGOv
+```
+
+The `web` call really opened Streamtape in Camoufox and proxied a 100-byte range from the 1,526,089,411-byte MP4. The
+torrent path itself was **not** exercised with a healthy swarm: with no TMDB key the title search fails before it starts,
+and a library item has no torrent row. Playback of the proxied stream in the browser player was not watched.
+
+Screenshots of the setting after each save and reload: `perf/webdl-ui/11-settings-torrent.png`,
+`perf/webdl-ui/12-settings-web.png`, `perf/webdl-ui/13-settings-both.png`.
+
 ## UI proof: the wizard with a real click
 
 `scripts/webdl-ui-proof.py` (run it from the repo root with the Camoufox Python environment) drives the real app with Playwright and takes a screenshot per step. A temp SQLite database
