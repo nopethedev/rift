@@ -38,6 +38,15 @@ export interface StepView {
   cache: "hit" | "miss" | null;
 }
 
+/** One server of the source list, and what happened when the test tried it. */
+export interface ServerTry {
+  name: string;
+  adapter: string | null;
+  outcome: "resolved" | "failed";
+  reason: string;
+  mediaHost: string | null;
+}
+
 export interface Frame {
   seq: number;
   /** Page URL at capture time. */
@@ -63,6 +72,8 @@ export interface RunView {
   startedAt: number;
   finishedAt: number | null;
   steps: StepView[];
+  /** Every server, in source order, with the result of its own try. */
+  servers: ServerTry[];
   /** `passed`, `failed`, `stopped`, `timed out`, or null while running. */
   outcome: string | null;
   error: string | null;
@@ -96,6 +107,7 @@ interface RunState {
   startedAt: number;
   finishedAt: number | null;
   steps: StepView[];
+  servers: ServerTry[];
   frames: Frame[];
   seq: number;
   /** Frames sent since the run started (the kept list is trimmed at the end). */
@@ -116,6 +128,7 @@ const setStep = (state: RunState, id: string, patch: Partial<StepView>): void =>
   Object.assign(step(state, id), patch);
 };
 
+/** Tests and the API can ask for the run view with `servers` included. */
 export function selfTestView(afterSeq = 0): { run: RunView | null; frames: Frame[] } {
   if (!current) return { run: null, frames: [] };
   const s = current;
@@ -165,6 +178,7 @@ export function startSelfTest(input: SelfTestInput, deps: SelfTestDeps = {}): Ru
     startedAt: Date.now(),
     finishedAt: null,
     steps: freshSteps(),
+    servers: [],
     frames: [],
     seq: 0,
     frameCount: 0,
@@ -174,7 +188,8 @@ export function startSelfTest(input: SelfTestInput, deps: SelfTestDeps = {}): Ru
     timer: null,
   };
   current = state;
-  const timeoutMs = deps.timeoutMs ?? 180_000;
+  // The full table (every server of the source) needs longer than the default 3 minutes.
+  const timeoutMs = deps.timeoutMs ?? (Number(process.env.WEB_DL_TEST_TIMEOUT_MS) || 180_000);
   state.timer = setTimeout(() => {
     if (current === state && state.running) stopSelfTest(`timed out after ${Math.round(timeoutMs / 1000)} s: the browser was closed`);
   }, timeoutMs);
@@ -265,65 +280,46 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
     cache: cacheLabel(sourceHit),
   });
 
-  // 2 — the first server a host adapter handles (or the adapter of a host page given by hand).
+  // 2 — try every server in order: link through the browser page, then its host page, until one resolves.
   setStep(state, "adapter", { state: "running" });
   const rows = mapSourceServers(servers);
-  const picked = rows.find((r) => r.supported);
-  const skipped = rows.filter((r) => !r.supported).map((r) => r.name);
   const override = state.input.pageUrl?.trim() || "";
   const overrideAdapter = override ? findAdapter(override) : null;
-  if (!override && !picked) {
-    return fail(state, `No server has a host adapter (${servers.map((s) => s.name).join(", ")}).`);
-  }
-  if (override && !overrideAdapter) {
-    return fail(state, `No host adapter handles ${new URL(override).hostname}.`);
-  }
-  const adapter = (overrideAdapter ?? adapterForSourceName(picked!.name))!;
-  setStep(state, "adapter", {
-    state: "pass",
-    detail: override
-      ? `${adapter.label} (${adapter.id}) from the host page URL given by hand`
-      : `${picked!.name} → ${adapter.id} (first supported)${skipped.length ? ` · skipped: ${skipped.join(", ")} (no adapter)` : ""}`,
-  });
+  if (override && !overrideAdapter) return fail(state, `No host adapter handles ${new URL(override).hostname}.`);
 
-  // 3 — the host page: cached link first, otherwise Camoufox with live frames.
-  setStep(state, "capture", { state: "running" });
-  let pageUrl = override;
-  if (!pageUrl) {
-    let found: { link: string };
-    try {
-      found = await link(picked!.key);
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      return fail(
-        state,
-        /challenge/i.test(message)
-          ? `The source refused the ${picked!.name} link with a Cloudflare challenge, so the host page never opened.`
-          : `The source did not return a ${picked!.name} link: ${plainReason(message)}.`,
-      );
+  const onFrame = (f: { data: string; url: string }) => {
+    state.seq += 1;
+    state.frameCount += 1;
+    state.frames.push({ seq: state.seq, url: f.url, data: f.data });
+    if (state.frames.length > MAX_FRAMES) state.frames.splice(0, state.frames.length - MAX_FRAMES);
+  };
+
+  let winner: { adapter: HostAdapter; stream: ResolvedStream; pageUrl: string; linkHit: { ageMs: number } | null } | null = null;
+  const queue = override ? rows.slice(0, 1) : rows;
+  for (const row of queue) {
+    if (state.abort.signal.aborted) break;
+    const adapter = override ? overrideAdapter! : row.adapter ? adapterForSourceName(row.name) : null;
+    if (!adapter) {
+      state.servers.push({ name: row.name, adapter: null, outcome: "failed", reason: "no host adapter for this server", mediaHost: null });
+      continue;
     }
-    pageUrl = found.link;
-  }
-  const linkKey = keys.link(pageUrl);
-  // A host page given by hand is a browser test: always open it, even when a link for it is cached.
-  const linkHit = override ? null : await getEntry<CachedLink>(linkKey, store);
-  let stream: ResolvedStream;
-  let capture: CaptureResult | null = null;
-  let total = 0;
-  if (linkHit) {
-    stream = linkHit.value.stream as ResolvedStream;
-    total = linkHit.value.total;
-    setStep(state, "capture", { cache: "hit", detail: `cache hit (${fmtAge(linkHit.ageMs)}): no browser started` });
-  } else {
-    setStep(state, "capture", { cache: "miss", detail: "cache miss: resolving" });
-    const onFrame = (f: { data: string; url: string }) => {
-      state.seq += 1;
-      state.frameCount += 1;
-      state.frames.push({ seq: state.seq, url: f.url, data: f.data });
-      if (state.frames.length > MAX_FRAMES) state.frames.splice(0, state.frames.length - MAX_FRAMES);
-    };
     try {
-      capture = deps.capture
+      const pageUrl = override || (await link(row.key)).link;
+      const linkHit = override ? null : await getEntry<CachedLink>(keys.link(pageUrl), store);
+      if (linkHit) {
+        const stream = linkHit.value.stream as ResolvedStream;
+        state.servers.push({
+          name: row.name,
+          adapter: adapter.id,
+          outcome: "resolved",
+          reason: `link cache hit (${fmtAge(linkHit.ageMs)}): no browser started`,
+          mediaHost: new URL(stream.url).hostname,
+        });
+        winner ??= { adapter, stream, pageUrl, linkHit };
+        continue;
+      }
+      // No browser for the link itself is already behind us: this is the host page.
+      const capture = deps.capture
         ? await deps.capture(pageUrl, adapter, { onFrame, signal: state.abort.signal })
         : await capturePage({
             pageUrl,
@@ -335,29 +331,53 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
             signal: state.abort.signal,
             timeoutMs: 120_000,
           });
+      const picked = adapter.pick({
+        pageUrl,
+        finalUrl: capture.finalUrl || pageUrl,
+        html: capture.html,
+        title: capture.title,
+        requests: capture.requests,
+        userAgent: capture.userAgent,
+        cookies: capture.cookies,
+        challenge: capture.challenge,
+      });
+      if (!picked) throw new Error(blockedReason(capture, adapter.label));
+      state.servers.push({
+        name: row.name,
+        adapter: adapter.id,
+        outcome: "resolved",
+        reason: `${picked.kind} · challenge ${capture.challenge}${capture.challengeClicked ? " · checkbox clicked" : ""}`,
+        mediaHost: new URL(picked.url).hostname,
+      });
+      winner ??= { adapter, stream: picked, pageUrl, linkHit: null };
     } catch (e) {
-      if (e instanceof WebdlError && e.code === "engine-unavailable") return fail(state, e.message);
-      if (state.abort.signal.aborted) return fail(state, "The run was stopped and the browser was closed.");
-      return fail(state, plainReason(e instanceof Error ? e.message : String(e)));
+      const message = e instanceof Error ? e.message : String(e);
+      state.servers.push({ name: row.name, adapter: adapter.id, outcome: "failed", reason: plainReason(message), mediaHost: null });
     }
-    const pickedStream = adapter.pick({
-      pageUrl,
-      finalUrl: capture.finalUrl || pageUrl,
-      html: capture.html,
-      title: capture.title,
-      requests: capture.requests,
-      userAgent: capture.userAgent,
-      cookies: capture.cookies,
-      challenge: capture.challenge,
-    });
-    if (!pickedStream) return fail(state, blockedReason(capture, adapter.label));
-    stream = pickedStream;
-    setStep(state, "capture", { detail: `${stream.url.slice(0, 90)}${stream.url.length > 90 ? "…" : ""} · ${stream.kind}` });
   }
-  setStep(state, "capture", { state: "pass" });
+  const tried = state.servers.filter((s) => s.adapter).length;
+  const resolved = state.servers.filter((s) => s.outcome === "resolved").length;
+  if (!winner) {
+    const first = state.servers.find((s) => s.adapter && s.outcome === "failed") ?? state.servers.find((s) => s.outcome === "failed");
+    return fail(state, `None of the ${state.servers.length} servers resolved${first ? ` (${first.name}: ${first.reason})` : ""}.`);
+  }
+  setStep(state, "adapter", {
+    state: "pass",
+    detail: `${tried} server(s) tried, ${resolved} resolved · the table has every server`,
+  });
+
+  // 3 — the host page that resolved.
+  setStep(state, "capture", {
+    state: "pass",
+    cache: winner.linkHit ? "hit" : "miss",
+    detail: winner.linkHit
+      ? `cache hit (${fmtAge(winner.linkHit.ageMs)}): no browser started · ${winner.stream.url.slice(0, 60)}…`
+      : `${winner.pageUrl.slice(0, 70)} → ${winner.stream.url.slice(0, 60)}… · ${winner.stream.kind}`,
+  });
 
   // 4 — prove it is a stream: one ranged request, the status, the total, the type and real bytes.
   setStep(state, "probe", { state: "running" });
+  const stream = winner.stream;
   const probe = await doFetch(stream.url, {
     headers: { ...stream.headers, Range: "bytes=0-1023" },
     redirect: "follow",
@@ -376,7 +396,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   if (first.length < 16) {
     return fail(state, `The media URL answered HTTP ${probe.status} but sent ${first.length} byte(s), so the stream is empty.`);
   }
-  if (rangeTotal) total = Number(rangeTotal[1]);
+  const total = rangeTotal ? Number(rangeTotal[1]) : 0;
   setStep(state, "probe", {
     state: "pass",
     detail: `HTTP ${probe.status} · ${body.length} byte(s) read · Content-Range ${contentRange || "(none)"} · ${
@@ -396,6 +416,6 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   });
 
   // A real link, probed: keep it for the downloader's five minutes, like any other resolve.
-  if (!stream.live) await putEntry(linkKey, { stream, total } satisfies CachedLink, ttlFor("link"), store);
+  if (!stream.live) await putEntry(keys.link(winner.pageUrl), { stream, total } satisfies CachedLink, ttlFor("link"), store);
   finish(state, "passed", null);
 }

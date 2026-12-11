@@ -6,9 +6,10 @@ import { ErrorNote, PageHeader } from "../parts";
 
 interface Step { id: string; title: string; state: "pending" | "running" | "pass" | "fail"; detail: string; cache: "hit" | "miss" | null }
 interface Frame { seq: number; url: string; data: string }
+interface ServerTry { name: string; adapter: string | null; outcome: "resolved" | "failed"; reason: string; mediaHost: string | null }
 interface Run {
   id: string; input: { id: string; type: "movie" | "tv"; season?: number; episode?: number };
-  running: boolean; startedAt: number; finishedAt: number | null; steps: Step[];
+  running: boolean; startedAt: number; finishedAt: number | null; steps: Step[]; servers: ServerTry[];
   outcome: string | null; error: string | null; frames: number;
 }
 interface Resp { run: Run | null; frames: Frame[] }
@@ -128,6 +129,20 @@ export default function TestModePage() {
                 </li>
               ))}
             </ol>
+          )}
+          {run && run.servers.length > 0 && (
+            <div className="mt-4 border-t border-line pt-3">
+              <p className="mb-2 text-sm font-medium">Servers tried ({run.servers.length})</p>
+              <div className="divide-y divide-line rounded-lg border border-line">
+                {run.servers.map((s, i) => (
+                  <div key={`${s.name}-${i}`} className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 px-3 py-2 text-xs sm:grid-cols-[minmax(0,9rem)_5rem_minmax(0,1fr)]">
+                    <span className="truncate font-medium" title={s.name}>{s.name}{s.adapter ? <span className="text-muted"> · {s.adapter}</span> : null}</span>
+                    <Badge tone={s.outcome === "resolved" ? "green" : "red"} className="justify-self-start">{s.outcome}</Badge>
+                    <span className="col-span-2 break-words text-muted sm:col-span-1">{s.mediaHost ? `${s.mediaHost} · ` : ""}{s.reason}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
           {run && !run.running && (
             <p className="mt-4 border-t border-line pt-3 text-sm">

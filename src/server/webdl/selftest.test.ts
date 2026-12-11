@@ -73,7 +73,9 @@ describe("test mode", () => {
     const source = final.steps[0];
     expect(source.detail).toContain("2 server(s): Streamtape, Streamplay");
     expect(source.cache).toBe("miss");
-    expect(final.steps[1].detail).toContain("skipped: Streamplay (no adapter)");
+    expect(final.steps[1].detail).toContain("1 server(s) tried, 1 resolved");
+    expect(final.servers.map((s) => [s.name, s.outcome])).toEqual([["Streamtape", "resolved"], ["Streamplay", "failed"]]);
+    expect(final.servers[1].reason).toContain("no host adapter");
     expect(final.steps[2].detail).toMatch(/^https?:\/\//);
     expect(final.steps[3].detail).toContain("HTTP 206");
     expect(final.steps[3].detail).toContain("Content-Range bytes 0-1023/1526089411");
@@ -106,7 +108,7 @@ describe("test mode", () => {
     await selfTestSettled();
     const final = selfTestView(0).run!;
     expect(link).not.toHaveBeenCalled();
-    expect(final.steps[1].detail).toContain("given by hand");
+    expect(final.servers[0].adapter).toBe("streamtape");
     expect(final.outcome).toBe("passed");
   });
 
@@ -122,7 +124,8 @@ describe("test mode", () => {
     await selfTestSettled();
     const final = selfTestView(0).run!;
     expect(final.outcome).toBe("failed");
-    expect(final.error).toBe("The source refused the Streamtape link with a Cloudflare challenge, so the host page never opened.");
+    expect(final.error).toContain("None of the 2 servers resolved");
+    expect(final.error).toContain("Streamtape: The source blocked the request");
   });
 
   it("fails step 3 with one plain sentence when a challenge page blocks the host", async () => {
@@ -141,10 +144,11 @@ describe("test mode", () => {
     await selfTestSettled();
     const final = selfTestView(0).run!;
     expect(final.outcome).toBe("failed");
-    expect(final.steps[2].state).toBe("fail");
+    expect(final.steps[1].state).toBe("fail");
     expect(final.error).toContain("challenge page that never passed");
     expect(final.error).toContain("Just a moment...");
     expect(final.error).not.toContain("WebdlError");
+    expect(final.servers[0].outcome).toBe("failed");
     expect(final.steps[3].state).toBe("pending");
   });
 
