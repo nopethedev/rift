@@ -92,7 +92,11 @@ function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => P
       </div>
       <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1 text-xs text-white/70">
         <span className="text-lg font-bold tabular-nums text-white drop-shadow">{(d.progress * 100).toFixed(d.progress >= 1 ? 0 : 1)}%</span>
-        {active && <><span>↓ {fmtSpeed(d.downloadSpeed)}</span>{!d.host && <span>ETA {fmtEta(d.eta)}</span>}</>}
+        {(d.status === "downloading" || d.status === "metadata") && (
+          <>
+            <span>↓ {fmtSpeed(d.downloadSpeed)}</span>{!d.host && <span>ETA {fmtEta(d.eta)}</span>}
+          </>
+        )}
         {d.host ? <span>web host · no peers</span> : <><span>↑ {fmtSpeed(d.uploadSpeed)}</span><span>{d.peers} peers</span><span>ratio {d.ratio.toFixed(2)}</span></>}
       </div>
       {d.error && <ErrorNote msg={d.error} />}
