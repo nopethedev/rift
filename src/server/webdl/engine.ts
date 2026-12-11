@@ -16,8 +16,10 @@ import { WebdlError } from "./types";
 export interface CaptureOptions {
   pageUrl: string;
   host: string;
-  /** Overall budget for loading the page and catching the stream. */
+  /** Budget for one browser attempt (load + challenge + first media request). */
   timeoutMs?: number;
+  /** How many fresh browser attempts to make when the challenge does not take. */
+  attempts?: number;
   headless?: boolean;
   /** Proxy URL for a residential IP, when the host blocks datacenter ranges. */
   proxy?: string;
@@ -40,6 +42,20 @@ export interface CaptureResult {
 
 const DEFAULT_TIMEOUT = 90_000;
 
+/** Extra headers/lines a host needs are not our business: only the proxy can be set per host. */
+const hostKey = (host: string) => host.replace(/[^a-z0-9]/gi, "_").toUpperCase();
+
+/**
+ * Proxy for one host. `WEB_DL_PROXY_<HOST>` wins over `WEB_DL_PROXY`, so a residential IP can be used only where the host
+ * blocks datacenter ranges (for example `WEB_DL_PROXY_VOE=http://user:pass@host:port`).
+ */
+export function proxyForHost(host: string): string | undefined {
+  return process.env[`WEB_DL_PROXY_${hostKey(host)}`] || process.env.WEB_DL_PROXY || undefined;
+}
+
+/** Fresh-browser attempts per resolve (2 by default: a Turnstile that failed once rarely takes on the same context). */
+export const captureAttempts = () => Math.min(4, Math.max(1, Number(process.env.WEB_DL_CHALLENGE_ATTEMPTS) || 3));
+
 export const camoufoxPython = () => process.env.CAMOUFOX_PYTHON || "python3";
 export const camoufoxScript = () => process.env.CAMOUFOX_SCRIPT || path.join(process.cwd(), "scripts", "camoufox", "capture.py");
 
@@ -53,12 +69,14 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
   }
 
   const timeoutMs = opts.timeoutMs ?? (Number(process.env.WEB_DL_TIMEOUT_MS) || DEFAULT_TIMEOUT);
+  const attempts = opts.attempts ?? captureAttempts();
   const job = {
     url: opts.pageUrl,
     host: opts.host,
     timeoutMs,
+    attempts,
     headless: opts.headless ?? process.env.WEB_DL_HEADLESS !== "false",
-    proxy: opts.proxy ?? process.env.WEB_DL_PROXY ?? null,
+    proxy: opts.proxy ?? proxyForHost(opts.host) ?? null,
     clickText: opts.clickText ?? [],
     settleMs: opts.settleMs ?? 5000,
     humanize: process.env.WEB_DL_HUMANIZE !== "false",
@@ -77,10 +95,12 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
   let stderr = "";
   let failure: string | null = null;
 
+  // One attempt can use the whole timeout; every retry needs its own time before this kill switch fires.
+  const budgetMs = timeoutMs * attempts + 30_000;
   const killTimer = setTimeout(() => {
-    failure = failure ?? `the browser did not finish within ${Math.round(timeoutMs / 1000)} s`;
+    failure = failure ?? `the browser did not finish within ${Math.round(budgetMs / 1000)} s (${attempts} attempt(s))`;
     child.kill("SIGKILL");
-  }, timeoutMs + 15_000);
+  }, budgetMs);
 
   await new Promise<void>((resolve, reject) => {
     const onFail = (e: NodeJS.ErrnoException) => {
