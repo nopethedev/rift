@@ -1,7 +1,8 @@
 import "server-only";
+import path from "node:path";
 import { db } from "./db";
 import { env } from "./config";
-import path from "node:path";
+import { DEFAULT_STREAM_SOURCE, type StreamSource } from "./ondemand-source";
 
 export interface Settings {
   setupComplete: boolean;
@@ -38,6 +39,8 @@ export interface Settings {
   /** On-demand streaming (torrent -> player, temporary cache): max simultaneous streams (0 = off) and who may start one. */
   onDemandMaxStreams: number;
   onDemandAccess: "admins" | "everyone";
+  /** What an on-demand stream plays from: the torrent client, the stored web host page, or both (torrent first). */
+  streamSource: StreamSource;
   /** ISO 639-1 codes searched / auto-fetched, in order of preference. */
   subtitleLanguages: string[];
   /** Automatic subtitles: speech recognition (OpenAI Whisper, runs on the worker's CPU; nothing leaves your server). */
@@ -139,6 +142,7 @@ export const defaultSettings = (): Settings => ({
   whisperAccess: "everyone",
   onDemandMaxStreams: Math.max(0, Number(process.env.STREAM_MAX_SESSIONS) || 3),
   onDemandAccess: "admins",
+  streamSource: DEFAULT_STREAM_SOURCE,
   musicSource: "local",
   discordClientId: "",
   musicEngine: "auto",

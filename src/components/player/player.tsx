@@ -22,11 +22,14 @@ const codecLabel = (c: string) => ({ eac3: "Dolby Digital+", ac3: "Dolby Digital
 
 type Menu = null | "subs" | "audio" | "quality" | "speed";
 
-export function Player({ fileId, torrent = false }: { fileId: string; torrent?: boolean }) {
-  // Torrent streams: served by /api/ondemand/:id, kept alive by a heartbeat, no server transcode.
-  const urls = torrent
-    ? { info: `/api/ondemand/${fileId}/info`, file: `/api/ondemand/${fileId}/file`, beat: `/api/ondemand/${fileId}` }
-    : { info: `/api/media/${fileId}/info`, file: `/api/stream/${fileId}`, beat: "" };
+export function Player({ fileId, torrent = false, web = false }: { fileId: string; torrent?: boolean; web?: boolean }) {
+  // Torrent streams: served by /api/ondemand/:id. Web host streams: proxied by /api/ondemand/web/:id. Both keep the
+  // session alive with a heartbeat and cannot be transcoded on the server.
+  const urls = web
+    ? { info: `/api/ondemand/web/${fileId}/info`, file: `/api/ondemand/web/${fileId}/file`, beat: `/api/ondemand/web/${fileId}` }
+    : torrent
+      ? { info: `/api/ondemand/${fileId}/info`, file: `/api/ondemand/${fileId}/file`, beat: `/api/ondemand/${fileId}` }
+      : { info: `/api/media/${fileId}/info`, file: `/api/stream/${fileId}`, beat: "" };
   const router = useRouter();
   const videoRef = useRef<HTMLVideoElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -67,7 +70,9 @@ export function Player({ fileId, torrent = false }: { fileId: string; torrent?: 
   const [aiBusy, setAiBusy] = useState(false);
   const [aiMsg, setAiMsg] = useState("");
 
-  const duration = info?.durationSec ?? 0;
+  // A web host stream carries no duration table: the <video> element reports it once the metadata is in.
+  const [elDuration, setElDuration] = useState(0);
+  const duration = info?.durationSec || elDuration || 0;
 
   /* ---- load info ---- */
   useEffect(() => {
@@ -157,7 +162,9 @@ export function Player({ fileId, torrent = false }: { fileId: string; torrent?: 
     setError("");
 
     (async () => {
-      const d = decide(info, audioOrdinal, forceHls && !torrent ? "hls" : undefined);
+      const d = web
+        ? { mode: "direct" as const, reason: "Web host · direct play", audioTranscode: false }
+        : decide(info, audioOrdinal, forceHls && !torrent ? "hls" : undefined);
       setMode(d.mode);
       setDetail(d.reason);
       if (torrent && d.mode === "hls") {
@@ -238,6 +245,7 @@ export function Player({ fileId, torrent = false }: { fileId: string; torrent?: 
       waiting: () => setBusy(true),
       playing: () => setBusy(false),
       canplay: () => setBusy(false),
+      loadedmetadata: () => setElDuration(Number.isFinite(v.duration) ? v.duration : 0),
       volumechange: () => { setVolume(v.volume); setMuted(v.muted); },
       ended: () => { if (info?.next) setNextIn(0); },
     };
@@ -258,7 +266,7 @@ export function Player({ fileId, torrent = false }: { fileId: string; torrent?: 
   /* ---- progress heartbeat + stream registration ---- */
   const save = useCallback((force = false) => {
     const v = videoRef.current;
-    if (torrent || !v || !info || (!force && Date.now() - lastSave.current < 9000)) return;
+    if (torrent || web || !v || !info || (!force && Date.now() - lastSave.current < 9000)) return;
     lastSave.current = Date.now();
     fetch("/api/progress", {
       method: "POST", keepalive: true, headers: { "content-type": "application/json" },
@@ -266,17 +274,18 @@ export function Player({ fileId, torrent = false }: { fileId: string; torrent?: 
     }).catch(() => {});
   }, [fileId, info, mode, detail, torrent]);
   useEffect(() => { if (playing) save(); }, [time, playing, save]);
-  // Torrent streams: heartbeat every 15 s (even while paused) so the server keeps the data; ~1 min of silence deletes it.
+  // Torrent and web host streams: heartbeat every 15 s (even while paused) so the server keeps the session; ~1 min of
+  // silence deletes it.
   useEffect(() => {
-    if (!torrent) return;
+    if (!torrent && !web) return;
     const beat = () => fetch(urls.beat, { method: "POST", keepalive: true, headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "heartbeat" }) }).catch(() => {});
     beat();
     const t = setInterval(beat, 15000);
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [torrent, fileId]);
+  }, [torrent, web, fileId]);
   useEffect(() => {
-    if (torrent) return;
+    if (torrent || web) return;
     const sid = streamId.current;
     const bye = () => { save(true); fetch(`/api/progress?streamId=${sid}`, { method: "DELETE", keepalive: true }).catch(() => {}); };
     window.addEventListener("pagehide", bye);
@@ -426,7 +435,7 @@ export function Player({ fileId, torrent = false }: { fileId: string; torrent?: 
           <AlertTriangle className="size-12 text-amber-400" />
           <p className="max-w-lg text-lg">{error}</p>
           <div className="flex gap-3">
-            {mode !== "hls" && !torrent && <button onClick={() => { setError(""); startAtRef.current = videoRef.current?.currentTime ?? null; setForceHls(true); }} className="btn-primary rounded-lg px-5 py-2.5 font-semibold">Try server transcode</button>}
+            {mode !== "hls" && !torrent && !web && <button onClick={() => { setError(""); startAtRef.current = videoRef.current?.currentTime ?? null; setForceHls(true); }} className="btn-primary rounded-lg px-5 py-2.5 font-semibold">Try server transcode</button>}
             <button onClick={back} className="rounded-lg border border-white/20 px-5 py-2.5 font-semibold hover:bg-white/10">Go back</button>
           </div>
         </div>
@@ -506,7 +515,7 @@ export function Player({ fileId, torrent = false }: { fileId: string; torrent?: 
                       </MenuItem>
                     ))}
                     {!info.subtitles.length && !info.ai?.mayStart && <p className="px-4 py-2 text-xs text-white/50">No subtitles available</p>}
-                    {!torrent && info.ai?.mayStart && (
+                    {!torrent && !web && info.ai?.mayStart && (
                       <div className="border-t border-white/10 py-1">
                         <p className="px-4 pt-1 text-[11px] font-semibold uppercase tracking-wide text-white/50">Generate with AI</p>
                         <button disabled={aiBusy} onClick={() => void startAi(false)} className="flex w-full items-center gap-2 whitespace-nowrap px-4 py-2 text-left text-violet-300 hover:bg-white/10 disabled:opacity-50"><Sparkles className="size-4" /> Spoken language</button>
@@ -514,8 +523,8 @@ export function Player({ fileId, torrent = false }: { fileId: string; torrent?: 
                         {aiMsg && <p role="alert" className="max-w-56 whitespace-normal px-4 py-1 text-xs text-red-300">{aiMsg}</p>}
                       </div>
                     )}
-                    {!torrent && !info.ai?.available && !info.subtitles.some((s) => s.auto) && info.ai?.reason && !info.subtitles.length && <p className="max-w-56 whitespace-normal px-4 py-2 text-[11px] text-white/40">{info.ai.reason}</p>}
-                    {info.canFindSubtitles && !torrent && (
+                    {!torrent && !web && !info.ai?.available && !info.subtitles.some((s) => s.auto) && info.ai?.reason && !info.subtitles.length && <p className="max-w-56 whitespace-normal px-4 py-2 text-[11px] text-white/40">{info.ai.reason}</p>}
+                    {info.canFindSubtitles && !torrent && !web && (
                       <button onClick={() => { videoRef.current?.pause(); setMenu(null); setFinder(true); }} className="flex w-full items-center gap-2 whitespace-nowrap border-t border-white/10 px-4 py-2 text-left text-violet-300 hover:bg-white/10"><Search className="size-4" /> Find online…</button>
                     )}
                   </MenuBtn>
@@ -526,7 +535,7 @@ export function Player({ fileId, torrent = false }: { fileId: string; torrent?: 
                       </MenuItem>
                     ))}
                   </MenuBtn>
-                  {!torrent && <MenuBtn icon={<Settings className="size-6" />} label="Quality" open={menu === "quality"} onToggle={() => setMenu(menu === "quality" ? null : "quality")}>
+                  {!torrent && !web && <MenuBtn icon={<Settings className="size-6" />} label="Quality" open={menu === "quality"} onToggle={() => setMenu(menu === "quality" ? null : "quality")}>
                     {mode !== "hls" && <MenuItem checked={quality === "auto"} onClick={() => pickQuality("auto")}>Original{info.video ? ` (${info.video.height}p)` : ""}</MenuItem>}
                     {mode === "hls" && <MenuItem checked={quality === "auto"} onClick={() => pickQuality("auto")}>Auto</MenuItem>}
                     {(mode === "hls" && heights.length ? heights : info.ladder.filter((h) => !info.video || h <= info.video.height)).map((h) => (

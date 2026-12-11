@@ -28,8 +28,13 @@ function Inner() {
     if (sent.current === tries) return; // React strict mode runs effects twice in dev
     sent.current = tries;
     setErr("");
-    api<{ stream: { id: string } }>("/api/ondemand/auto", { method: "POST", body: { type, tmdbId, season, episode, exclude: exclude.length ? exclude : undefined } })
-      .then((r) => router.replace(`/stream/${r.stream.id}`))
+    api<{ stream?: { id: string }; local?: { fileId: string }; web?: { id: string } }>("/api/ondemand/auto", { method: "POST", body: { type, tmdbId, season, episode, exclude: exclude.length ? exclude : undefined } })
+      .then((r) => {
+        // The server decides: a library file, a torrent, or the stored web host page.
+        if (r.local) router.replace(`/watch/${r.local.fileId}`);
+        else if (r.web) router.replace(`/stream/web/${r.web.id}`);
+        else router.replace(`/stream/${r.stream!.id}`);
+      })
       .catch((e: Error) => setErr(e.message));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tries]);

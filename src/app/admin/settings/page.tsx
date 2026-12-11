@@ -10,7 +10,7 @@ type S = {
   storageLimitGB: number; maxActiveDownloads: number; downloadLimitKBps: number; uploadLimitKBps: number; autoImportDownloads: boolean;
   hwaccel: string; transcodeLadder: number[]; maxTranscodeJobs: number; enforceMediabunnyAudio: boolean;
   torrentSearchProviders: string[]; torznabUrl: string; torznabApiKey: string; sessionDays: number;
-  onDemandMaxStreams: number; onDemandAccess: "admins" | "everyone";
+  onDemandMaxStreams: number; onDemandAccess: "admins" | "everyone"; streamSource: "torrent" | "web" | "both";
   opensubtitlesApiKey: string; opensubtitlesUsername: string; opensubtitlesPassword: string; subtitleLanguages: string[];
   whisperEnabled: boolean; whisperAuto: boolean; whisperModel: string; whisperLanguage: string; whisperTranslate: boolean; whisperAccess: "admins" | "everyone"; discordClientId: string;
 };
@@ -152,6 +152,19 @@ export default function SettingsPage() {
             <option value="admins">Administrators only</option>
             <option value="everyone">Everyone with an account</option>
           </Select>
+          <div>
+            <Select label="Stream source" value={s.streamSource} onChange={(e) => set("streamSource", e.target.value as "torrent" | "web" | "both")}>
+              <option value="torrent">Torrent</option>
+              <option value="web">Web host</option>
+              <option value="both">Both (torrent first)</option>
+            </Select>
+            <ul className="mt-2 space-y-0.5 text-xs text-muted">
+              <li><span className="text-white/80">Torrent</span> — peer-to-peer streaming, the way it worked before.</li>
+              <li><span className="text-white/80">Web host</span> — open the stored video-host page and stream it through Rift. No torrent is started; an item with no saved page link shows an error.</li>
+              <li><span className="text-white/80">Both</span> — torrent first; if the torrent cannot start (no peers, no source), the saved web host page is used instead.</li>
+            </ul>
+            <p className="mt-2 text-xs text-muted">A finished file that is already in the library always plays from disk, whatever this says.</p>
+          </div>
           <p className="text-xs text-muted">Only enable &ldquo;Everyone&rdquo; if you are comfortable with what your users may stream: you are responsible for the content that passes through your server.</p>
         </Card>
 
