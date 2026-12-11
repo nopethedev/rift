@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { assertPublicUrl, resolveHostUrl } from "./resolve";
 import { WebdlError } from "./types";
-import { LIVE_PLAYLIST, MASTER_PLAYLIST, MEDIA_PLAYLIST, UA, streamtapeFixture, voeBrokenFixture, voeFixture } from "./fixtures";
+import { LIVE_PLAYLIST, MASTER_PLAYLIST, MEDIA_PLAYLIST, UA, streamtapeFixture, streamtapeLinkOnlyFixture, voeBrokenFixture, voeFixture } from "./fixtures";
 import type { CaptureResult } from "./engine";
 
 function captureOf(f: ReturnType<typeof voeFixture>): CaptureResult {
@@ -88,6 +88,46 @@ describe("resolveHostUrl", () => {
     expect(() => assertPublicUrl("http://127.0.0.1/x")).toThrow(/private/i);
     expect(() => assertPublicUrl("http://192.168.1.10/x")).toThrow(/private/i);
     expect(() => assertPublicUrl("not a url")).toThrow(/valid URL/);
+  });
+});
+
+describe("operator knows only the page URL", () => {
+  it("finds the file on a page that never shows it in the HTML", async () => {
+    // The operator pastes only a page URL. No stream link, token or header is known up front: the page builds the link at
+    // runtime and the adapter has to read the request the player made.
+    const f = streamtapeFixture();
+    expect(f.html).not.toContain("tapecontent");
+    const { stream } = await resolveHostUrl("https://streamtape.com/e/abc123", {
+      capture: async () => captureOf(f),
+      fetchImpl: fakeFetch(),
+    });
+    expect(stream.kind).toBe("mp4");
+    expect(stream.url).toContain("tapecontent.test/get_video.mp4");
+    expect(stream.notes.join(" ")).toMatch(/tapecontent/);
+  });
+
+  it("builds the link from the page script when no request was captured yet", async () => {
+    // Only the page HTML is available (the player had not started). The adapter still returns a stream.
+    const f = streamtapeLinkOnlyFixture();
+    expect(f.requests).toHaveLength(0);
+    const { stream } = await resolveHostUrl("https://streamtape.com/e/abc123", {
+      capture: async () => captureOf(f),
+      fetchImpl: fakeFetch(),
+    });
+    expect(stream.kind).toBe("mp4");
+    expect(stream.url).toBe("https://streamtape.test/get_video?id=abc123&expires=1700000000&token=SECRETTOKEN");
+    expect(stream.headers.Referer).toBe("https://streamtape.com/v/abc123");
+  });
+
+  it("finds the HLS master from the captured traffic when the HTML has no payload", async () => {
+    const f = voeBrokenFixture();
+    const { stream } = await resolveHostUrl("https://voe.sx/e/fixture2", {
+      capture: async () => captureOf(f),
+      fetchImpl: fakeFetch(),
+    });
+    expect(stream.kind).toBe("hls");
+    expect(stream.masterUrl).toBe("https://delivery.voe.test/hls/fixture2/master.m3u8?token=zzz");
+    expect(stream.headers.Cookie).toContain("cf_clearance");
   });
 });
 
