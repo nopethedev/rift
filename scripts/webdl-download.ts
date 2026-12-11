@@ -108,8 +108,13 @@ async function main() {
       console.log(`status:    ${line}${row.error ? ` error=${row.error}` : ""}`);
       last = line;
     }
-    if (["completed", "imported", "error", "paused"].includes(row.status) && !row.error?.startsWith("[webdl] running")) break;
-    if (Date.now() - started > 15 * 60_000) throw new Error("the job did not finish in 15 minutes");
+    // "completed" is not the end: the import (probe, match, library row) runs after it, in the same process.
+    if (["imported", "error", "paused"].includes(row.status)) break;
+    if (row.status === "completed" && Date.now() - started > 5 * 60_000) {
+      console.log("status:    still importing after 5 minutes; the file is complete on disk");
+      break;
+    }
+    if (Date.now() - started > 20 * 60_000) throw new Error("the job did not finish in 20 minutes");
     await sleep(1000);
   }
 
