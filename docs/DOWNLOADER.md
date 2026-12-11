@@ -329,6 +329,44 @@ WEB_DL_PROXY_VOE=http://user:pass@host:port npx tsx scripts/webdl-resolve.ts htt
   import, delete). Torrent rows go to the torrent manager as before.
 - `Download` rows use `infoHash = "web:" + sha1(streamUrl)` (the column is unique and non-null) and
   `magnet = "webdl:<pageUrl>"`, so a paused job can be resolved again.
+### Captcha solver (NopeCHA)
+
+The source's `/l` step answers with a Cloudflare **managed** challenge. Cloudflare shows no turnstile there, so the sidecar
+has nothing to click, and no amount of waiting helps. The owner asked for the **NopeCHA: CAPTCHA Solver** addon by name:
+it is the addon on addons.mozilla.org with the slug `noptcha` (id `2760494`, Mozilla-signed, version 0.6.1). Its content
+script runs inside `challenges.cloudflare.com/cdn-cgi/challenge-platform/*`, which is the frame a managed challenge uses.
+
+- **Where it lives.** `docker/webdl/Dockerfile` downloads
+  `https://addons.mozilla.org/firefox/downloads/file/4846234/noptcha-0.6.1.xpi`, unzips it to `/opt/camoufox-addons/noptcha`
+  and stops the build with a clear error if the download or the `manifest.json` check fails. Camoufox takes extracted addon
+  folders, not an `.xpi`. `uBlock Origin` stays in.
+- **Loading it.** `scripts/camoufox/capture.py` reads `CAMOUFOX_ADDONS` (comma or colon separated folder list). Empty means
+  `/opt/camoufox-addons/noptcha` when that folder exists; `CAMOUFOX_ADDONS=none` turns extensions off; a missing folder logs
+  one line (`addon skipped: ... has no manifest.json`) and the browser starts without addons, as before.
+- **A key is required.** The addon does nothing without a key of its own. The key is **never** in the image and never in git:
+  set `NOPECHA_KEY` in the app's environment. Camoufox loads the addon, the run log shows `nopecha loaded: yes` with the
+  internal uuid, and the key is handed over through the addon's own import page `https://nopecha.com/setup#<key>` (its content
+  script writes it to the addon's storage). The run log then says `nopecha key set: yes`.
+- **Why the import page and not its settings screen.** The addon's settings live in its toolbar popup, and this browser build
+  cannot open `moz-extension://` pages at all: the navigation hangs and no web content may frame them (the addon declares no
+  web-accessible resources). The sidecar tries the popup first, saves the failure as
+  `perf/webdl-<time>-nopecha/nopecha-settings-error.txt`, and then uses the import page; that page is dumped as
+  `nopecha-import.html` with the key replaced by `***`. The import page cannot read the value back from storage, so the log
+  says so in words: *imported through nopecha.com/setup; not re-read from addon storage*.
+- **Disabling it.** `CAMOUFOX_ADDONS=none`, or leave `NOPECHA_KEY` empty: the addon loads, solves nothing, and the run log
+  says `nopecha key set: skipped`.
+
+**Live result with the addon active, no key** (this machine has no `NOPECHA_KEY`): fresh `/s` for `tt0110357` gave key
+`IJR_u`; the log shows `addons: /tmp/noptcha`, `nopecha loaded: yes (uuid 0b9345fa-...)`, `nopecha key set: skipped
+(NOPECHA_KEY is not set)`; `/l?key=IJR_u` showed six challenge rounds with no turnstile frame, strategy 1 and strategy 3
+both got **HTTP 403**, and no JSON parsed. The addon is in the browser and does not help without its key.
+
+**Live result of the key path** (with a placeholder key, to test the mechanism only): the popup failed to open (10 s
+timeout, saved), the import page loaded, listed the key and the log said `nopecha key set: yes`. A placeholder key cannot
+solve anything: `/l` stayed **403** with no JSON. **A real key was not available here, so the solve itself is unproven.**
+
+### The wizard
+
 - The wizard (`src/app/admin/media/new/wizard.tsx`) has two host sources:
   - **From a video host**: page URL, optional TV season/episode, resolve card with variants and notes, then start.
   - **From an ID**: movie/TV toggle, TMDB id (filled from the picked title), IMDb id, season/episode for TV. It calls
