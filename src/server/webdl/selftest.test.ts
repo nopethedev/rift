@@ -34,7 +34,7 @@ function captureOf(over: Partial<CaptureResult> = {}): CaptureResult {
   };
 }
 
-const servers = [{ name: "Streamtape", key: "k1", quality: "720p" }, { name: "Streamplay", key: "k2" }];
+const servers = [{ name: "Streamtape", key: "k1", quality: "720p" }, { name: "Unknownhost", key: "k2" }];
 const probe = (body = new Uint8Array(1024).fill(0x41)): typeof fetch =>
   (async () =>
     new Response(body, {
@@ -71,10 +71,10 @@ describe("test mode", () => {
     expect(final.steps.map((s) => s.state)).toEqual(["pass", "pass", "pass", "pass", "pass"]);
     expect(final.outcome).toBe("passed");
     const source = final.steps[0];
-    expect(source.detail).toContain("2 server(s): Streamtape, Streamplay");
+    expect(source.detail).toContain("2 server(s): Streamtape, Unknownhost");
     expect(source.cache).toBe("miss");
     expect(final.steps[1].detail).toContain("1 server(s) tried, 1 resolved");
-    expect(final.servers.map((s) => [s.name, s.outcome])).toEqual([["Streamtape", "resolved"], ["Streamplay", "failed"]]);
+    expect(final.servers.map((s) => [s.name, s.outcome])).toEqual([["Streamtape", "resolved"], ["Unknownhost", "failed"]]);
     expect(final.servers[1].reason).toContain("no host adapter");
     expect(final.steps[2].detail).toMatch(/^https?:\/\//);
     expect(final.steps[3].detail).toContain("HTTP 206");

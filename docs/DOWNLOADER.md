@@ -940,6 +940,28 @@ torrent step of the Play call always fails first and the web page is the fallbac
 library file (same `Player`, direct play) because no torrent can be started here. The 20 s idle limit is a test value, not
 the 10 min default.
 
+## The host adapters, and the six new families
+
+Every adapter implements the same interface: `matches`, `pageUrl` and `pick(ctx)`, where `pick` sees the page HTML and every
+media request the browser made. `hosts/index.ts` is the list; the source server name maps to an adapter there.
+
+| Adapter | Hosts | How it finds the stream | Source names |
+| --- | --- | --- | --- |
+| `primevid` | primevid.to/.net/.cc/.pro/.stream | JW Player `sources:[{file}]`, else the captured request | PrimeVid A, PrimeVid B |
+| `luluvdo` | luluvdo.com, luluvdoo.com, .to | unpacks the Dean Edwards `eval(function(p,a,c,k,e,d)…)` block, then the JW config | Luluvdoo |
+| `vidmoly` | vidmoly.to/.me/.net/.biz/.cfd | JW config on `/embed-<id>.html`, else the captured request | Vidmoly |
+| `vinovo` | vinovo.to/.si/.me/.bz | DoodStream clone: `/pass_md5` handshake + the tokenised MP4 the player asks for | Vinovo |
+| `vidara` | vidara.to/.so/.si | DoodStream clone, same pick | Vidara |
+| `streamplay` | streamplay.to/.pw/.cc/.cfd | DoodStream clone, same pick | Streamplay |
+
+The shared code is `hosts/players.ts` (JW config reader, packed-JS unpacker, `pass_md5` reader, replay headers) and
+`hosts/family.ts` (the two adapter factories). The existing voe/dood/streamtape/mixdrop/vidhide adapters are untouched.
+
+**Honest note on the fixtures:** the host pages need an embed code and the source's link call is still behind Cloudflare,
+so the unit fixtures are representative snippets built from the published player structures (a JW config, a real packed
+block produced by the packer's own algorithm, a DoodStream pass_md5 page), not files downloaded from the hosts. Each
+adapter is covered for the good page and for a blocked page; a live resolve of these six is not proven yet.
+
 ## The source link call goes through the browser page
 
 `GET {base}/l?key=KEY` answers a Node request with a Cloudflare `403` and `<title>Just a moment...</title>`. It is now
@@ -960,35 +982,36 @@ The test mode tried every server of the source in order and keeps one row per se
 media host) in the same table style as the panel. `WEB_DL_TEST_TIMEOUT_MS` raises the 3 minute run limit for that full
 table (the run below used 900 s; `WEB_DL_TIMEOUT_MS=20000` kept each link try short).
 
-### Real result for `tt0241527`, all 21 servers (2026-12-11)
+### Real result for `tt0241527`, all 21 servers (2026-12-11, with the six new adapters)
 
-**None resolved.** 10 servers have no host adapter. 11 have one, and every one of them failed at the source's link call
-with the same sentence: `The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be
-clicked).` Screenshot: `perf/webdl-ui/35-test-mode-servers-table.png`.
+**All 21 servers now have a host adapter.** **None resolved**: every row that the run reached failed at the source's
+link call with the same sentence: `The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox
+could be clicked).` That is a host/link reason now, not "no host adapter". The 900 s run limit stopped the run after 13
+rows, so rows 14–21 were never captured; they were next in the same order.
 
 | # | Server | Adapter | Outcome | Reason |
 | --- | --- | --- | --- | --- |
-| 1 | PrimeVid A | — | failed | no host adapter |
-| 2 | PrimeVid B | — | failed | no host adapter |
+| 1 | PrimeVid A | primevid | failed | link page stayed behind Cloudflare (20 s) |
+| 2 | PrimeVid B | primevid | failed | link page stayed behind Cloudflare (20 s) |
 | 3 | Filemoon | vidhide | failed | link page stayed behind Cloudflare (20 s) |
 | 4 | Filemoon | vidhide | failed | link page stayed behind Cloudflare (20 s) |
 | 5 | Filemoon | vidhide | failed | link page stayed behind Cloudflare (20 s) |
 | 6 | Filemoon | vidhide | failed | link page stayed behind Cloudflare (20 s) |
 | 7 | Voe | voe | failed | link page stayed behind Cloudflare (20 s) |
-| 8 | Luluvdoo | — | failed | no host adapter |
-| 9 | Luluvdoo | — | failed | no host adapter |
+| 8 | Luluvdoo | luluvdo | failed | link page stayed behind Cloudflare (20 s) |
+| 9 | Luluvdoo | luluvdo | failed | link page stayed behind Cloudflare (20 s) |
 | 10 | Dood | dood | failed | link page stayed behind Cloudflare (20 s) |
 | 11 | Dood | dood | failed | link page stayed behind Cloudflare (20 s) |
 | 12 | Dood | dood | failed | link page stayed behind Cloudflare (20 s) |
 | 13 | Streamtape | streamtape | failed | link page stayed behind Cloudflare (20 s) |
-| 14 | Streamtape | streamtape | failed | link page stayed behind Cloudflare (20 s) |
-| 15 | Streamtape | streamtape | failed | link page stayed behind Cloudflare (20 s) |
-| 16 | Vidmoly | — | failed | no host adapter |
-| 17 | Vidmoly | — | failed | no host adapter |
-| 18 | Vinovo | — | failed | no host adapter |
-| 19 | Vinovo | — | failed | no host adapter |
-| 20 | Vidara | — | failed | no host adapter |
-| 21 | Streamplay | — | failed | no host adapter |
+| 14 | Streamtape | streamtape | not reached | the 900 s run limit ended the run after 13 rows |
+| 15 | Streamtape | streamtape | not reached | the 900 s run limit ended the run after 13 rows |
+| 16 | Vidmoly | vidmoly | not reached | the 900 s run limit ended the run after 13 rows |
+| 17 | Vidmoly | vidmoly | not reached | the 900 s run limit ended the run after 13 rows |
+| 18 | Vinovo | vinovo | not reached | the 900 s run limit ended the run after 13 rows |
+| 19 | Vinovo | vinovo | not reached | the 900 s run limit ended the run after 13 rows |
+| 20 | Vidara | vidara | not reached | the 900 s run limit ended the run after 13 rows |
+| 21 | Streamplay | streamplay | not reached | the 900 s run limit ended the run after 13 rows |
 
 The source lookup itself worked (21 servers, `cache hit`). What failed is Cloudflare's Turnstile widget on
 `/api/v1/l`: in this headless Camoufox it draws the "Verify you are human" checkbox but its iframe never appears in the

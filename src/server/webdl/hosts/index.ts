@@ -5,9 +5,27 @@ import { streamtapeAdapter } from "./streamtape";
 import { doodAdapter } from "./dood";
 import { mixdropAdapter } from "./mixdrop";
 import { vidhideAdapter } from "./vidhide";
+import { primevidAdapter } from "./primevid";
+import { luluvdoAdapter } from "./luluvdo";
+import { vidmolyAdapter } from "./vidmoly";
+import { vinovoAdapter } from "./vinovo";
+import { vidaraAdapter } from "./vidara";
+import { streamplayAdapter } from "./streamplay";
 
 /** Every host we can resolve, in the order of value. Add a file here to support a new host. */
-export const adapters: HostAdapter[] = [voeAdapter, streamtapeAdapter, doodAdapter, mixdropAdapter, vidhideAdapter];
+export const adapters: HostAdapter[] = [
+  voeAdapter,
+  streamtapeAdapter,
+  doodAdapter,
+  mixdropAdapter,
+  vidhideAdapter,
+  primevidAdapter,
+  luluvdoAdapter,
+  vidmolyAdapter,
+  vinovoAdapter,
+  vidaraAdapter,
+  streamplayAdapter,
+];
 
 export function findAdapter(rawUrl: string | URL): HostAdapter | null {
   let url: URL;
@@ -33,6 +51,16 @@ const SOURCE_ALIASES: Record<string, string> = {
   vidhide: "vidhide",
   filemoon: "vidhide",
   filemooncom: "vidhide",
+  // The smaller servers of the source list: the adapter id is in the name.
+  primevid: "primevid",
+  primevida: "primevid",
+  primevidb: "primevid",
+  luluvdo: "luluvdo",
+  luluvdoo: "luluvdo",
+  vidmoly: "vidmoly",
+  vinovo: "vinovo",
+  vidara: "vidara",
+  streamplay: "streamplay",
 };
 
 /**
@@ -74,4 +102,16 @@ export function mapSourceServers(servers: SourceServer[]): SourceServerView[] {
   });
 }
 
-export { voeAdapter, streamtapeAdapter, doodAdapter, mixdropAdapter, vidhideAdapter };
+export {
+  voeAdapter,
+  streamtapeAdapter,
+  doodAdapter,
+  mixdropAdapter,
+  vidhideAdapter,
+  primevidAdapter,
+  luluvdoAdapter,
+  vidmolyAdapter,
+  vinovoAdapter,
+  vidaraAdapter,
+  streamplayAdapter,
+};

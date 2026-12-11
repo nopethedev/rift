@@ -84,14 +84,15 @@ describe("server name → adapter", () => {
     expect(adapterForSourceName("Mixdrop")?.id).toBe("mixdrop");
     expect(adapterForSourceName("Filemoon")?.id).toBe("vidhide");
     expect(adapterForSourceName("Vidhide")?.id).toBe("vidhide");
-    expect(adapterForSourceName("Streamplay")).toBeNull();
+    expect(adapterForSourceName("Streamplay")?.id).toBe("streamplay");
+    expect(adapterForSourceName("Unknownhost")).toBeNull();
     expect(adapterForSourceName("")).toBeNull();
   });
 
   it("skips an unknown server name without dropping the rest", () => {
     const views = mapSourceServers([
       { name: "Filemoon", key: "wKBWM" },
-      { name: "Streamplay", key: "0zCQo" },
+      { name: "Unknownhost", key: "0zCQo" },
       { name: "Voe", key: "tvVoe1" },
     ]);
     expect(views.map((v) => v.adapter)).toEqual(["vidhide", null, "voe"]);
