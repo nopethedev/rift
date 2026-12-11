@@ -1,6 +1,6 @@
 "use client";
 import { useRef, useState } from "react";
-import { ChevronDown, FileDown, Link2, Pause, Play, Plus, RefreshCw, Trash2, Upload } from "lucide-react";
+import { ChevronDown, FileDown, Link2, Pause, Play, Plus, RefreshCw, Square, Trash2, Upload } from "lucide-react";
 import { usePoll } from "@/lib/use-poll";
 import { fmtBytes, tmdbImg } from "@/lib/types";
 import { Badge, Button, Card, Input, Skeleton, api } from "@/components/ui";
@@ -11,9 +11,11 @@ interface D {
   id: string; infoHash: string; name: string; status: string; progress: number; size: number; downloaded: number; downloadSpeed: number; uploadSpeed: number;
   peers: number; ratio: number; eta: number | null; error?: string | null; savePath: string; mediaType?: string | null; tmdbId?: number | null;
   files: { index: number; path: string; size: number; selected: boolean; progress: number }[]; art?: string | null;
+  /** A video-host download (webdl): no peers, no ratio, its own speed. */
+  host?: boolean;
 }
 
-const TONE: Record<string, "green" | "accent" | "amber" | "red" | "default"> = { downloading: "accent", completed: "green", imported: "green", seeding: "green", paused: "amber", error: "red", metadata: "amber", queued: "default", importing: "accent" };
+const TONE: Record<string, "green" | "accent" | "amber" | "red" | "default"> = { downloading: "accent", completed: "green", imported: "green", seeding: "green", paused: "amber", error: "red", metadata: "amber", queued: "default", importing: "accent", interrupted: "amber" };
 
 export default function DownloadsPage() {
   const { data, loading, reload } = usePoll<{ downloads: D[] }>("/api/admin/downloads", 2000);
@@ -67,9 +69,14 @@ function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => P
         </div>
         <Badge tone={TONE[d.status] ?? "default"}>{d.status}</Badge>
         <div className="flex gap-1">
-          {active || d.status === "importing" ? (
+          {d.host && (d.status === "queued" || d.status === "downloading" || d.status === "metadata") ? (
+            <Button size="sm" variant="secondary" title="Cancel and delete the temp files" onClick={() => {
+              if (!confirm(`Cancel "${d.name}"? Its temp files and state are deleted.`)) return;
+              act(() => api(`/api/admin/downloads/${d.id}?deleteFiles=1`, { method: "DELETE" }));
+            }}><Square className="size-4" /></Button>
+          ) : active || d.status === "importing" ? (
             <Button size="sm" variant="secondary" onClick={() => patch({ action: "pause" })} title="Pause"><Pause className="size-4" /></Button>
-          ) : d.status === "paused" || d.status === "error" ? (
+          ) : d.status === "paused" || d.status === "error" || d.status === "interrupted" ? (
             <Button size="sm" variant="secondary" onClick={() => patch({ action: "resume" })} title="Resume"><Play className="size-4" /></Button>
           ) : null}
           {(d.status === "completed" || d.status === "imported" || d.status === "error") && d.progress > 0 && (
@@ -85,8 +92,8 @@ function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => P
       </div>
       <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1 text-xs text-white/70">
         <span className="text-lg font-bold tabular-nums text-white drop-shadow">{(d.progress * 100).toFixed(d.progress >= 1 ? 0 : 1)}%</span>
-        {active && <><span>↓ {fmtSpeed(d.downloadSpeed)}</span><span>ETA {fmtEta(d.eta)}</span></>}
-        <span>↑ {fmtSpeed(d.uploadSpeed)}</span><span>{d.peers} peers</span><span>ratio {d.ratio.toFixed(2)}</span>
+        {active && <><span>↓ {fmtSpeed(d.downloadSpeed)}</span>{!d.host && <span>ETA {fmtEta(d.eta)}</span>}</>}
+        {d.host ? <span>web host · no peers</span> : <><span>↑ {fmtSpeed(d.uploadSpeed)}</span><span>{d.peers} peers</span><span>ratio {d.ratio.toFixed(2)}</span></>}
       </div>
       {d.error && <ErrorNote msg={d.error} />}
       {open && (
