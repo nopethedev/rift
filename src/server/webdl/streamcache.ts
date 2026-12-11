@@ -1,0 +1,410 @@
+/**
+ * A small local cache for one on-demand web playback session.
+ *
+ * The player asks for ranges. The first `WEB_DL_STREAM_PREFETCH` bytes are fetched when the session starts, so playback
+ * begins without waiting for the whole file. Every range the player asks for that is not cached is fetched from the host
+ * then and kept as its own file (`r-<start>-<end>.bin`), so a seek costs only the range it asks for. While the player
+ * plays in order, the cached region grows forward in the background, up to `WEB_DL_STREAM_CACHE_MB`. A range that would
+ * push the cache over the cap trims the oldest ranges first and never the range being played.
+ *
+ * A session is idle when no range request and no heartbeat arrive for `WEB_DL_STREAM_IDLE_MS` milliseconds; the idle
+ * sweep then deletes its files. The same sweep runs once when this module loads, for caches a crash left behind.
+ */
+import "server-only";
+import { createReadStream } from "node:fs";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+const MB = 1024 * 1024;
+const DEFAULT_PREFETCH = 4 * MB;
+const DEFAULT_CAP_MB = 512;
+const DEFAULT_IDLE_MS = 10 * 60_000;
+const EXTEND_MIN_GAP = MB; // start the next background range when the player is this close to the cached end
+
+export interface Range {
+  start: number;
+  end: number;
+  /** Bytes on disk (end - start + 1 unless a partial write was cut short). */
+  bytes: number;
+  /** When the range was fetched: the trim order. */
+  at: number;
+}
+
+interface Meta {
+  version: 1;
+  url: string;
+  headers: Record<string, string>;
+  total: number;
+  contentType: string;
+  ranges: Range[];
+  createdAt: string;
+}
+
+export interface CacheSession {
+  id: string;
+  dir: string;
+  url: string;
+  headers: Record<string, string>;
+  total: number;
+  contentType: string;
+  ranges: Range[];
+  bytes: number;
+  lastSeen: number;
+  /** The range of the request being served now: trimming never removes it. */
+  playing: { start: number; end: number } | null;
+  extending: boolean;
+  /** Range fetches run one at a time per session, so the same gap is never fetched twice. */
+  chain: Promise<void>;
+  capBytes: number;
+  prefetchBytes: number;
+  idleMs: number;
+  created: number;
+}
+
+const sessions = new Map<string, CacheSession>();
+let sweepTimer: ReturnType<typeof setInterval> | null = null;
+let bootDone = false;
+
+const envInt = (name: string, fallback: number): number => {
+  const raw = process.env[name];
+  const n = raw === undefined || raw === "" ? fallback : Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+};
+
+export const prefetchBytes = () => envInt("WEB_DL_STREAM_PREFETCH", DEFAULT_PREFETCH);
+export const capBytes = () => envInt("WEB_DL_STREAM_CACHE_MB", DEFAULT_CAP_MB) * MB;
+export const idleMs = () => envInt("WEB_DL_STREAM_IDLE_MS", DEFAULT_IDLE_MS);
+
+export const cacheRoot = (downloadDir: string) => path.join(downloadDir, "temp", "streams");
+
+const rangeFile = (dir: string, r: Range) => path.join(dir, `r-${r.start}-${r.end}.bin`);
+const metaFile = (dir: string) => path.join(dir, "meta.json");
+
+const fmt = (n: number) => `${(n / MB).toFixed(1)} MB`;
+const log = (msg: string) => console.log(`[ondemand] ${msg}`);
+
+function sweepTimerStart() {
+  if (sweepTimer) return;
+  sweepTimer = setInterval(() => void sweepIdle(sessions, Date.now()), 15_000);
+  sweepTimer.unref?.();
+}
+
+/** Parse `bytes=start-end` (end optional). Returns null when the header is absent or not a single range. */
+export function parseRange(
+  header: string | null,
+  total: number,
+): { start: number; end: number; open: boolean } | null {
+  if (!header) return null;
+  const m = /^bytes=(\d+)-(\d*)$/i.exec(header.trim());
+  if (!m) return null;
+  const start = Number(m[1]);
+  const open = m[2] === "";
+  const end = open ? total - 1 : Math.min(Number(m[2]), total - 1);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) return null;
+  return { start, end, open };
+}
+
+/** The pieces of [start, end] that are not cached yet, in order. */
+export function gapsFor(ranges: Range[], start: number, end: number): Array<{ start: number; end: number }> {
+  const gaps: Array<{ start: number; end: number }> = [];
+  let cursor = start;
+  const sorted = [...ranges].sort((a, b) => a.start - b.start);
+  for (const r of sorted) {
+    if (r.end < cursor) continue;
+    if (r.start > end) break;
+    if (r.start > cursor) gaps.push({ start: cursor, end: r.start - 1 });
+    cursor = Math.max(cursor, r.end + 1);
+    if (cursor > end) break;
+  }
+  if (cursor <= end) gaps.push({ start: cursor, end });
+  return gaps;
+}
+
+/** The cached pieces that cover [start, end], in order. */
+function piecesFor(session: CacheSession, start: number, end: number): Range[] {
+  return [...session.ranges]
+    .filter((r) => r.end >= start && r.start <= end)
+    .sort((a, b) => a.start - b.start);
+}
+
+async function saveMeta(session: CacheSession): Promise<void> {
+  const meta: Meta = {
+    version: 1,
+    url: session.url,
+    headers: session.headers,
+    total: session.total,
+    contentType: session.contentType,
+    ranges: session.ranges,
+    createdAt: new Date(session.created).toISOString(),
+  };
+  await mkdir(session.dir, { recursive: true });
+  await writeFile(metaFile(session.dir), JSON.stringify(meta)).catch(() => {});
+}
+
+async function loadMeta(dir: string): Promise<Meta | null> {
+  try {
+    const raw = JSON.parse(await readFile(metaFile(dir), "utf8")) as Meta;
+    return raw?.version === 1 && typeof raw.total === "number" ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Fetch one range from the host and keep it. The bytes are written to their own file; nothing is buffered twice. */
+async function fetchRange(session: CacheSession, start: number, end: number): Promise<void> {
+  // Another request may have filled this range while this one waited in the chain.
+  if (gapsFor(session.ranges, start, end).length === 0) return;
+  const at = Date.now();
+  session.playing = { start, end };
+  // Make room first: the oldest ranges go, the one being played stays.
+  trim(session, end - start + 1, start, end);
+  const file = path.join(session.dir, `r-${start}-${end}.bin`);
+  const headers: Record<string, string> = { ...session.headers, Range: `bytes=${start}-${end}` };
+  const res = await fetch(session.url, { headers, redirect: "follow" });
+  if (!res.ok || res.status !== 206) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`The host answered HTTP ${res.status} for range ${start}-${end}.`);
+  }
+  await mkdir(session.dir, { recursive: true });
+  const handle = await import("node:fs/promises").then((fs) => fs.open(file, "w"));
+  let bytes = 0;
+  try {
+    const reader = res.body?.getReader();
+    if (reader) {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value?.byteLength) continue;
+        await handle.write(value, 0, value.byteLength, bytes);
+        bytes += value.byteLength;
+      }
+    }
+  } finally {
+    await handle.close();
+  }
+  const range: Range = { start, end: start + bytes - 1, bytes, at };
+  session.ranges.push(range);
+  session.bytes += bytes;
+  log(`cache ${session.id}: host range ${start}-${range.end} (${fmt(bytes)}) kept`);
+  await saveMeta(session);
+}
+
+/** Delete the oldest ranges until `need` more bytes fit. Never touches the range being played. */
+function trim(session: CacheSession, need: number, playStart: number, playEnd: number): void {
+  if (session.bytes + need <= session.capBytes) return;
+  const playing = { start: playStart, end: playEnd };
+  const oldest = [...session.ranges].sort((a, b) => a.at - b.at);
+  let removed = 0;
+  let freed = 0;
+  for (const r of oldest) {
+    if (session.bytes + need <= session.capBytes) break;
+    if (r.end >= playing.start && r.start <= playing.end) continue;
+    session.ranges = session.ranges.filter((x) => x !== r);
+    session.bytes -= r.bytes;
+    removed += r.bytes;
+    freed += 1;
+    void rm(rangeFile(session.dir, r), { force: true }).catch(() => {});
+  }
+  if (removed) log(`cache ${session.id}: cap ${fmt(session.capBytes)} reached, trimmed ${freed} range(s), ${fmt(removed)}`);
+}
+
+/** The next bytes after the cached end, so sequential playback stays ahead. */
+async function extend(session: CacheSession): Promise<void> {
+  if (session.extending) return;
+  session.extending = true;
+  try {
+    while (session.ranges.length) {
+      const last = Math.max(...session.ranges.map((r) => r.end));
+      const next = last + 1;
+      if (next >= session.total) return;
+      if (session.bytes + 1 > session.capBytes) return; // full: nothing more to keep
+      const end = Math.min(session.total - 1, next + session.prefetchBytes - 1);
+      const from = next;
+      session.chain = session.chain.then(() => fetchRange(session, from, end));
+      await session.chain;
+      if (session.playing && session.playing.end < next - EXTEND_MIN_GAP) return; // the player is not following
+    }
+  } catch (e) {
+    log(`cache ${session.id}: background extend stopped: ${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    session.extending = false;
+  }
+}
+
+export interface StartCacheInput {
+  id: string;
+  root: string;
+  url: string;
+  headers?: Record<string, string>;
+  total: number;
+  contentType?: string;
+  prefetch?: number;
+  cap?: number;
+  idle?: number;
+}
+
+/** Start a session and fetch the first bytes so the player can begin. */
+export async function startCache(input: StartCacheInput): Promise<CacheSession> {
+  if (!bootDone) {
+    bootDone = true;
+    await bootSweep(input.root).catch(() => {});
+  }
+  sweepTimerStart();
+  const existing = sessions.get(input.id);
+  if (existing) return existing;
+  const dir = path.join(input.root, input.id);
+  await mkdir(dir, { recursive: true });
+  const session: CacheSession = {
+    id: input.id,
+    dir,
+    url: input.url,
+    headers: input.headers ?? {},
+    total: input.total,
+    contentType: input.contentType ?? "video/mp4",
+    ranges: [],
+    bytes: 0,
+    lastSeen: Date.now(),
+    playing: null,
+    extending: false,
+    chain: Promise.resolve(),
+    capBytes: input.cap ?? capBytes(),
+    prefetchBytes: input.prefetch ?? prefetchBytes(),
+    idleMs: input.idle ?? idleMs(),
+    created: Date.now(),
+  };
+  sessions.set(input.id, session);
+  if (session.total > 0) {
+    const end = Math.min(session.total - 1, session.prefetchBytes - 1);
+    const t0 = Date.now();
+    try {
+      await fetchRange(session, 0, end);
+      log(`stream ${session.id}: prefetch ${fmt(session.bytes)} in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+    } catch (e) {
+      log(`stream ${session.id}: prefetch failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    session.playing = null;
+  }
+  return session;
+}
+
+export const getCache = (id: string): CacheSession | undefined => sessions.get(id);
+
+export function touchCache(id: string): boolean {
+  const s = sessions.get(id);
+  if (!s) return false;
+  s.lastSeen = Date.now();
+  return true;
+}
+
+/** Delete one session's files now (cancel, stop, idle). */
+export async function stopCache(id: string, reason = "stopped"): Promise<void> {
+  const s = sessions.get(id);
+  if (!s) return;
+  sessions.delete(id);
+  const size = s.bytes;
+  await rm(s.dir, { recursive: true, force: true }).catch(() => {});
+  log(`stream ${id}: ${reason} cache deleted (${fmt(size)})`);
+}
+
+/**
+ * Serve [start, end] from the cache and fetch only what is missing. Returns the response parts so the route can send a
+ * plain progressive HTTP answer with Range, Content-Length and Accept-Ranges.
+ */
+export async function serveCacheRange(
+  id: string,
+  start: number,
+  end: number,
+): Promise<{ status: 200 | 206; headers: Record<string, string>; body: ReadableStream<Uint8Array> }> {
+  const session = sessions.get(id);
+  if (!session) throw new Error("Cache session not found");
+  session.lastSeen = Date.now();
+  session.playing = { start, end };
+  // Was the player at the edge of what we had? Only then is it playing in order and worth extending.
+  const cachedEnd = session.ranges.length ? Math.max(...session.ranges.map((r) => r.end)) : -1;
+  const followingEdge = end >= cachedEnd - EXTEND_MIN_GAP;
+  const gaps = gapsFor(session.ranges, start, end);
+  if (gaps.length) {
+    session.chain = session.chain.then(async () => {
+      for (const gap of gapsFor(session.ranges, start, end)) {
+        log(`cache ${id}: not cached ${gap.start}-${gap.end}, fetching that range now`);
+        await fetchRange(session, gap.start, gap.end);
+      }
+    });
+    await session.chain;
+  }
+  const pieces = piecesFor(session, start, end);
+
+  const streams = pieces.map((r) =>
+    createReadStream(rangeFile(session.dir, r), { start: Math.max(0, start - r.start), end: Math.min(r.end, end) - r.start }),
+  );
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      let i = 0;
+      const next = () => {
+        if (i >= streams.length) {
+          controller.close();
+          return;
+        }
+        const stream = streams[i++];
+        stream.on("data", (chunk) => controller.enqueue(new Uint8Array(chunk as Buffer)));
+        stream.on("end", next);
+        stream.on("error", (e) => controller.error(e));
+      };
+      next();
+    },
+    cancel() {
+      for (const s of streams) s.destroy();
+    },
+  });
+  const length = end - start + 1;
+  // Sequential playback: grow the cache in the background while the player follows.
+  if (!gaps.length && followingEdge) void extend(session);
+  session.playing = null;
+  return {
+    status: start === 0 && end === session.total - 1 ? 200 : 206,
+    headers: {
+      "content-type": session.contentType,
+      "content-length": String(length),
+      "content-range": `bytes ${start}-${end}/${session.total}`,
+      "accept-ranges": "bytes",
+      "cache-control": "no-store",
+    },
+    body,
+  };
+}
+
+/** Delete the caches of sessions with no range request and no heartbeat for their idle limit. */
+export async function sweepIdle(map: Map<string, CacheSession> = sessions, now = Date.now()): Promise<string[]> {
+  const removed: string[] = [];
+  for (const [id, s] of [...map]) {
+    if (now - s.lastSeen < s.idleMs) continue;
+    map.delete(id);
+    const size = s.bytes;
+    await rm(s.dir, { recursive: true, force: true }).catch(() => {});
+    log(`stream ${id}: idle ${Math.round((now - s.lastSeen) / 1000)} s: cache deleted (${fmt(size)})`);
+    removed.push(id);
+  }
+  return removed;
+}
+
+/** At boot: delete cache folders that a crash left, judged by the age of their meta file. */
+export async function bootSweep(root: string, limit?: number): Promise<string[]> {
+  const removed: string[] = [];
+  const idle = limit ?? idleMs();
+  for (const name of await readdir(root).catch(() => [] as string[])) {
+    const dir = path.join(root, name);
+    const info = await stat(dir).catch(() => null);
+    if (!info?.isDirectory()) continue;
+    const meta = await loadMeta(dir);
+    const age = Date.now() - (info.mtimeMs || 0);
+    if (age < idle) {
+      if (meta) continue;
+      continue;
+    }
+    const size = meta?.ranges?.reduce((n, r) => n + (r.bytes ?? 0), 0) ?? 0;
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    log(`stream ${name}: idle ${Math.round(age / 1000)} s at boot: cache deleted (${fmt(size)})`);
+    removed.push(name);
+  }
+  return removed;
+}

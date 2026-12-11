@@ -6,8 +6,10 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
 import { HttpError } from "./api";
+import { getSettings } from "./settings";
 import { resolveHostUrl } from "./webdl/resolve";
 import type { ResolvedStream } from "./webdl/types";
+import { cacheRoot, getCache, parseRange, prefetchBytes, serveCacheRange, startCache, stopCache, touchCache } from "./webdl/streamcache";
 
 export type WebStreamStatus = "resolving" | "ready" | "error";
 
@@ -108,6 +110,17 @@ async function resolve(session: Session) {
     })();
     session.status = "ready";
     console.log(`[ondemand] web ${session.id}: ${stream.host} -> ${size} byte(s) (${session.contentType ?? "unknown type"})`);
+    if (size > 0) {
+      const settings = await getSettings();
+      await startCache({
+        id: session.id,
+        root: cacheRoot(settings.downloadDir),
+        url: stream.url,
+        headers: stream.headers,
+        total: size,
+        contentType: session.contentType ?? "video/mp4",
+      }).catch((e) => console.log(`[ondemand] web ${session.id}: cache start failed: ${e instanceof Error ? e.message : String(e)}`));
+    }
   } catch (e) {
     session.status = "error";
     session.error = e instanceof Error ? e.message : String(e);
@@ -152,42 +165,64 @@ export function getWebStream(id: string): WebStreamView {
   return publicView(s);
 }
 
-/** Counts as a heartbeat. */
+/** Counts as a heartbeat: it also keeps the cache of this session alive. */
 export function touchWebStream(id: string): WebStreamView {
   const s = sessions.get(id);
   if (!s) throw new HttpError(404, "Stream not found");
   s.lastSeen = Date.now();
+  touchCache(id);
   return publicView(s);
 }
 
 export const isWebStreamOwner = (id: string, userId: string): boolean => sessions.get(id)?.ownerId === userId;
 
+/** Stop: the cache files go now, not at the next idle sweep. */
 export function destroyWebStream(id: string): void {
   sessions.delete(id);
+  void stopCache(id, "cancelled");
 }
 
-/** One proxied range. The upstream request carries the captured Referer / Origin / Cookie / User-Agent. */
+/**
+ * One range for the player. Plain progressive HTTP: 206 with Content-Range and Content-Length for a range, 200 for the
+ * whole file. The bytes come from the session cache; a range that is not cached yet is fetched then. The upstream request
+ * carries the captured Referer / Origin / Cookie / User-Agent.
+ */
 export async function openWebStream(id: string, range: string | null): Promise<Response> {
   const s = sessions.get(id);
   if (!s) throw new HttpError(404, "Stream not found");
   if (s.status === "resolving") throw new HttpError(409, "Stream is not ready yet");
   if (s.status !== "ready" || !s.stream) throw new HttpError(409, s.error ?? "Stream is not ready");
   s.lastSeen = Date.now();
-  const headers: Record<string, string> = { ...s.stream.headers };
-  if (range) headers.Range = range;
-  const res = await fetch(s.stream.url, { headers, redirect: "follow" });
-  if (!res.ok && res.status !== 206) {
-    await res.body?.cancel().catch(() => {});
-    throw new HttpError(res.status === 404 ? 404 : 502, `The host answered HTTP ${res.status} for this stream.`);
+  if (!s.stream || s.fileSize <= 0) throw new HttpError(409, "Stream size is not known");
+  if (!getCache(id)) {
+    const settings = await getSettings();
+    await startCache({
+      id,
+      root: cacheRoot(settings.downloadDir),
+      url: s.stream.url,
+      headers: s.stream.headers,
+      total: s.fileSize,
+      contentType: s.contentType ?? "video/mp4",
+    });
+  } else {
+    touchCache(id);
   }
-  const out: Record<string, string> = {
-    "content-type": res.headers.get("content-type") ?? s.contentType ?? "application/octet-stream",
-    "accept-ranges": "bytes",
-    "cache-control": "no-store",
-  };
-  for (const h of ["content-length", "content-range"]) {
-    const v = res.headers.get(h);
-    if (v) out[h] = v;
+  const asked = parseRange(range, s.fileSize);
+  if (asked === null && range) throw new HttpError(416, "Only a single byte range is supported");
+  const start = asked?.start ?? 0;
+  // The host caps one answer at a few MB, so an open range is answered in one bounded 206 chunk; the player asks for the
+  // next one as it plays. This is plain progressive HTTP, the same thing a CDN does.
+  const chunk = prefetchBytes();
+  const end = asked && !asked.open ? asked.end : Math.min(s.fileSize - 1, start + chunk - 1);
+  try {
+    const out = await serveCacheRange(id, start, end);
+    return new Response(out.body, { status: out.status, headers: out.headers });
+  } catch (e) {
+    const status = (e as { status?: number }).status ?? 502;
+    throw new HttpError(status, e instanceof Error ? e.message : String(e));
   }
-  return new Response(res.body, { status: res.status, headers: out });
 }
+
+/** Bytes of a finished prefetch, for the log and the tests. */
+export const streamCacheBytes = (id: string): number => getCache(id)?.bytes ?? 0;
+export const streamPrefetchBytes = (): number => prefetchBytes();
