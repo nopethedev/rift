@@ -50,15 +50,17 @@ export function reasonKey(reason: string): string {
   return first.length > 60 ? `${first.slice(0, 57)}…` : first;
 }
 
-/** One line: total, resolved, failed, not reached, then each distinct reason with its count. */
+/**
+ * One line: total, resolved, failed, not reached, then each distinct reason with its count. Counted from the row state,
+ * so a pending or running row is never reported as a failure.
+ */
 export function summarizeRows(rows: Pick<ServerTry, "outcome" | "reason">[], total: number): string {
-  const notReachedRows = rows.filter((r) => r.reason.startsWith(NOT_REACHED)).length;
   const resolved = rows.filter((r) => r.outcome === "resolved").length;
-  const failed = rows.length - resolved - notReachedRows;
-  const notReached = notReachedRows + Math.max(0, total - rows.length);
+  const failed = rows.filter((r) => r.outcome === "failed").length;
+  const notReached = Math.max(0, total - resolved - failed);
   const counts = new Map<string, number>();
   for (const row of rows) {
-    if (row.outcome === "resolved" || row.reason.startsWith(NOT_REACHED)) continue;
+    if (row.outcome !== "failed") continue;
     const key = reasonKey(row.reason);
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }

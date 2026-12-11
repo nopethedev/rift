@@ -1135,12 +1135,33 @@ media URL, and the headers needed to replay it.
   episode for TV, and an optional **host page URL**. Leave that empty to ask the source for a link; fill it to open a
   known host page when the source's link call is blocked (a hand-given page always opens the browser, so it never takes
   the link cache).
-- **Steps and states:** each step is pending, running, pass or fail. A fail carries one plain sentence, for example
-  `The source refused the Filemoon link with a Cloudflare challenge, so the host page never opened.` The source and host
-  link steps show `cache hit (age)` or `cache miss`.
-- **Live frames:** while step 3 runs, `capture.py` sends a JPEG screenshot about every 0.3 s (`frames: true` in the job).
-  The runner keeps the last 40 in memory, the page polls every 250 ms, and the newest frame is shown with the current URL.
-  Frames stop when the run ends, the last one stays, and nothing is written to disk.
+- **Steps and states:** each step is pending, running, pass, fail, or info. `info` means there is nothing to prove for
+  that step. A fail carries one plain sentence, for example `The source refused the Filemoon link with a Cloudflare
+  challenge, so the host page never opened.` The source and host link steps show `cache hit (age)` or `cache miss`.
+  Only one step is running at a time; when the run ends no step stays running.
+- **The clearance step** is `pass` only when a `cf_clearance` cookie is saved and this run replayed it. Without one the
+  step is `info` with the sentence "no clearance saved: the browser must pass the challenge", never a green pass.
+- **Servers tried:** every row carries its own state, drawn as that state's badge: `pending` (not started yet),
+  `running` (its browser is open), `resolved`, or `failed` (with the real reason). A row can never show `failed` before
+  it started, and the badge always matches its sentence. The summary line counts resolved, failed and not reached from
+  these states.
+- **The browser view:** the panel follows the step that owns the browser and shows the frames as they arrive. Every
+  step that had a browser keeps its last frame after the step and after the run: it appears as a small thumbnail under
+  that step, and a click puts it back in the panel. A step with no browser says so in plain words instead of showing an
+  empty box.
+- **What each step shows in the panel:**
+
+  | Step | Panel |
+  | --- | --- |
+  | 1 Source lookup | no browser: the sentence says there is nothing to show |
+  | 2 Pick the host | live frames, one browser per row (up to `WEB_DL_TEST_CONCURRENCY`) |
+  | 3 Open the host page | the winning page's last frame, kept after the step |
+  | 4 Probe the media URL | no browser: HTTP status, bytes and Content-Range are in the step text |
+  | 5 Headers for replay | no browser: the header names are in the step text |
+  | 6 Clearance cookie | no browser: whether a cookie is saved, never its value |
+
+  Frames live in memory only. The runner keeps the last 40 for the live panel plus one per step, the page polls every
+  250 ms, and nothing is written to disk.
 - **Limits:** admin only, one run at a time (a second press gets `a test is already running`), a hard 3 minute limit that
   closes the browser and marks the run failed, and a Stop button that kills the whole process group (Python sidecar and
   Camoufox) so no hidden browser stays behind.

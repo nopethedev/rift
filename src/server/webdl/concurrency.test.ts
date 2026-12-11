@@ -80,7 +80,7 @@ describe("the run summary line", () => {
       { outcome: "resolved" as const, reason: "no clearance · hls · challenge none" },
       { outcome: "failed" as const, reason: "no clearance · Streamtape challenge page never passed" },
       { outcome: "failed" as const, reason: "with clearance · Streamtape challenge page never passed" },
-      { outcome: "failed" as const, reason: notReachedReason() },
+      { outcome: "pending" as const, reason: notReachedReason() },
     ];
     const line = summarizeRows(rows, 6);
     expect(line).toBe(

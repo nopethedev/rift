@@ -68,7 +68,8 @@ describe("test mode", () => {
     expect(view.running).toBe(true);
     await selfTestSettled();
     const final = selfTestView(0).run!;
-    expect(final.steps.map((s) => s.state)).toEqual(["pass", "pass", "pass", "pass", "pass", "pass"]);
+    // No clearance is saved here, so the clearance step is neutral information, not a pass.
+    expect(final.steps.map((s) => s.state)).toEqual(["pass", "pass", "pass", "pass", "pass", "info"]);
     expect(final.outcome).toBe("passed");
     const source = final.steps[0];
     expect(source.detail).toContain("2 server(s): Streamtape, Unknownhost");
@@ -191,7 +192,7 @@ describe("test mode", () => {
     expect(() => startSelfTest({ id: "tt0241527", type: "movie" }, deps({ role: "USER" }))).toThrow(/Admin only/);
   });
 
-  it("sends frames as {seq, url, data} and keeps only the last one after the run", async () => {
+  it("sends frames as {seq, url, data, stepId} and keeps one per step after the run", async () => {
     startSelfTest({ id: "tt0241527", type: "movie" }, deps());
     await selfTestSettled();
     const view = selfTestView(0);
@@ -200,7 +201,42 @@ describe("test mode", () => {
     expect(typeof f.seq).toBe("number");
     expect(f.url).toBe("https://streamtape.com/e/abc123");
     expect(f.data).toBe("BBBB");
+    expect(f.stepId).toBe("adapter"); // the browser that opened the host page ran in step 2
     expect(view.run!.frames).toBe(2); // delivered count, not the kept list
+    expect(view.run!.stepFrames.map((s) => s.stepId)).toEqual(["adapter", "capture"]);
+    expect(view.run!.stepFrames[1].data).toBe("BBBB"); // the winner's page is kept under step 3 too
     expect(selfTestView(f.seq).frames).toEqual([]);
+  });
+
+  it("keeps a row pending until its browser starts, and says so in the summary", async () => {
+    let release = () => {};
+    let calls = 0;
+    const gate = new Promise<void>((r) => (release = r));
+    startSelfTest(
+      { id: "tt0241527", type: "movie" },
+      deps({
+        concurrency: 1,
+        lookup: async () => [
+          { name: "Streamtape", key: "k1", quality: "720p" },
+          { name: "Streamtape", key: "k2", quality: "720p" },
+        ],
+        capture: async () => {
+          calls += 1;
+          if (calls === 2) throw new Error("the page was blocked");
+          await gate;
+          return captureOf();
+        },
+      }),
+    );
+    const deadline = Date.now() + 2000;
+    while ((selfTestView(0).run?.servers[0]?.outcome ?? "pending") === "pending" && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+    const mid = selfTestView(0).run!;
+    expect(mid.servers.map((s) => s.outcome)).toEqual(["running", "pending"]);
+    expect(mid.servers[1].reason).toContain("not started");
+    release();
+    await selfTestSettled();
+    const final = selfTestView(0).run!;
+    expect(final.servers.map((s) => s.outcome)).toEqual(["resolved", "failed"]);
+    expect(final.summary).toContain("2 row(s) · 1 resolved · 1 failed · 0 not reached");
   });
 });

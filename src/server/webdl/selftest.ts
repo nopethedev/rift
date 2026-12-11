@@ -29,7 +29,8 @@ import {
   type CachedLink,
 } from "./cache";
 
-export type StepState = "pending" | "running" | "pass" | "fail";
+/** `info` = nothing to prove here (for example: no clearance cookie saved). */
+export type StepState = "pending" | "running" | "pass" | "fail" | "info";
 
 export interface StepView {
   id: string;
@@ -42,10 +43,14 @@ export interface StepView {
 }
 
 /** One server of the source list, and what happened when the test tried it. */
+/**
+ * One row of the table, with its own state. Only `failed` means the try ended with an error; a row that has not started
+ * yet is `pending`, and a row with a browser open is `running`. The page draws the badge from this field alone.
+ */
 export interface ServerTry {
   name: string;
   adapter: string | null;
-  outcome: "resolved" | "failed";
+  outcome: "pending" | "running" | "resolved" | "failed";
   reason: string;
   mediaHost: string | null;
 }
@@ -56,6 +61,8 @@ export interface Frame {
   url: string;
   /** base64 JPEG, no data: prefix. */
   data: string;
+  /** Step that owned the browser when this frame arrived (today always `capture`). */
+  stepId: string;
 }
 
 export interface SelfTestInput {
@@ -81,6 +88,8 @@ export interface RunView {
   outcome: string | null;
   error: string | null;
   frames: number;
+  /** One frame per step that had a browser: kept after the step and after the run, so each step can be looked back at. */
+  stepFrames: Frame[];
   /** One line: rows, resolved, failed, not reached, and each distinct reason with its count. */
   summary: string | null;
 }
@@ -117,6 +126,10 @@ interface RunState {
   steps: StepView[];
   servers: ServerTry[];
   frames: Frame[];
+  /** Last frame of every step that had a browser (kept for the whole run and after it). */
+  stepFrames: Map<string, Frame>;
+  /** The step whose browser is sending frames now. */
+  activeStepId: string | null;
   seq: number;
   /** Frames sent since the run started (the kept list is trimmed at the end). */
   frameCount: number;
@@ -139,17 +152,22 @@ const step = (state: RunState, id: string): StepView => state.steps.find((s) => 
 
 const setStep = (state: RunState, id: string, patch: Partial<StepView>): void => {
   Object.assign(step(state, id), patch);
+  if (patch.state === "running") state.activeStepId = id;
 };
 
 /** Tests and the API can ask for the run view with `servers` included. */
 export function selfTestView(afterSeq = 0): { run: RunView | null; frames: Frame[] } {
   if (!current) return { run: null, frames: [] };
   const s = current;
-  const { abort, timer, frames, done, ...rest } = s;
+  const { abort, timer, frames, done, activeStepId, stepFrames, ...rest } = s;
   void abort;
   void timer;
   void done;
-  return { run: { ...rest, frames: s.frameCount }, frames: frames.filter((f) => f.seq > afterSeq) };
+  void activeStepId;
+  return {
+    run: { ...rest, frames: s.frameCount, stepFrames: [...stepFrames.values()] },
+    frames: frames.filter((f) => f.seq > afterSeq),
+  };
 }
 
 export const isSelfTestRunning = (): boolean => !!current?.running;
@@ -175,8 +193,16 @@ function finish(state: RunState, outcome: string, error: string | null): void {
   state.error = error;
   if (state.timer) clearTimeout(state.timer);
   state.timer = null;
-  // Rows that never got a browser become "not reached" only when the run is over.
-  state.servers = state.servers.map((row) => (row.reason.startsWith("waiting:") ? { ...row, reason: notReachedReason() } : row));
+  // No step may stay "running" once the run is over: the last active step is the one that did not finish.
+  for (const s of state.steps) {
+    if (s.state !== "running") continue;
+    s.state = error ? "fail" : "fail";
+    s.detail = s.detail || error || "the run ended before this step finished";
+  }
+  // A row that never got a browser is pending, never failed: its sentence says the run ended before it started.
+  state.servers = state.servers.map((row) =>
+    row.outcome === "pending" || row.outcome === "running" ? { ...row, outcome: "pending", reason: notReachedReason() } : row,
+  );
   state.summary = summarizeRows(state.servers, state.totalRows);
   // In memory only: the last frame stays for the page, the rest is dropped.
   state.frames = state.frames.slice(-1);
@@ -197,6 +223,8 @@ export function startSelfTest(input: SelfTestInput, deps: SelfTestDeps = {}): Ru
     steps: freshSteps(),
     servers: [],
     frames: [],
+    stepFrames: new Map(),
+    activeStepId: null,
     seq: 0,
     frameCount: 0,
     outcome: null,
@@ -308,8 +336,9 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
     cache: cacheLabel(sourceHit),
   });
 
-  // The saved cookie is not a step that can fail: it is either there or the browser has to solve the challenge.
-  setStep(state, "clearance", { state: "pass", detail: clearanceLine });
+  // The saved cookie is not a step that can fail. It is only a pass when a cookie exists and this run replays it;
+  // without one the step is neutral information, not a success.
+  setStep(state, "clearance", { state: clearance ? "pass" : "info", detail: clearanceLine });
 
   // 2 — try every server in order: link through the browser page, then its host page, until one resolves.
   setStep(state, "adapter", { state: "running" });
@@ -329,8 +358,11 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   const onFrame = (f: { data: string; url: string }) => {
     state.seq += 1;
     state.frameCount += 1;
-    state.frames.push({ seq: state.seq, url: f.url, data: f.data });
+    const frame = { seq: state.seq, url: f.url, data: f.data, stepId: state.activeStepId ?? "capture" };
+    state.frames.push(frame);
     if (state.frames.length > MAX_FRAMES) state.frames.splice(0, state.frames.length - MAX_FRAMES);
+    // Keep the newest frame of this step: the step can be looked back at after it ends.
+    state.stepFrames.set(frame.stepId, frame);
   };
 
   const queue = override ? rows.slice(0, 1) : rows;
@@ -338,11 +370,11 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   const limit = Math.min(4, Math.max(1, deps.concurrency ?? testConcurrency()));
   const adapterOf = (row: (typeof queue)[number]) => (override ? overrideAdapter! : row.adapter ? adapterForSourceName(row.name) : null);
 
-  // The table is complete from the start: rows that never get a browser stay "not reached".
+  // The table is complete from the start: rows that never get a browser stay pending, not failed.
   state.servers = queue.map((row) => ({
     name: row.name,
     adapter: adapterOf(row)?.id ?? null,
-    outcome: "failed" as const,
+    outcome: "pending" as const,
     reason: waitingReason(),
     mediaHost: null,
   }));
@@ -358,6 +390,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
       return null;
     }
     if (state.abort.signal.aborted) return null;
+    state.servers[index] = { ...state.servers[index], outcome: "running", reason: "opening the page in a browser" };
     try {
       const pageUrl = override || (await link(row.key)).link;
       const linkHit = override ? null : await getEntry<CachedLink>(keys.link(pageUrl), store);
@@ -427,9 +460,9 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   });
   // Stop already finished the run (and killed every browser process group): only refresh the summary, never the steps.
   if (!state.running) {
-    // Rows that never got a browser become "not reached" only when the run is over.
-  state.servers = state.servers.map((row) => (row.reason.startsWith("waiting:") ? { ...row, reason: notReachedReason() } : row));
-  state.summary = summarizeRows(state.servers, state.totalRows);
+    // Rows that never got a browser stay pending and say the run ended before they started.
+    state.servers = state.servers.map((row) => (row.outcome === "pending" ? { ...row, reason: notReachedReason() } : row));
+    state.summary = summarizeRows(state.servers, state.totalRows);
     return;
   }
   winners.sort((a, b) => a.index - b.index);
@@ -445,7 +478,11 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
     detail: `${tried} server(s) tried, ${resolved} resolved · the table has every server`,
   });
 
-  // 3 — the host page that resolved.
+  // 3 — the host page that resolved. The frames of that page arrived during step 2 (its browsers did the opening),
+  // so keep the winner's frame under this step too: the panel can then show what step 3 saw.
+  const winFrame =
+    [...state.stepFrames.values()].filter((f) => f.url === winner.pageUrl).at(-1) ?? state.stepFrames.get("adapter");
+  if (winFrame) state.stepFrames.set("capture", { ...winFrame, stepId: "capture" });
   setStep(state, "capture", {
     state: "pass",
     cache: winner.linkHit ? "hit" : "miss",
