@@ -3,13 +3,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowLeft, Check, CheckCircle2, FolderInput, HardDriveUpload, Link2, Magnet, Search, Trash2, UploadCloud, XCircle, Zap } from "lucide-react";
+import { ArrowLeft, Check, CheckCircle2, Download, FolderInput, HardDriveUpload, Link2, Magnet, Search, Trash2, UploadCloud, XCircle, Zap } from "lucide-react";
 import { fmtBytes, tmdbImg } from "@/lib/types";
 import { Badge, Button, Card, Input, ProgressBar, Select, Skeleton, api } from "@/components/ui";
 import { ErrorNote, PageHeader } from "../../parts";
 import { FileSelector, type Preview, defaultSelection } from "../../torrent-parts";
 
-type Source = "upload" | "torrent" | "folder" | "host";
+type Source = "upload" | "torrent" | "folder" | "host" | "id";
 interface Hit { tmdbId: number; type: "movie" | "tv"; title: string; year: number | null; posterPath: string | null; overview?: string }
 interface TorrentResult { id: string; title: string; provider: string; seeds: number; peers: number; size: string; sizeBytes?: number; magnet?: string; torrentUrl?: string; infoHash?: string; time?: string; desc?: string; raw?: Record<string, string | undefined> }
 
@@ -18,6 +18,7 @@ const STEP_LABEL: Record<Source, string[]> = {
   torrent: ["Source", "Title", "Find & download"],
   folder: ["Source", "Folder"],
   host: ["Source", "Title", "Host link"],
+  id: ["Source", "Title", "Find servers"],
 };
 
 export function Wizard() {
@@ -64,6 +65,7 @@ export function Wizard() {
           {step === 2 && title && source === "upload" && <UploadStep title={title} onBack={() => setStep(1)} />}
           {step === 2 && title && source === "torrent" && <TorrentStep title={title} onBack={() => setStep(1)} />}
           {step === 2 && title && source === "host" && <HostStep title={title} onBack={() => setStep(1)} />}
+          {step === 2 && title && source === "id" && <IdStep title={title} onBack={() => setStep(1)} />}
         </motion.div>
       </AnimatePresence>
     </>
@@ -78,9 +80,10 @@ function ChooseSource({ onChoose }: { onChoose: (s: Source) => void }) {
     { id: "torrent", icon: Magnet, title: "Search & torrent", text: "Pick a movie or show, search torrent indexers, choose files and download them into your library." },
     { id: "folder", icon: FolderInput, title: "Import a folder", text: "Scan a directory that already exists on the server and match everything automatically." },
     { id: "host", icon: Link2, title: "From a video host", text: "Paste a Voe, Streamtape or DoodStream page link. Rift opens it in a private browser, finds the stream and saves it to your library." },
+    { id: "id", icon: Search, title: "From an ID", text: "Give a TMDB or IMDb id. Rift asks the source for the servers of that title, you pick one, and it downloads it." },
   ];
   return (
-    <div className="grid gap-4 md:grid-cols-3">
+    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
       {opts.map((o) => (
         <button key={o.id} onClick={() => onChoose(o.id)} className="group rounded-2xl border border-line bg-surface p-6 text-left transition hover:-translate-y-0.5 hover:border-accent/60 hover:shadow-[0_10px_40px_-12px_rgba(139,92,246,0.5)]">
           <span className="btn-primary mb-4 inline-flex size-12 items-center justify-center rounded-xl"><o.icon className="size-6" /></span>
@@ -540,6 +543,151 @@ function HostStep({ title, onBack }: { title: Hit; onBack: () => void }) {
         </Card>
       )}
       <ErrorNote msg={err} />
+      <div className="flex justify-between pt-2"><Button variant="ghost" onClick={onBack}><ArrowLeft className="size-4" /> Back</Button></div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------ from an id */
+
+interface SourceServerRow {
+  name: string;
+  key: string;
+  quality: string | null;
+  fileName: string | null;
+  fileSize: string | null;
+  /** Adapter id that handles this host, or null when there is no adapter for it. */
+  adapter: string | null;
+  supported: boolean;
+}
+
+function IdStep({ title, onBack }: { title: Hit; onBack: () => void }) {
+  const [type, setType] = useState<"movie" | "tv">(title.type);
+  const [tmdbId, setTmdbId] = useState(String(title.tmdbId));
+  const [imdbId, setImdbId] = useState("");
+  const [season, setSeason] = useState(1);
+  const [episode, setEpisode] = useState(1);
+  const [servers, setServers] = useState<SourceServerRow[] | null>(null);
+  const [busy, setBusy] = useState("");
+  const [err, setErr] = useState("");
+  const [started, setStarted] = useState(false);
+
+  const isTv = type === "tv";
+  const name = isTv ? `${title.title} S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}` : title.title;
+  const noId = !tmdbId.trim() && !imdbId.trim();
+  const blocked = /challenge|cloudflare|\b403\b/i.test(err);
+
+  const payload = (host?: string) => ({
+    action: "from-id" as const,
+    type,
+    ...(tmdbId.trim() ? { tmdbId: Number(tmdbId) } : {}),
+    ...(imdbId.trim() ? { imdbId: imdbId.trim() } : {}),
+    ...(isTv ? { season, episode } : {}),
+    ...(host ? { host } : {}),
+  });
+
+  async function post(body: Record<string, unknown>) {
+    const r = await fetch("/api/admin/downloads/host", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error ?? "The request failed");
+    return j;
+  }
+
+  async function lookup() {
+    setBusy("lookup"); setErr(""); setServers(null);
+    try {
+      const j = await post(payload());
+      setServers((j.servers ?? []) as SourceServerRow[]);
+    } catch (e) { setErr((e as Error).message); }
+    setBusy("");
+  }
+
+  async function download(row: SourceServerRow) {
+    setBusy(row.name); setErr("");
+    try {
+      // Same route, this time with the chosen host: it turns the key into a host page and resolves it.
+      const found = await post(payload(row.name));
+      const resolution = found.resolution;
+      if (!resolution) throw new Error(found.error ?? "The source returned no stream for that server.");
+      await post({ action: "start", resolutionId: resolution.resolutionId, name, tmdbId: title.tmdbId, mediaType: type, ...(isTv ? { season } : {}) });
+      setStarted(true);
+    } catch (e) { setErr((e as Error).message); }
+    setBusy("");
+  }
+
+  if (started) {
+    return (
+      <Card className="max-w-xl space-y-3 text-center">
+        <CheckCircle2 className="mx-auto size-12 text-emerald-400" />
+        <h2 className="text-xl font-bold">Download started</h2>
+        <p className="text-sm text-muted">The stream is being copied into your library. When it finishes, the file is matched to <b className="text-white">{title.title}</b> automatically.</p>
+        <Link href="/admin/downloads" className="btn-primary inline-block rounded-lg px-5 py-2.5 text-sm font-semibold">Open downloads</Link>
+      </Card>
+    );
+  }
+
+  return (
+    <div className="max-w-3xl space-y-4">
+      <SelectedTitle t={title} />
+      <p className="text-xs text-muted">Only download content you own or are licensed to download. Rift asks the source for the servers of this title and resolves the one you pick through the same private browser as a pasted link.</p>
+      <Card className="space-y-3">
+        <div className="flex flex-wrap items-end gap-2">
+          <div className="w-32"><Select label="Type" value={type} onChange={(e) => { setType(e.target.value as "movie" | "tv"); setServers(null); }}><option value="movie">Movie</option><option value="tv">TV show</option></Select></div>
+          <div className="w-36"><Input label="TMDB id" inputMode="numeric" value={tmdbId} onChange={(e) => { setTmdbId(e.target.value.replace(/[^0-9]/g, "")); setServers(null); }} placeholder="8587" /></div>
+          <div className="w-36"><Input label="IMDb id" value={imdbId} onChange={(e) => { setImdbId(e.target.value.trim()); setServers(null); }} placeholder="tt0110357" /></div>
+        </div>
+        {isTv && (
+          <div className="flex items-center gap-2 text-xs">
+            S<input aria-label="Season" type="number" min={0} value={season} onChange={(e) => setSeason(+e.target.value)} className="w-14 rounded-md border border-line bg-bg px-2 py-1" />
+            E<input aria-label="Episode" type="number" min={1} value={episode} onChange={(e) => setEpisode(+e.target.value)} className="w-16 rounded-md border border-line bg-bg px-2 py-1" />
+            <span className="text-muted">Saved as “{name}.mkv” so the episode is linked automatically.</span>
+          </div>
+        )}
+        <p className="text-xs text-muted">Either id is enough. The TMDB id is filled from the title you picked; an IMDb id overrides it.</p>
+        <Button onClick={lookup} loading={busy === "lookup"} disabled={noId || (!!busy && busy !== "lookup")}>
+          <Search className="size-4" /> Find servers
+        </Button>
+        <p className="text-xs text-muted">The source is queried by the server, through the Camoufox session. It can take 20–60 s.</p>
+      </Card>
+
+      {blocked && (
+        <p className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          The source blocked the lookup with a Cloudflare challenge. Rift already passed the challenge and asked again on the server; from this IP the link step stays blocked. Try later, or use a page link from “From a video host”.
+        </p>
+      )}
+      <ErrorNote msg={err} />
+
+      {servers && (
+        <Card className="space-y-2">
+          <div className="flex items-center justify-between">
+            <h3 className="font-semibold">Servers ({servers.length})</h3>
+            <span className="text-xs text-muted">Pick one to download</span>
+          </div>
+          {!servers.length && <p className="text-sm text-muted">The source listed no servers for this id.</p>}
+          <ul className="divide-y divide-line">
+            {servers.map((s) => (
+              <li key={`${s.name}-${s.key}`} className="flex flex-wrap items-center gap-3 py-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold">{s.name}</span>
+                    {s.supported ? <Badge tone="accent">{s.adapter}</Badge> : <Badge tone="default">no adapter</Badge>}
+                    {s.quality && <span className="text-xs text-muted">{s.quality}</span>}
+                    {s.fileSize && <span className="text-xs text-muted">{s.fileSize}</span>}
+                  </div>
+                  <p className="mt-0.5 truncate text-xs text-muted">{s.fileName ?? "no file name given"}</p>
+                </div>
+                <Button onClick={() => download(s)} loading={busy === s.name} disabled={!s.supported || !!busy}>
+                  <Download className="size-4" /> Download
+                </Button>
+              </li>
+            ))}
+          </ul>
+          {servers.some((s) => !s.supported) && (
+            <p className="text-xs text-muted">Rows without an adapter (Streamplay and similar) cannot be used yet. The others still work.</p>
+          )}
+        </Card>
+      )}
+
       <div className="flex justify-between pt-2"><Button variant="ghost" onClick={onBack}><ArrowLeft className="size-4" /> Back</Button></div>
     </div>
   );
