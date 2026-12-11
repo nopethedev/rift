@@ -1,0 +1,131 @@
+/**
+ * One resolution: watch URL -> browser capture -> adapter pick -> (HLS) master + best variant.
+ * Pure-ish: the browser is injectable so the pipeline can be exercised with a saved capture.
+ */
+import { findAdapter, adapterIds } from "./hosts";
+import { capturePage, type CaptureResult } from "./engine";
+import { fetchPlaylist, isLivePlaylist, isMasterPlaylist, isMediaPlaylist, parseMasterPlaylist, playlistDuration } from "./media";
+import { WebdlError, type HostAdapter, type ResolvedStream } from "./types";
+
+export interface ResolveOptions {
+  timeoutMs?: number;
+  /** Tests pass a fake fetch for the playlist steps. */
+  fetchImpl?: typeof fetch;
+  /** Tests / the CLI pass a fake capture. */
+  capture?: (pageUrl: string, adapter: HostAdapter) => Promise<CaptureResult>;
+}
+
+export interface ResolveResult {
+  stream: ResolvedStream;
+  capture: CaptureResult;
+}
+
+const PRIVATE_HOST = /^(localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|169\.254\.|\[?::1\]?$)/i;
+const PRIVATE_172 = /^172\.(1[6-9]|2\d|3[01])\./;
+
+/** Only http(s) URLs on public hosts: the downloader must never be told to read a file or a LAN address. */
+export function assertPublicUrl(raw: string): URL {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new WebdlError("That is not a valid URL.", 400);
+  }
+  if (!/^https?:$/.test(u.protocol)) throw new WebdlError("Only http and https links are supported.", 400);
+  if (PRIVATE_HOST.test(u.hostname) || PRIVATE_172.test(u.hostname)) {
+    throw new WebdlError("Local and private network addresses are not allowed.", 400);
+  }
+  return u;
+}
+
+export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}): Promise<ResolveResult> {
+  const url = assertPublicUrl(rawUrl.trim());
+  const adapter = findAdapter(url);
+  if (!adapter) {
+    throw new WebdlError(`No adapter for ${url.hostname}. Supported hosts: ${adapterIds().join(", ")}.`, 400, "unsupported-host");
+  }
+  const pageUrl = assertPublicUrl(adapter.pageUrl(url)).toString();
+
+  const capture = opts.capture
+    ? await opts.capture(pageUrl, adapter)
+    : await capturePage({
+        pageUrl,
+        host: adapter.id,
+        timeoutMs: opts.timeoutMs,
+        clickText: adapter.clickText,
+        settleMs: adapter.settleMs,
+      });
+
+  const stream = adapter.pick({
+    pageUrl,
+    finalUrl: capture.finalUrl || pageUrl,
+    html: capture.html,
+    title: capture.title,
+    requests: capture.requests,
+    userAgent: capture.userAgent,
+    cookies: capture.cookies,
+    challenge: capture.challenge,
+  });
+
+  if (!stream) {
+    const media = capture.requests.filter((r) => /\.(m3u8|mpd|mp4)(\?|$)/i.test(r.url)).length;
+    const why =
+      capture.challenge === "unsolved"
+        ? "the challenge page was never passed (the turnstile did not accept the click)"
+        : capture.challenge === "solved"
+          ? "the challenge was passed but the player never asked for a stream"
+          : "the page produced no stream";
+    throw new WebdlError(
+      `${adapter.label}: ${why}. ${media} media request(s) were seen on ${capture.finalUrl || pageUrl}. ` +
+        `This usually means the host changed its player, the link is dead, or the cloud IP is blocked.`,
+      502,
+      "no-stream",
+    );
+  }
+
+  assertPublicUrl(stream.url);
+  if (stream.kind === "hls" && stream.masterUrl) await expandHls(stream, opts.fetchImpl);
+  if (stream.kind === "hls" && stream.durationSec === undefined) await readMediaPlaylist(stream, stream.url, opts.fetchImpl);
+  return { stream, capture };
+}
+
+/** Verify the master playlist and replace `url` with the best variant. Never fails the whole resolution. */
+async function expandHls(stream: ResolvedStream, fetchImpl?: typeof fetch): Promise<void> {
+  const masterUrl = stream.masterUrl!;
+  const master = await fetchPlaylist(masterUrl, stream.headers, { fetchImpl });
+  if (!master.ok || !master.body) {
+    stream.notes.push(`could not read the master manifest (${master.error ?? `HTTP ${master.status}`}); kept the master URL`);
+    return;
+  }
+  if (isMasterPlaylist(master.body)) {
+    const variants = parseMasterPlaylist(master.body, masterUrl);
+    if (variants.length) {
+      stream.variants = variants;
+      stream.url = variants[0].url;
+      const top = variants[0];
+      stream.notes.push(
+        `master lists ${variants.length} variant(s); picked ${top.resolution ?? `${Math.round((top.bandwidth ?? 0) / 1000)} kbps`}`,
+      );
+      return;
+    }
+    stream.notes.push("master manifest had no variants; kept the master URL");
+    return;
+  }
+  if (isMediaPlaylist(master.body)) {
+    // The "master" was already the variant playlist.
+    stream.durationSec = playlistDuration(master.body) ?? undefined;
+    stream.live = isLivePlaylist(master.body);
+    stream.notes.push("the manifest is a single media playlist (no variants)");
+    return;
+  }
+  stream.notes.push("the manifest did not look like an HLS playlist");
+}
+
+async function readMediaPlaylist(stream: ResolvedStream, url: string, fetchImpl?: typeof fetch): Promise<void> {
+  const r = await fetchPlaylist(url, stream.headers, { fetchImpl });
+  if (!r.ok || !isMediaPlaylist(r.body)) return;
+  const d = playlistDuration(r.body);
+  if (d !== null) stream.durationSec = d;
+  stream.live = isLivePlaylist(r.body);
+  if (stream.live) stream.notes.push("the media playlist has no #EXT-X-ENDLIST: this looks like a live stream");
+}

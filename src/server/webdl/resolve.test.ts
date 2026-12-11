@@ -1,0 +1,100 @@
+import { describe, expect, it } from "vitest";
+import { assertPublicUrl, resolveHostUrl } from "./resolve";
+import { WebdlError } from "./types";
+import { LIVE_PLAYLIST, MASTER_PLAYLIST, MEDIA_PLAYLIST, UA, streamtapeFixture, voeBrokenFixture, voeFixture } from "./fixtures";
+import type { CaptureResult } from "./engine";
+
+function captureOf(f: ReturnType<typeof voeFixture>): CaptureResult {
+  return {
+    finalUrl: f.pageUrl,
+    title: f.title,
+    html: f.html,
+    requests: f.requests,
+    userAgent: f.userAgent,
+    cookies: f.cookies,
+    challenge: "solved",
+    log: [],
+  };
+}
+
+/** Serves the master for "master.m3u8" and the media playlist otherwise. */
+function fakeFetch(master = MASTER_PLAYLIST, media = MEDIA_PLAYLIST): typeof fetch {
+  return (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    const body = url.includes("master") ? master : media;
+    if (url === "https://cdn.test/denied.m3u8") return new Response("nope", { status: 403 });
+    return new Response(body, { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } });
+  }) as typeof fetch;
+}
+
+describe("resolveHostUrl", () => {
+  it("resolves a Voe page to the best HLS variant, with the replay headers", async () => {
+    const f = voeFixture();
+    const { stream, capture } = await resolveHostUrl("https://voe.sx/fixture1", {
+      capture: async () => captureOf(f),
+      fetchImpl: fakeFetch(),
+    });
+    expect(capture.challenge).toBe("solved");
+    expect(stream.masterUrl).toBe("https://delivery.voe.test/hls/fixture1/master.m3u8?token=abc123");
+    expect(stream.url).toBe("https://delivery.voe.test/hls/fixture1/1080/index.m3u8");
+    expect(stream.variants).toHaveLength(3);
+    expect(stream.durationSec).toBe(14.5);
+    expect(stream.live).toBe(false);
+    expect(stream.headers).toMatchObject({ Referer: "https://voe.sx/e/fixture1" });
+    expect(stream.notes.join(" ")).toMatch(/picked 1920x1080/);
+  });
+
+  it("flags a live playlist", async () => {
+    const f = voeFixture();
+    const { stream } = await resolveHostUrl("https://voe.sx/e/fixture1", {
+      capture: async () => captureOf(f),
+      fetchImpl: fakeFetch(MASTER_PLAYLIST, LIVE_PLAYLIST),
+    });
+    expect(stream.live).toBe(true);
+  });
+
+  it("keeps the captured master URL when the manifest cannot be read", async () => {
+    const f = voeBrokenFixture();
+    const { stream } = await resolveHostUrl("https://voe.sx/e/fixture2", {
+      capture: async () => captureOf({ ...f, requests: [{ ...f.requests[0], url: "https://cdn.test/denied.m3u8", body: undefined }] }),
+      fetchImpl: fakeFetch(),
+    });
+    expect(stream.url).toBe("https://cdn.test/denied.m3u8");
+    expect(stream.notes.join(" ")).toMatch(/could not read the master manifest/);
+  });
+
+  it("returns a direct MP4 for Streamtape", async () => {
+    const f = streamtapeFixture();
+    const { stream } = await resolveHostUrl("https://streamtape.com/e/abc123", { capture: async () => captureOf(f), fetchImpl: fakeFetch() });
+    expect(stream.kind).toBe("mp4");
+    expect(stream.url).toContain("tapecontent.test");
+    expect(stream.headers.Referer).toBe("https://streamtape.com/v/abc123");
+  });
+
+  it("explains a capture with no stream and an unsolved challenge", async () => {
+    const f = voeBrokenFixture();
+    const err = await resolveHostUrl("https://voe.sx/e/fixture2", {
+      capture: async () => ({ ...captureOf({ ...f, requests: [] }), challenge: "unsolved", finalUrl: "https://voe.sx/e/fixture2" }),
+      fetchImpl: fakeFetch(),
+    }).catch((e) => e as WebdlError);
+    expect(err).toBeInstanceOf(WebdlError);
+    expect((err as WebdlError).status).toBe(502);
+    expect((err as WebdlError).message).toMatch(/challenge page was never passed/);
+  });
+
+  it("rejects unknown hosts and non-http schemes", async () => {
+    await expect(resolveHostUrl("https://example.com/e/1")).rejects.toMatchObject({ status: 400, code: "unsupported-host" });
+    expect(() => assertPublicUrl("file:///etc/passwd")).toThrow(/http/i);
+    expect(() => assertPublicUrl("http://127.0.0.1/x")).toThrow(/private/i);
+    expect(() => assertPublicUrl("http://192.168.1.10/x")).toThrow(/private/i);
+    expect(() => assertPublicUrl("not a url")).toThrow(/valid URL/);
+  });
+});
+
+describe("fixtures", () => {
+  it("carry a browser user agent and cookies to replay", () => {
+    const f = voeFixture();
+    expect(f.userAgent).toBe(UA);
+    expect(typeof f.cookies).toBe("string");
+  });
+});
