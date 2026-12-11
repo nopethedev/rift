@@ -20,7 +20,7 @@ ENV NEXT_TELEMETRY_DISABLED=1 \
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ffmpeg ca-certificates openssl tini curl \
-      python3 python3-venv python3-pip \
+      python3 python3-venv python3-pip make g++ \
       # Firefox / Camoufox system libraries
       libgtk-3-0 libasound2 libdbus-glib-1-2 libx11-xcb1 libxt6 libxrandr2 libgbm1 \
       libnss3 libnspr4 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxcursor1 \
