@@ -940,6 +940,62 @@ torrent step of the Play call always fails first and the web page is the fallbac
 library file (same `Player`, direct play) because no torrent can be started here. The 20 s idle limit is a test value, not
 the 10 min default.
 
+## Cached lookups: the same question is asked once
+
+Three expensive answers are kept in SQLite (`WebCache`: `key`, `value` (JSON), `expiresAt`, `storedAt`), so they survive a
+restart. `src/server/webdl/cache.ts` reads and writes them; `boot.ts` sweeps the table on start.
+
+| Kind | Key | Lifetime | Env var |
+| --- | --- | --- | --- |
+| Source server list | type + `imdb:`/`tmdb:` id + season/episode + source base URL | 6 h | `WEB_DL_SOURCE_TTL_MS` |
+| Resolved host link | the host page URL (stores the media URL, its headers and the total) | 5 min | `WEB_DL_LINK_TTL_MS` |
+| TMDb title | id + type (`movie`/`tv`) | 7 days | `WEB_DL_TMDB_TTL_MS` |
+
+**Never cached:** a non-200, a challenge page, an empty server list, an empty link, an expired link or any error. A lookup
+that throws writes nothing; an empty list fails the `keep` check; a live stream link is never stored.
+
+**A cached link skips the browser.** With a fresh link entry no Camoufox process starts at all: the download or the stream
+replays the stored URL and headers. Before a link is served, the host gets one `Range: bytes=0-0`:
+
+- `401/403/404/410` → the entry is deleted and the page is resolved again
+  (`host link cache hit (3 min) but the host answered HTTP 410: resolving`);
+- a different total from the stored one → deleted and resolved again
+  (`host link cache hit (2 min) but the total changed (1526089411 -> 1200000000): resolving`);
+- a network error does not throw the entry away.
+
+Every read logs its hit or miss with the age: `host link cache hit (4 min): no browser started`, `host link cache miss:
+resolving`, `source cache hit (2 h): no network call`, `tmdb cache hit (3 d): no network call`.
+
+**Clean-up.** Expired rows are deleted when they are read and by the boot sweep; one line says how many went
+(`[webdl] cache sweep: removed 3 row(s)`). `WEB_DL_CACHE_MAX_ROWS` (default 2000) caps the table: after a write, the oldest
+rows above the cap are deleted (`[webdl] cache max rows 2000: removed 12 oldest row(s)`).
+
+### Proof: the same Streamtape page, twice (2026-12-11)
+
+`resolveHostUrl` was called twice in one process, then a download was started in a **new** process (empty in-memory state):
+
+```
+[webdl] host link cache miss: resolving
+[proof] resolve #1: 20.01 s, url=https://861134107.tapecontent.net/radosgw/LQYwpG81BwiRGOv/F9FxcwfQ12yC…
+[webdl] host link cache hit (0 s): no browser started
+[proof] resolve #2: 0.56 s, url=https://861134107.tapecontent.net/radosgw/LQYwpG81BwiRGOv/F9FxcwfQ12yC…
+```
+
+A new process then started a real download from that cached link:
+
+```
+[webdl] host link cache hit (6 s): no browser started
+[webdl] Cache proof streamtape: starting (1/2 transfer(s) active)
+[proof] download started in 0.69 s: cmxj8xono0000pwtk50hrn709 downloading
+[webdl] segment 0: has 0 byte(s), asked Range bytes=0-190761176, got HTTP 206 Content-Range bytes 0-190761176/1526089411
+… segments 1-7 the same, all 206 with Content-Range …
+```
+
+**20.01 s with the browser, 0.56 s from the cache (36× faster); the download started in 0.69 s with no browser.** The proof
+download was capped at 8 MB and cancelled, so no 1.5 GB file was left behind. What was not exercised live: the link-410
+invalidation and the total-change rule (both covered by unit tests), and the TMDb hit line (no TMDb key in this box, so
+`getMovie`/`getTv` were not called against the real API).
+
 ## On-demand playback: which source plays (`Stream source`)
 
 Settings → On-demand streaming has a **Stream source** select with exactly three values, stored in the same settings
