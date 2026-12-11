@@ -190,6 +190,7 @@ All settings are environment variables. No secrets are committed.
 | `WEB_DL_TIMEOUT_MS` | `90000` | Budget for one page: load, challenge, first media request. |
 | `WEB_DL_MAX_JOBS` | `1` | Parallel host downloads. Each job uses one browser and one FFmpeg. |
 | `WEB_DL_CHALLENGE_ATTEMPTS` | `3` | Fresh browser contexts per resolve when the challenge click does not take (1–4). |
+| `WEB_DL_CONNECTIONS` | `8` | Ranged segments downloaded at the same time, clamped to 1–16. `1` uses one connection (no parallel path). |
 | `WEB_DL_LOCALE` | `en-US` | Browser locale. |
 | `WEB_DL_PROXY` | empty | Proxy for the browser, e.g. a residential IP when the host blocks datacenter ranges. |
 | `WEB_DL_PROXY_<HOST>` | empty | Per-host proxy, wins over `WEB_DL_PROXY` (`WEB_DL_PROXY_VOE`, `WEB_DL_PROXY_STREAMTAPE`, `WEB_DL_PROXY_DOOD`, `WEB_DL_PROXY_MIXDROP`, `WEB_DL_PROXY_VIDHIDE`). |
@@ -328,11 +329,17 @@ WEB_DL_PROXY_VOE=http://user:pass@host:port npx tsx scripts/webdl-resolve.ts htt
 
 ## End to end
 
-The last mile is `src/server/webdl/transfer.ts`: one HTTP GET with the captured `Referer`, `Origin`, `User-Agent`, `Accept`
-and `Cookie` headers, written to `<downloadDir>/temp/<job>.part`, resumed with `Range: bytes=<have>-` when the connection
-drops (a 200 answer to a ranged request restarts the file from zero instead of appending twice), compared with
-`Content-Length`, probed with ffprobe on the first 1 MiB, then renamed into `<downloadDir>/<title>/<title>.mkv` and imported.
-The job row carries `downloaded`, `size` and `progress` from the real byte count, so the admin UI shows real progress.
+The last mile is `src/server/webdl/transfer.ts`: HTTP GETs with the captured `Referer`, `Origin`, `User-Agent`, `Accept`
+and `Cookie` headers, written to `<downloadDir>/temp/`, compared with `Content-Length`, probed with ffprobe on the first
+1 MiB, then renamed into `<downloadDir>/<title>/<title>.mkv` and imported. The job row carries `downloaded`, `size` and
+`progress` from the real byte count, so the admin UI shows real progress.
+
+The download runs over **ranged segments**: one `Range: bytes=0-0` request learns the real total from `Content-Range`, then
+`WEB_DL_CONNECTIONS` (default 8, clamped 1–16) segments run at the same time into `temp.part.<n>` files. A segment that
+drops resumes from its own offset with `Range: bytes=<have>-`; the segments are merged in index order; the merged size
+must equal the total. A server that answers `200` to a ranged request falls back to one connection (never an appended
+duplicate), one failing segment stops the others and deletes every temp file, and `WEB_DL_CONNECTIONS=1` keeps the simple
+one-stream path. Pause and cancel delete the partial file and all its segments.
 
 **Live run, 2026-12-11, `https://streamtape.com/e/LQYwpG81BwiRGOv`, free disk 26 GB of 32 GB.**
 
@@ -366,12 +373,53 @@ library:   no MediaFile row for that path
 
 The temp directory was empty afterwards and no library row was written: the cap path deletes its partial file.
 
-**The whole file did not finish.** Its `Content-Length` is 1,526,089,411 bytes (1.42 GiB). A run without the cap reached
-120,598,008 bytes in about twelve minutes and then moved at roughly 0.2 MB/s (the first ~40 MB came at ~1 MB/s), so the
-full file needs about two hours from this IP. I stopped that run and deleted the partial file. **The size check, the
-move and the import therefore never ran on a completed file.** They are covered by unit tests (`transfer.test.ts`), not
-by a live download. The one thing the live run did prove: the CDN accepts the captured headers, answers `206` with the
-true total, and the job row reports real bytes while it runs.
+### Small file: the whole last mile, proven
+
+A plain HTTPS file (not a host adapter: no Camoufox, no adapter) went through the same transfer → probe → move → import
+path, with 8 connections:
+
+```
+cache:     data/small-http.json (resolution skipped)
+job:       cmxj4jlb40000lmtkxjhtzqot "Big Buck Bunny 10s HTTP test"
+[webdl] GET …/Big_Buck_Bunny_360_10s_1MB.mp4 -> 206 (bytes=0-0), wrote 0 byte(s)
+[webdl] GET … -> 206 (bytes=0-123877), wrote 123878 byte(s)      … eight segments, 123,878 bytes each
+[webdl] Big Buck Bunny 10s HTTP test: 991017 byte(s) of 991017, 9 request(s) on 8 connection(s), probe head/mov,mp4,m4a,3gp,3g2,mj2/h264
+status:    imported 991017/991017 B (100.0%)
+result:    status=imported downloaded=991017 size=991017
+file:      …/downloads/Big Buck Bunny 10s HTTP test/Big Buck Bunny 10s HTTP test.mkv (991017 byte(s))
+library:   MediaFile cmxj4jlop0001lmtkpurj7dd4 status=unmatched (no title match)
+```
+
+So the size check (`991,017 = 991,017`), the ffprobe on the head (`h264` in an MP4 container), the move out of temp and the
+library row are proven. The row is `unmatched` because this box has no TMDb API key: the importer writes the file and its
+`MediaFile` row, and a title/year/type needs TMDb. With a key, the row is matched by the name or the id the wizard sends.
+
+With one connection the same file reached 120,598,008 bytes in about twelve minutes and then moved at roughly 0.2 MB/s,
+so it needed about two hours. **With `WEB_DL_CONNECTIONS=8` it finished:**
+
+```
+[webdl] GET … -> 206 (bytes=0-0), wrote 0 byte(s)                      ← the probe that reads the total
+[webdl] GET … -> 206 (bytes=0-190761176), wrote 190761177 byte(s)      ← 8 segments of 190,761,177 bytes
+[webdl] GET … -> 206 (bytes=190761177-381522353), wrote 190761177 byte(s)
+… six more segments …
+[webdl] streamtape LQYwpG81BwiRGOv: 1526089411 byte(s) of 1526089411, 9 request(s), probe full/mov,mp4,m4a,3gp,3g2,mj2/h264
+status:    completed 1526089411/1526089411 B (100.0%)
+result:    status=completed downloaded=1526089411 size=1526089411
+file:      …/downloads/streamtape LQYwpG81BwiRGOv/streamtape LQYwpG81BwiRGOv.mkv (1526089411 byte(s))
+```
+
+- **Time:** job created 15:11:57.399, completed 15:18:59.782 → **422 s (7 min 2 s)** for 1,526,089,411 bytes = **3.6 MB/s**,
+  about 18× the one-connection rate.
+- **Size check:** 1,526,089,411 = 1,526,089,411 from `Content-Range` (exact), merged from 8 segment files.
+- **Probe:** the 1 MiB head was not enough for this file (`STTS` needs more data), so the transfer probed the complete file:
+  `mov,mp4,m4a,3gp,3g2,mj2` with `h264`. That is the fallback path working on a real file.
+- **Import:** `importDownload` on that row took 0.3 s and created `MediaFile cmxj4ucqi…` (1,526,089,411 B, `h264`) with
+  `status=unmatched` and the warning `TMDB is not configured; the file was imported as unmatched`. The file stays in the
+  downloads folder; with a TMDb key the importer matches it and the wizard's title, year and type come from that.
+
+**One caveat about the job row.** The CLI stopped polling at `completed` and exited, which killed the import that runs
+after it; I ran `importDownload` for that row separately (0.3 s, the row above). The CLI now waits for `imported` or
+`error` instead of exiting at `completed`.
 
 ## Rift integration
 
@@ -569,10 +617,13 @@ build succeeds on a runner is **unproven**.
 the same components installed without Docker: Python venv with Camoufox, the GTK/ALSA/NSS libraries in a prefix, and
 `LD_LIBRARY_PATH`; the image does the same thing inside the container.
 
-**Still not proven:** a full download to the end of a file, so the size check, the move and the import have never run on a
-finished file (the Streamtape file is 1.42 GiB and the CDN drops to ~0.2 MB/s after the first ~40 MB); the challenge click
-on a real Turnstile; Voe and Dood. To check those, run
-`npx tsx --conditions=react-server scripts/webdl-download.ts <page> --max-mb 400` on a box with a fast route to the CDN.
+**Now proven live:** the whole last mile — segmented download with the captured headers, exact size check against
+`Content-Length`, ffprobe on a complete file, move into the downloads folder, `MediaFile` row — on the small plain-HTTP
+MP4 and on the 1.42 GiB Streamtape file (whose import I ran separately, see the caveat above).
+
+**Still not proven:** a library *match* with title, year and type, because this box has no TMDb API key (the row is
+`unmatched`); the challenge click on a real Turnstile; Voe and Dood; a resume across a process restart (Range is used
+inside one job only).
 
 ## Stubs and approximations
 
