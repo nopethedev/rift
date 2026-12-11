@@ -940,6 +940,45 @@ torrent step of the Play call always fails first and the web page is the fallbac
 library file (same `Player`, direct play) because no torrent can be started here. The 20 s idle limit is a test value, not
 the 10 min default.
 
+## Admin → Test mode: watch the browser work
+
+`/admin/test` (in the admin nav) runs the real pipeline once and shows every step: the source lookup for the id, the
+first server a host adapter handles, the host page in Camoufox with live screenshots, a ranged probe of the captured
+media URL, and the headers needed to replay it.
+
+- **The form:** IMDb or TMDb id (prefilled with `tt0241527`, Harry Potter and the Sorcerer's Stone), movie/TV, season and
+  episode for TV, and an optional **host page URL**. Leave that empty to ask the source for a link; fill it to open a
+  known host page when the source's link call is blocked (a hand-given page always opens the browser, so it never takes
+  the link cache).
+- **Steps and states:** each step is pending, running, pass or fail. A fail carries one plain sentence, for example
+  `The source refused the Filemoon link with a Cloudflare challenge, so the host page never opened.` The source and host
+  link steps show `cache hit (age)` or `cache miss`.
+- **Live frames:** while step 3 runs, `capture.py` sends a JPEG screenshot about every 0.3 s (`frames: true` in the job).
+  The runner keeps the last 40 in memory, the page polls every 250 ms, and the newest frame is shown with the current URL.
+  Frames stop when the run ends, the last one stays, and nothing is written to disk.
+- **Limits:** admin only, one run at a time (a second press gets `a test is already running`), a hard 3 minute limit that
+  closes the browser and marks the run failed, and a Stop button that kills the whole process group (Python sidecar and
+  Camoufox) so no hidden browser stays behind.
+- **The link it finds** is stored in `WebCache` like any other resolve, so the downloader can use it for five minutes.
+
+### Real result from this box (2026-12-11)
+
+Two runs, both against the real source, 10/10 UI assertions passed:
+
+1. **Source run (no host page).** Step 1: `21 server(s): PrimeVid A, PrimeVid B, Filemoon ×4, Voe, Luluvdoo ×2,
+   Dood ×3, Streamtape ×3, Vidmoly ×2, Vinovo ×2, Vidara, Streamplay · cache hit`. Step 2: `Filemoon → vidhide (first
+   supported) · skipped: PrimeVid A, PrimeVid B, Luluvdoo ×2, Vidmoly ×2, Vinovo ×2, Vidara, Streamplay (no adapter)`.
+   Step 3 failed: `The source refused the Filemoon link with a Cloudflare challenge, so the host page never opened.` That
+   is the source's link endpoint answering HTTP 403 with a challenge page from this cloud IP, not the host.
+2. **Host page run** (`https://streamtape.com/e/LQYwpG81BwiRGOv`): step 3 passed and opened the real page, **21 frames
+   arrived and 17 were different** (SHA-1 of the JPEG data), the first at 8.2 s. Step 4: `HTTP 206 · 1024 byte(s) read ·
+   Content-Range bytes 0-1023/1526089411 · video/mp4 · first 16 bytes 00 00 00 20 66 74 79 70 69 73 6f 6d 00 00 02 00`
+   (`ftypisom`). Step 5: `Referer · Origin · User-Agent · Accept · Cookie: [redacted]`. Outcome: passed.
+
+Screenshots: `perf/webdl-ui/30-test-mode-idle.png`, `31-test-mode-real-blocked.png`, `32-test-mode-real-end.png`,
+`33-test-mode-running.png` (mid-run, browser visible), `34-test-mode-end.png` (outcome). After the proof, `ps` showed no
+`camoufox` or `capture.py` process left.
+
 ## Cached lookups: the same question is asked once
 
 Three expensive answers are kept in SQLite (`WebCache`: `key`, `value` (JSON), `expiresAt`, `storedAt`), so they survive a

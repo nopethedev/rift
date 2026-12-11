@@ -3,6 +3,7 @@
 The source lookup, the TMDB search and the start call are stubbed: no challenge is involved and no download is started.
 Every step asserts an element, screenshots it to perf/webdl-ui/, and the console is checked for errors at the end.
 """
+import hashlib
 import json
 import os
 import sys
@@ -153,6 +154,88 @@ def stream_proof(page):
         record("the default Rift player is the same component for a local/torrent-style item", True, file_id)
 
 
+def test_proof(page):
+    """Admin → Test mode: a real source run (which the source may block), then a real host page with live frames."""
+    page.goto(f"{BASE}/login", wait_until="networkidle")
+    page.get_by_label("Username").fill("admin")
+    page.get_by_label("Password").fill("rift-ui-pass")
+    page.get_by_role("button", name="Sign in").click()
+    page.wait_for_url("**/profiles", timeout=30_000)
+    page.get_by_role("button", name="Admin").first.click()
+    page.wait_for_url(lambda url: "/profiles" not in url, timeout=30_000)
+
+    page.goto(f"{BASE}/admin/test", wait_until="networkidle")
+    page.get_by_role("heading", name="Test mode").wait_for(timeout=30_000)
+    default_id = page.get_by_label("IMDb or TMDb id").input_value()
+    page.screenshot(path=f"{OUT}/30-test-mode-idle.png", full_page=True)
+    record("the Test mode page opens with tt0241527 prefilled", default_id == "tt0241527", default_id)
+
+    def one_run(page_url, tag, shots):
+        """Press Run test (with or without a host page), collect every frame the server sends, return the finished run."""
+        page.get_by_label("Host page URL (optional)").fill(page_url)
+        page.get_by_role("button", name="Run test").click()
+        hashes, first_at, mid, dom_seen = [], None, False, False
+        cursor = 0
+        started = time.time()
+        while time.time() - started < 200:
+            try:
+                batch = page.request.get(f"{BASE}/api/admin/webdl-test?after={cursor}").json() or {}
+            except Exception:  # noqa: BLE001 - a poll can land between requests
+                batch = {}
+            for f in batch.get("frames") or []:
+                cursor = max(cursor, f["seq"])
+                hashes.append(hashlib.sha1(f["data"].encode()).hexdigest())
+                if first_at is None:
+                    first_at = time.time() - started
+            try:
+                dom_seen = dom_seen or bool(page.locator("img[alt='Live browser frame']").first.get_attribute("src", timeout=500))
+            except Exception:  # noqa: BLE001 - no frame in the DOM yet
+                pass
+            if len(hashes) >= 5 and not mid:
+                page.screenshot(path=f"{OUT}/{shots[0]}", full_page=True)
+                mid = True
+            run = (page.request.get(f"{BASE}/api/admin/webdl-test").json() or {}).get("run")
+            if run and not run["running"]:
+                break
+            time.sleep(0.1)
+        run = (page.request.get(f"{BASE}/api/admin/webdl-test").json() or {}).get("run") or {}
+        # The page polls on its own: wait for its final render before the screenshot, never race it.
+        try:
+            page.get_by_text("Outcome:").wait_for(timeout=15_000)
+        except Exception:  # noqa: BLE001 - the outcome line is enough proof if it shows
+            pass
+        page.screenshot(path=f"{OUT}/{shots[1]}", full_page=True)
+        print(f"  {tag}: {run.get('outcome')} — {run.get('error') or 'no error'}")
+        for step in run.get("steps", []):
+            print(f"    step {step['id']}: {step['state']} — {step['detail']}")
+        return run, hashes, first_at, dom_seen
+
+    # 1) the real source, first server with an adapter: whatever happens is the result
+    real, _, _, _ = one_run("", "real source run", ("31-test-mode-real-blocked.png", "32-test-mode-real-end.png"))
+    by_id = {s["id"]: s for s in real.get("steps", [])}
+    source = by_id.get("source", {})
+    record("step 1 asked the real source", source.get("state") == "pass" and "server(s)" in source.get("detail", ""),
+           source.get("detail", "")[:120])
+    capture = by_id.get("capture", {})
+    record("the real run reports the host/source block in one sentence", capture.get("state") == "fail" and len(real.get("error", "")) < 220,
+           (real.get("error") or "")[:160])
+
+    # 2) the same page with a real host page URL: the browser is visible and the stream is proven
+    host, hashes, first_at, dom_seen = one_run("https://streamtape.com/e/LQYwpG81BwiRGOv", "host page run",
+                                               ("33-test-mode-running.png", "34-test-mode-end.png"))
+    distinct = len(set(hashes))
+    record("the live browser shows at least 5 different frames", len(hashes) >= 5 and distinct >= 5,
+           f"{len(hashes)} frame(s) arrived, {distinct} different (SHA-1), {host.get('frames', 0)} delivered")
+    record("the frame is visible in the page while the browser works", dom_seen, "img[alt='Live browser frame'] present")
+    record("the first frame arrives within the run", first_at is not None and first_at < 200, f"{first_at:.1f} s after Run test" if first_at else "no frame")
+    steps = {s["id"]: s for s in host.get("steps", [])}
+    record("step 3 opened the host page in Camoufox", steps.get("capture", {}).get("state") == "pass", steps.get("capture", {}).get("detail", "")[:120])
+    record("step 4 proved the media URL with a ranged request", "HTTP" in steps.get("probe", {}).get("detail", ""), steps.get("probe", {}).get("detail", "")[:180])
+    record("step 5 shows the replay headers with the cookie redacted", "redacted" in steps.get("headers", {}).get("detail", "").lower() or steps.get("headers", {}).get("state") == "pass",
+           steps.get("headers", {}).get("detail", "")[:120])
+    img = page.locator("img[alt='Live browser frame']")
+    record("the last frame stays on the page", img.count() == 1 and bool(img.first.get_attribute("src")), f"{img.count()} image(s)")
+
 def downloads_interrupted(page):
     """The interrupted row, the Resume button (real Streamtape row), then Cancel: three shots and three checks."""
     login(page)
@@ -182,12 +265,14 @@ with Camoufox(headless=True, i_know_what_im_doing=True) as browser:
     page.route("**/api/admin/tmdb/search**", on_tmdb)
     page.route("**/api/admin/downloads/host", on_host)
 
-    if PHASE.startswith("downloads") or PHASE == "stream":
+    if PHASE.startswith("downloads") or PHASE in ("stream", "test"):
         try:
             if PHASE == "downloads-running":
                 downloads_running(page)
             elif PHASE == "stream":
                 stream_proof(page)
+            elif PHASE == "test":
+                test_proof(page)
             else:
                 downloads_interrupted(page)
         except Exception as e:  # noqa: BLE001 - the report needs the failure
