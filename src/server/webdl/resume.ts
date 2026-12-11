@@ -69,6 +69,22 @@ export async function removeState(file: string): Promise<void> {
 }
 
 /** Unfinished jobs in one temp directory: only `running` states with at least one segment on disk. A cancelled job is never returned. */
+/** Every readable state file, finished or not: the boot sweep needs the ones a finished row left behind. */
+export async function listStates(tempDir: string): Promise<TransferState[]> {
+  let names: string[] = [];
+  try {
+    names = (await readdir(tempDir)).filter((n) => n.endsWith(".state.json"));
+  } catch {
+    return [];
+  }
+  const out: TransferState[] = [];
+  for (const name of names) {
+    const state = await readState(path.join(tempDir, name));
+    if (state) out.push(state);
+  }
+  return out;
+}
+
 export async function listUnfinished(tempDir: string): Promise<TransferState[]> {
   let names: string[] = [];
   try {

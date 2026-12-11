@@ -20,11 +20,13 @@ import { importDownload } from "@/server/library/importer";
 import { getMovie, getTv } from "@/server/tmdb";
 import { ffmpegHeaderBlock } from "./media";
 import { titleFromTmdb, type TmdbTitleData } from "./titles";
-import { listUnfinished, readState, removeState, stateFileFor, type TransferState } from "./resume";
+import { listStates, listUnfinished, readState, removeState, stateFileFor, type TransferState } from "./resume";
 import { cleanHlsTemp, downloadHls } from "./hls";
 import { resolveHostUrl, type ResolveResult } from "./resolve";
 import { adapterForSourceName, mapSourceServers, type SourceServerView } from "./hosts";
 import { downloadFile } from "./transfer";
+import { JobQueue, maxJobsFrom, planSweep } from "./queue";
+import { hasJobFiles, removeJobTemp } from "./cleanup";
 import { primesrcProvider } from "./sources";
 import type { SourceQuery } from "./sources/types";
 import { WebdlError, type ResolvedStream } from "./types";
@@ -59,11 +61,48 @@ interface Job {
 }
 
 const g = globalThis as unknown as {
-  __riftWebdl?: { resolutions: Map<string, SavedResolution>; byPage: Map<string, SavedResolution>; jobs: Map<string, Job> };
+  __riftWebdl?: {
+    resolutions: Map<string, SavedResolution>;
+    byPage: Map<string, SavedResolution>;
+    jobs: Map<string, Job>;
+    /** Waiting line + slots, shared across hot reloads. */
+    queue: JobQueue;
+    /** How to start a queued job when its slot comes. */
+    runners: Map<string, () => void>;
+    /** Bytes per second, measured from progress updates. */
+    speeds: Map<string, { bytes: number; at: number; bps: number }>;
+  };
 };
-const state = (g.__riftWebdl ??= { resolutions: new Map(), byPage: new Map(), jobs: new Map() });
+const state = (g.__riftWebdl ??= { resolutions: new Map(), byPage: new Map(), jobs: new Map(), queue: new JobQueue(maxJobsFrom()), runners: new Map(), speeds: new Map() });
 
-const maxJobs = () => Math.max(1, Number(process.env.WEB_DL_MAX_JOBS) || 1);
+const maxJobs = () => maxJobsFrom();
+
+/** Speed for the panel: a smoothed mean so one burst does not swing it. */
+function noteProgress(id: string, bytes: number): void {
+  const prev = state.speeds.get(id);
+  const now = Date.now();
+  if (!prev) state.speeds.set(id, { bytes, at: now, bps: 0 });
+  else if (now - prev.at >= 500) {
+    const bps = Math.max(0, (bytes - prev.bytes) / ((now - prev.at) / 1000));
+    state.speeds.set(id, { bytes, at: now, bps: prev.bps ? prev.bps * 0.6 + bps * 0.4 : bps });
+  }
+}
+
+/** Bytes per second of every running host transfer, by row id. */
+export function hostDownloadSpeeds(): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [id, s] of state.speeds) out[id] = Math.round(s.bps);
+  return out;
+}
+
+/** A job left a slot: forget it, then start the next one in line. */
+function releaseJob(id: string): void {
+  state.jobs.delete(id);
+  state.queue.finish(id);
+  state.runners.delete(id);
+  state.speeds.delete(id);
+  pumpQueue();
+}
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** Temp files live under the download folder, so a failed job never leaves bytes in the library. */
@@ -248,14 +287,6 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
   const stream = saved.stream;
   if (stream.live && stream.kind !== "hls") throw new WebdlError("This is a live stream; live streams are not supported.", 400, "live");
 
-  if (state.jobs.size >= maxJobs()) {
-    throw new WebdlError(
-      `Another host download is running (limit ${maxJobs()}). Wait for it to finish or raise WEB_DL_MAX_JOBS.`,
-      429,
-      "busy",
-    );
-  }
-
   const s = await getSettings();
   const { base } = await titleFor(input, stream, saved.title);
   const baseName = safePathSegment(base).slice(0, 120) || `host-${stream.host}`;
@@ -268,6 +299,21 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
   await mkdir(dir, { recursive: true });
   await mkdir(tempDirFor(s.downloadDir), { recursive: true });
 
+  // One job per page URL: starting the same page again returns the queued or running job.
+  const already = await db.download.findFirst({
+    where: { magnet: `${PAGE_PREFIX}${stream.pageUrl}`, status: { in: ["queued", "downloading", "metadata"] } },
+  });
+  if (already) {
+    console.log(`[webdl] ${stream.pageUrl} is already ${already.status} as "${already.name}" (${already.id}): returning that job`);
+    return {
+      id: already.id,
+      name: already.name,
+      status: already.status,
+      savePath: already.savePath,
+      tempPath: tempFileFor(s.downloadDir, already.id),
+    };
+  }
+
   const infoHash = WEB_HASH_PREFIX + createHash("sha1").update(stream.url).digest("hex").slice(0, 40);
   const files = JSON.stringify([{ index: 0, path: `${baseName}.mkv`, size: 0, progress: 0 }]);
   const existing = await db.download.findUnique({ where: { infoHash } });
@@ -276,7 +322,7 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
     // Not a magnet: for host rows this column keeps the page URL so a resume can open it again (`webdl:<url>`).
     magnet: `${PAGE_PREFIX}${stream.pageUrl}`,
     torrentPath: null,
-    status: "downloading",
+    status: "queued",
     size: BigInt(0),
     downloaded: BigInt(0),
     progress: 0,
@@ -297,14 +343,61 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
   const temp = tempFileFor(s.downloadDir, row.id);
   await rm(temp, { force: true }).catch(() => {});
   await removeState(stateFileFor(temp));
+  const started = enqueueJob({ id: row.id, stream, temp, final, name: baseName, limitBytes: input.limitBytes });
+  return { id: row.id, name: baseName, status: started ? "downloading" : "queued", savePath: final, tempPath: temp };
+}
+
+/**
+ * Put a job in line. A free slot starts it now; otherwise the row is `queued` and the log says where it sits. The runner
+ * is kept so `pumpQueue` can start it when another job frees a slot.
+ */
+function enqueueJob(input: TransferJobInput): boolean {
+  state.runners.set(input.id, () => startJob(input));
+  const started = state.queue.add(input.id);
+  if (!started) {
+    void db.download.update({ where: { id: input.id }, data: { status: "queued" } }).catch(() => {});
+    console.log(`[webdl] ${input.name}: queued as #${state.queue.position(input.id)} (limit ${state.queue.limitValue})`);
+    return false;
+  }
+  startJob(input);
+  return true;
+}
+
+/** Start the next waiting job(s) in creation order while slots are free. */
+function pumpQueue(): void {
+  for (;;) {
+    if (state.queue.size >= state.queue.limitValue) return;
+    const next = state.queue.next();
+    if (!next) return;
+    const run = state.runners.get(next);
+    state.runners.delete(next);
+    if (!run) {
+      state.queue.finish(next);
+      continue;
+    }
+    console.log(`[webdl] ${next}: starting from the queue (${state.queue.size}/${state.queue.limitValue} active)`);
+    try {
+      run();
+    } catch (e) {
+      console.error(`[webdl] could not start ${next}: ${errMsg(e)}`);
+      state.queue.finish(next);
+      void db.download.update({ where: { id: next }, data: { status: "error", error: `Could not start: ${errMsg(e)}` } }).catch(() => {});
+    }
+  }
+}
+
+/** Give a job its slot: mark the row running and hand it to the right transfer. */
+function startJob(input: TransferJobInput): void {
+  const { id, name, stream } = input;
+  void db.download.update({ where: { id }, data: { status: "downloading", error: null } }).catch(() => {});
+  console.log(`[webdl] ${name}: starting (${state.queue.size}/${state.queue.limitValue} transfer(s) active)`);
   // HLS VOD: every segment through the durable transfer. Anything else (mp4, mpd) is one HTTP file.
   // A live playlist keeps the FFmpeg copy: it has no end, so there are no segments to list and no resume.
-  if (stream.kind === "hls" && !stream.live) runHlsJob({ id: row.id, stream, temp, final, name: baseName });
+  if (stream.kind === "hls" && !stream.live) runHlsJob(input);
   else if (stream.kind === "hls") {
-    console.log(`[webdl] ${baseName}: live playlist, so FFmpeg copies it (no segments, no resume)`);
-    runFfmpegJob({ id: row.id, stream, temp, final, name: baseName });
-  } else runTransfer({ id: row.id, stream, temp, final, name: baseName, limitBytes: input.limitBytes });
-  return { id: row.id, name: baseName, status: "downloading", savePath: final, tempPath: temp };
+    console.log(`[webdl] ${name}: live playlist, so FFmpeg copies it (no segments, no resume)`);
+    runFfmpegJob(input);
+  } else runTransfer(input);
 }
 
 interface TransferJobInput {
@@ -341,6 +434,7 @@ function runHlsJob(input: TransferJobInput): void {
         resume: input.resume,
         signal: abort.signal,
         onProgress: ({ bytes, done, total }) => {
+          noteProgress(id, bytes);
           if (Date.now() - job.lastPersist < PROGRESS_EVERY) return;
           void persist({ downloaded: BigInt(bytes), progress: total ? Math.min(0.999, done / total) : 0 });
         },
@@ -373,9 +467,10 @@ function runHlsJob(input: TransferJobInput): void {
         return;
       }
       if (job.stopping === "cancelled") return;
+      await removeState(stateFileFor(temp));
       await persist({ status: "error", error: errMsg(e), downloaded: BigInt(0), progress: 0 });
     } finally {
-      state.jobs.delete(id);
+      releaseJob(id);
     }
   })();
 }
@@ -403,6 +498,7 @@ function runTransfer(input: TransferJobInput): void {
         signal: abort.signal,
         limitBytes: input.limitBytes,
         onProgress: ({ bytes, total }) => {
+          noteProgress(id, bytes);
           if (Date.now() - job.lastPersist < PROGRESS_EVERY) return;
           const progress = total ? Math.min(0.999, bytes / total) : 0;
           void persist({ downloaded: BigInt(bytes), size: total ? BigInt(total) : BigInt(0), progress });
@@ -436,9 +532,10 @@ function runTransfer(input: TransferJobInput): void {
         return;
       }
       if (job.stopping === "cancelled") return;
+      await removeState(stateFileFor(temp));
       await persist({ status: "error", error: errMsg(e), downloaded: BigInt(0), progress: 0 });
     } finally {
-      state.jobs.delete(id);
+      releaseJob(id);
     }
   })();
 }
@@ -480,12 +577,12 @@ function runFfmpegJob(input: TransferJobInput): void {
     job.stderr = ((job.stderr ?? "") + chunk.toString("utf8")).slice(-2000);
   });
   proc.once("error", (e: NodeJS.ErrnoException) => {
-    state.jobs.delete(id);
+    releaseJob(id);
     const msg = e.code === "ENOENT" ? "ffmpeg is not installed" : e.message;
     void persist({ status: "error", error: msg });
   });
   proc.once("close", (code) => {
-    state.jobs.delete(id);
+    releaseJob(id);
     void (async () => {
       if (job.stopping === "cancelled") return;
       if (job.stopping === "paused") {
@@ -521,8 +618,17 @@ function runFfmpegJob(input: TransferJobInput): void {
   console.log(`[webdl] ${name}: HLS copy with FFmpeg (no resume on this path)`);
 }
 
-/** Pause = stop the transfer and delete the partial file (a resume resolves the page again). */
+/** Pause = stop the transfer (or leave the queue) and delete the partial files. A resume resolves the page again. */
 export async function pauseHostDownload(id: string): Promise<void> {
+  if (state.queue.waitingIds.includes(id)) {
+    state.queue.remove(id);
+    state.runners.delete(id);
+    const s = await getSettings();
+    await removeJobTemp({ temp: tempFileFor(s.downloadDir, id) }).catch(() => {});
+    await db.download.update({ where: { id }, data: { status: "paused", error: null } }).catch(() => {});
+    console.log(`[webdl] ${id}: left the queue; its temp files are gone`);
+    return;
+  }
   const job = state.jobs.get(id);
   if (job) {
     job.stopping = "paused";
@@ -532,7 +638,7 @@ export async function pauseHostDownload(id: string): Promise<void> {
   }
   const row = await db.download.findUnique({ where: { id } });
   if (!row) throw new WebdlError("Download not found", 404);
-  if (row.status === "downloading" || row.status === "queued" || row.status === "metadata") {
+  if (["downloading", "queued", "metadata", "interrupted"].includes(row.status)) {
     await db.download.update({ where: { id }, data: { status: "paused" } });
   }
 }
@@ -541,9 +647,8 @@ export async function pauseHostDownload(id: string): Promise<void> {
 export async function resumeHostDownload(id: string): Promise<void> {
   const row = await db.download.findUnique({ where: { id } });
   if (!row) throw new WebdlError("Download not found", 404);
-  if (state.jobs.has(id)) return;
+  if (state.queue.has(id)) return;
   if (row.status === "completed" || row.status === "imported") throw new WebdlError("The download is already complete", 409);
-  if (state.jobs.size >= maxJobs()) throw new WebdlError(`Another host download is running (limit ${maxJobs()}).`, 429, "busy");
   const pageUrl = row.magnet?.startsWith(PAGE_PREFIX) ? row.magnet.slice(PAGE_PREFIX.length) : null;
   if (!pageUrl) throw new WebdlError("This download has no saved source page; add the link again.", 409, "no-source");
   await db.download.update({ where: { id }, data: { status: "metadata", error: null, progress: 0, downloaded: BigInt(0) } });
@@ -555,14 +660,9 @@ export async function resumeHostDownload(id: string): Promise<void> {
     await mkdir(tempDirFor(s.downloadDir), { recursive: true });
     const temp = tempFileFor(s.downloadDir, id);
     await rm(temp, { force: true }).catch(() => {});
-    if (stream.kind === "hls" && !stream.live) {
-      const resume = await readState(stateFileFor(temp));
-      runHlsJob({ id, stream, temp, final: row.savePath, name: row.name, resume: resume ?? undefined });
-    } else if (stream.kind === "hls") {
-      console.log(`[webdl] ${row.name}: live playlist, so FFmpeg copies it (no segments, no resume)`);
-      runFfmpegJob({ id, stream, temp, final: row.savePath, name: row.name });
-    } else runTransfer({ id, stream, temp, final: row.savePath, name: row.name });
-    await db.download.update({ where: { id }, data: { status: "downloading" } });
+    const resume = stream.kind === "hls" ? await readState(stateFileFor(temp)) : null;
+    const started = enqueueJob({ id, stream, temp, final: row.savePath, name: row.name, resume: resume ?? undefined });
+    await db.download.update({ where: { id }, data: { status: started ? "downloading" : "queued" } });
   } catch (e) {
     await db.download.update({ where: { id }, data: { status: "error", error: errMsg(e) } }).catch(() => {});
     throw e;
@@ -570,6 +670,8 @@ export async function resumeHostDownload(id: string): Promise<void> {
 }
 
 export async function cancelHostDownload(id: string, opts: { deleteFiles: boolean }): Promise<void> {
+  state.queue.remove(id);
+  state.runners.delete(id);
   const job = state.jobs.get(id);
   if (job) {
     job.stopping = "cancelled";
@@ -579,17 +681,24 @@ export async function cancelHostDownload(id: string, opts: { deleteFiles: boolea
   }
   const row = await db.download.findUnique({ where: { id } });
   if (!row) return;
+  const s = await getSettings();
+  const temp = tempFileFor(s.downloadDir, id);
+  // A cancelled job leaves nothing behind: temp file, segments and state always go; the final file only on request.
+  // The aborted transfer can still write its state file a moment after the abort, so sweep the folder until it stays clean.
+  for (let i = 0; i < 6; i++) {
+    await removeJobTemp({ temp }).catch(() => {});
+    if (i === 2) await new Promise((r) => setTimeout(r, 150));
+    if (!(await hasJobFiles({ temp }))) break;
+  }
   if (opts.deleteFiles) {
-    const s = await getSettings();
     await rm(row.savePath, { force: true }).catch(() => {});
     await rm(`${row.savePath}.part`, { force: true }).catch(() => {});
-    const temp = tempFileFor(s.downloadDir, id);
-    await cleanHlsTemp(temp);
-    await rm(temp, { force: true }).catch(() => {});
-    await removeState(stateFileFor(temp));
     await db.mediaFile.updateMany({ where: { path: row.savePath }, data: { status: "missing" } }).catch(() => {});
   }
   await db.download.delete({ where: { id } }).catch(() => {});
+  state.speeds.delete(id);
+  console.log(`[webdl] ${row.name}: cancelled, temp files and state removed`);
+  pumpQueue();
 }
 
 /**
@@ -599,7 +708,21 @@ export async function cancelHostDownload(id: string, opts: { deleteFiles: boolea
 export async function resumeHostDownloads(): Promise<string[]> {
   const s = await getSettings();
   const tempDir = tempDirFor(s.downloadDir);
-  const states = await listUnfinished(tempDir);
+  const allStates = await listStates(tempDir);
+  const states = allStates.filter((st) => st.status === "running" && (st.total > 0 || st.segments.some((n) => n > 0)));
+  // Sweep before resuming: an orphan state goes, and a row left active with nothing to continue becomes `interrupted`
+  // so the panel can resume or cancel it. Rows with a state file stay resumable.
+  const rows = await db.download.findMany({ where: { infoHash: { startsWith: WEB_HASH_PREFIX } }, select: { id: true, status: true, name: true } });
+  const plan = planSweep({ rows, states: allStates.map((st) => ({ jobId: st.jobId, temp: st.temp })) });
+  for (const temp of [...plan.orphanStates, ...plan.staleStates]) {
+    await removeJobTemp({ temp }).catch(() => {});
+    console.log(`[webdl] removed a stale state and its segments: ${temp}`);
+  }
+  for (const id of plan.interrupt) {
+    const row = rows.find((r) => r.id === id);
+    await db.download.update({ where: { id }, data: { status: "interrupted" } }).catch(() => {});
+    console.log(`[webdl] ${row?.name ?? id}: marked interrupted (no transfer, no state file)`);
+  }
   const resumed: string[] = [];
   for (const st of states) {
     const row = await db.download.findUnique({ where: { id: st.jobId } }).catch(() => null);

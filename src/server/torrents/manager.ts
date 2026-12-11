@@ -172,7 +172,11 @@ export class TorrentManager {
     this.shuttingDown = false;
     await mkdir(paths.torrents, { recursive: true });
     // Anything that was running when the process stopped is queued again; interrupted imports are retried.
-    await db.download.updateMany({ where: { status: { in: ["metadata", "downloading", "seeding"] } }, data: { status: "queued" } });
+    await db.download.updateMany({
+      // Host downloads (webdl) have their own queue and state files; the torrent client must never touch them.
+      where: { status: { in: ["metadata", "downloading", "seeding"] }, infoHash: { not: { startsWith: "web:" } } },
+      data: { status: "queued" },
+    });
     const interrupted = await db.download.findMany({ where: { status: "importing" }, select: { id: true } });
     if (interrupted.length) await db.download.updateMany({ where: { status: "importing" }, data: { status: "completed" } });
     await this.getClient();
@@ -349,7 +353,9 @@ export class TorrentManager {
 
   /** Bytes still to be downloaded for all unfinished downloads (excluding `exceptId`). */
   private async pendingBytes(exceptId?: string): Promise<number> {
-    const rows = await db.download.findMany({ where: { status: { in: ["queued", "metadata", "downloading", "paused"] } } });
+    const rows = await db.download.findMany({
+      where: { status: { in: ["queued", "metadata", "downloading", "paused"] }, infoHash: { not: { startsWith: "web:" } } },
+    });
     let total = 0;
     for (const r of rows) {
       if (r.id === exceptId) continue;
@@ -609,7 +615,11 @@ export class TorrentManager {
         const max = Math.max(1, Math.floor(s.maxActiveDownloads || 1));
         const free = max - this.active.size - this.starting.size;
         if (free <= 0) continue;
-        const queued = await db.download.findMany({ where: { status: "queued" }, orderBy: { createdAt: "asc" }, take: free });
+        const queued = await db.download.findMany({
+          where: { status: "queued", infoHash: { not: { startsWith: "web:" } } },
+          orderBy: { createdAt: "asc" },
+          take: free,
+        });
         for (const row of queued) {
           if (this.active.has(row.id) || this.starting.has(row.id)) continue;
           this.starting.add(row.id);
