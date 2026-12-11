@@ -1,6 +1,7 @@
 /**
- * Host-download jobs: ffmpeg copies the resolved stream into the download folder and writes a normal `Download` row, so the
- * existing library importer picks the file up (TMDB match, subtitles, scanning) exactly like a finished torrent.
+ * Host-download jobs: the resolved stream is fetched as a plain HTTP file (resumable, verified, probed) into a temp file,
+ * moved to the download folder and imported, so the existing library importer picks it up (TMDB match, subtitles,
+ * scanning) exactly like a finished torrent.
  *
  * Rows use a synthetic info hash `web:<sha1>` (the column is unique and non-null in the schema). They are not torrents:
  * `src/app/api/admin/downloads/[id]` routes their actions here.
@@ -16,9 +17,11 @@ import { getSettings } from "@/server/settings";
 import { freeBytes, formatBytes } from "@/server/torrents/storage";
 import { safePathSegment } from "@/server/torrents/metainfo";
 import { importDownload } from "@/server/library/importer";
+import { getMovie, getTv } from "@/server/tmdb";
 import { ffmpegHeaderBlock } from "./media";
 import { resolveHostUrl, type ResolveResult } from "./resolve";
 import { adapterForSourceName, mapSourceServers, type SourceServerView } from "./hosts";
+import { downloadFile } from "./transfer";
 import { primesrcProvider } from "./sources";
 import type { SourceQuery } from "./sources/types";
 import { WebdlError, type ResolvedStream } from "./types";
@@ -30,7 +33,7 @@ export const isHostDownload = (infoHash: string | null | undefined): boolean => 
 
 const RESOLUTION_TTL = 15 * 60_000;
 const MIN_FREE_BYTES = 256 * 1024 * 1024;
-const PROGRESS_EVERY = 2_000;
+const PROGRESS_EVERY = 1_000;
 
 interface SavedResolution {
   at: number;
@@ -40,23 +43,29 @@ interface SavedResolution {
 
 interface Job {
   id: string;
-  proc: ChildProcessByStdio<null, Readable, Readable>;
-  part: string;
+  /** HTTP transfer (mp4): stopped with abort. */
+  abort?: AbortController;
+  /** HLS copy: stopped with a signal. */
+  proc?: ChildProcessByStdio<null, Readable, Readable>;
+  temp: string;
   final: string;
-  durationSec?: number;
   lastPersist: number;
-  stderr: string;
+  stderr?: string;
+  durationSec?: number;
   stopping?: "paused" | "error" | "cancelled";
 }
 
 const g = globalThis as unknown as {
-  __riftWebdl?: { resolutions: Map<string, SavedResolution>; jobs: Map<string, Job> };
+  __riftWebdl?: { resolutions: Map<string, SavedResolution>; byPage: Map<string, SavedResolution>; jobs: Map<string, Job> };
 };
-const state = (g.__riftWebdl ??= { resolutions: new Map(), jobs: new Map() });
+const state = (g.__riftWebdl ??= { resolutions: new Map(), byPage: new Map(), jobs: new Map() });
 
-const ffmpegBin = () => process.env.FFMPEG_PATH || "ffmpeg";
 const maxJobs = () => Math.max(1, Number(process.env.WEB_DL_MAX_JOBS) || 1);
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** Temp files live under the download folder, so a failed job never leaves bytes in the library. */
+export const tempDirFor = (downloadDir: string) => path.join(downloadDir, "temp");
+export const tempFileFor = (downloadDir: string, id: string) => path.join(tempDirFor(downloadDir), `${id}.part`);
 
 export interface HostResolutionView {
   resolutionId: string;
@@ -94,12 +103,20 @@ function view(resolutionId: string, r: ResolveResult): HostResolutionView {
   };
 }
 
+/** Keep a resolved URL + its headers so a start or a second call does not open the browser again. */
+function remember(alias: string | undefined, saved: SavedResolution): void {
+  state.byPage.set(saved.stream.pageUrl, saved);
+  if (alias) state.byPage.set(alias, saved);
+  for (const [k, v] of state.byPage) if (Date.now() - v.at > RESOLUTION_TTL) state.byPage.delete(k);
+}
+
 /** Resolve a watch URL and keep the result (with its cookies) server-side for the follow-up "start" call. */
 export async function resolveForAdmin(rawUrl: string): Promise<HostResolutionView> {
   const r = await resolveHostUrl(rawUrl);
   const id = randomUUID();
-  state.resolutions.set(id, { at: Date.now(), stream: r.stream, title: r.capture.title });
-  // drop expired entries
+  const saved: SavedResolution = { at: Date.now(), stream: r.stream, title: r.capture.title };
+  state.resolutions.set(id, saved);
+  remember(rawUrl, saved);
   for (const [k, v] of state.resolutions) if (Date.now() - v.at > RESOLUTION_TTL) state.resolutions.delete(k);
   return view(id, r);
 }
@@ -144,7 +161,9 @@ export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> 
   const link = await primesrcProvider.link(choice.key);
   const r = await resolveHostUrl(link.link);
   const id = randomUUID();
-  state.resolutions.set(id, { at: Date.now(), stream: r.stream, title: r.capture.title });
+  const saved: SavedResolution = { at: Date.now(), stream: r.stream, title: r.capture.title };
+  state.resolutions.set(id, saved);
+  remember(link.link, saved);
   for (const [k, v] of state.resolutions) if (Date.now() - v.at > RESOLUTION_TTL) state.resolutions.delete(k);
   result.resolution = view(id, r);
   return result;
@@ -153,12 +172,20 @@ export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> 
 export interface StartHostInput {
   resolutionId?: string;
   url?: string;
+  /**
+   * Already-resolved media URL plus the headers it needs. Skips resolution completely: no browser, no page load. Used by
+   * the CLI after a successful resolve, and by retries when the stream URL is still fresh.
+   */
+  stream?: ResolvedStream;
   /** Title text for the folder name (from TMDB in the wizard). */
   name?: string;
   tmdbId?: number;
   mediaType?: "movie" | "tv";
   season?: number;
+  episode?: number;
   createdBy?: string;
+  /** Cap the download (bytes). The CLI uses this to keep a live run small; the wizard never sets it. */
+  limitBytes?: number;
 }
 
 export interface HostDownloadView {
@@ -166,22 +193,66 @@ export interface HostDownloadView {
   name: string;
   status: string;
   savePath: string;
+  tempPath: string;
+  size?: number;
+}
+
+/** A cached stream for the same page or URL, when one is still fresh (the "skip resolution" path). */
+export function cachedStream(key: string): ResolvedStream | undefined {
+  const hit = state.byPage.get(key);
+  if (!hit || Date.now() - hit.at > RESOLUTION_TTL) return undefined;
+  return hit.stream;
+}
+
+/** Title and year from the TMDB id when one was given; the page title, then the host name, when it fails. */
+async function titleFor(input: StartHostInput, stream: ResolvedStream, pageTitle?: string): Promise<{ base: string; year?: number }> {
+  if (input.tmdbId) {
+    try {
+      const type = input.mediaType ?? "movie";
+      const data = type === "tv" ? await getTv(input.tmdbId) : await getMovie(input.tmdbId);
+      const title: string = data.title ?? data.name ?? "";
+      const date: string = data.release_date ?? data.first_air_date ?? "";
+      const year = Number(date.slice(0, 4)) || undefined;
+      if (title) {
+        const base =
+          type === "tv" && input.season !== undefined && input.season !== null
+            ? `${title} - S${String(input.season).padStart(2, "0")}E${String(input.episode ?? 1).padStart(2, "0")}`
+            : year
+              ? `${title} (${year})`
+              : title;
+        return { base, year: type === "movie" ? year : undefined };
+      }
+    } catch (e) {
+      console.warn(`[webdl] TMDb lookup for ${input.tmdbId} failed, using the page title: ${errMsg(e)}`);
+    }
+  }
+  const name = input.name?.trim() || pageTitle?.trim() || `host-${stream.host}`;
+  return { base: name, year: undefined };
 }
 
 export async function startHostDownload(input: StartHostInput): Promise<HostDownloadView> {
-  let saved = input.resolutionId ? state.resolutions.get(input.resolutionId) : undefined;
-  if (saved && Date.now() - saved.at > RESOLUTION_TTL) saved = undefined;
-  let stream: ResolvedStream;
-  if (saved) {
-    stream = saved.stream;
-    state.resolutions.delete(input.resolutionId!);
-  } else if (input.url) {
-    const r = await resolveHostUrl(input.url);
-    stream = r.stream;
-    saved = { at: Date.now(), stream, title: r.capture.title };
-  } else {
-    throw new WebdlError("Resolve the link first (the saved resolution expired).", 400, "no-resolution");
+  let saved: SavedResolution | undefined;
+  if (input.stream) {
+    saved = { at: Date.now(), stream: input.stream, title: input.name };
+  } else if (input.resolutionId) {
+    saved = state.resolutions.get(input.resolutionId);
+    if (saved && Date.now() - saved.at > RESOLUTION_TTL) saved = undefined;
+    if (saved) state.resolutions.delete(input.resolutionId);
   }
+  if (!saved && input.url) {
+    const fresh = cachedStream(input.url);
+    if (fresh) {
+      console.log(`[webdl] using the cached stream for ${input.url} (no browser)`);
+      saved = { at: Date.now(), stream: fresh, title: input.name };
+    }
+  }
+  if (!saved && input.url) {
+    const r = await resolveHostUrl(input.url);
+    saved = { at: Date.now(), stream: r.stream, title: r.capture.title };
+  }
+  if (!saved) throw new WebdlError("Resolve the link first (the saved resolution expired).", 400, "no-resolution");
+
+  const stream = saved.stream;
   if (stream.live) throw new WebdlError("This is a live playlist; live streams are not supported.", 400, "live");
 
   if (state.jobs.size >= maxJobs()) {
@@ -193,15 +264,16 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
   }
 
   const s = await getSettings();
-  const baseName = safePathSegment(input.name?.trim() || saved?.title || `host-${stream.host}`).slice(0, 120);
+  const { base } = await titleFor(input, stream, saved.title);
+  const baseName = safePathSegment(base).slice(0, 120) || `host-${stream.host}`;
   const dir = path.join(s.downloadDir, baseName);
   const final = path.join(dir, `${baseName}.mkv`);
-  const part = `${final}.part`;
   const free = await freeBytes(s.downloadDir);
   if (free !== null && free < MIN_FREE_BYTES) {
     throw new WebdlError(`Not enough free disk space (${formatBytes(free)} free).`, 507, "storage");
   }
   await mkdir(dir, { recursive: true });
+  await mkdir(tempDirFor(s.downloadDir), { recursive: true });
 
   const infoHash = WEB_HASH_PREFIX + createHash("sha1").update(stream.url).digest("hex").slice(0, 40);
   const files = JSON.stringify([{ index: 0, path: `${baseName}.mkv`, size: 0, progress: 0 }]);
@@ -229,26 +301,96 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
     ? await db.download.update({ where: { id: existing.id }, data })
     : await db.download.create({ data: { ...data, infoHash, createdBy: input.createdBy ?? null } });
 
-  spawnFfmpeg(row.id, stream, part, final, baseName);
-  return { id: row.id, name: baseName, status: "downloading", savePath: final };
+  const temp = tempFileFor(s.downloadDir, row.id);
+  await rm(temp, { force: true }).catch(() => {});
+  // mp4/mpd: one HTTP file, resumable and verified. HLS: the old FFmpeg copy (segment by segment is not built yet).
+  if (stream.kind === "hls") runFfmpegJob({ id: row.id, stream, temp, final, name: baseName });
+  else runTransfer({ id: row.id, stream, temp, final, name: baseName, limitBytes: input.limitBytes });
+  return { id: row.id, name: baseName, status: "downloading", savePath: final, tempPath: temp };
 }
 
-function spawnFfmpeg(id: string, stream: ResolvedStream, part: string, final: string, name: string): void {
+interface TransferJobInput {
+  id: string;
+  stream: ResolvedStream;
+  temp: string;
+  final: string;
+  name: string;
+  limitBytes?: number;
+}
+
+function runTransfer(input: TransferJobInput): void {
+  const { id, stream, temp, final, name } = input;
+  const abort = new AbortController();
+  const job: Job = { id, abort, temp, final, lastPersist: 0 };
+  state.jobs.set(id, job);
+
+  const persist = async (patch: Record<string, unknown>) => {
+    job.lastPersist = Date.now();
+    await db.download.update({ where: { id }, data: patch }).catch(() => {});
+  };
+
+  void (async () => {
+    try {
+      const result = await downloadFile({
+        url: stream.url,
+        headers: stream.headers,
+        temp,
+        final,
+        signal: abort.signal,
+        limitBytes: input.limitBytes,
+        onProgress: ({ bytes, total }) => {
+          if (Date.now() - job.lastPersist < PROGRESS_EVERY) return;
+          const progress = total ? Math.min(0.999, bytes / total) : 0;
+          void persist({ downloaded: BigInt(bytes), size: total ? BigInt(total) : BigInt(0), progress });
+        },
+      });
+      for (const req of result.requests) {
+        console.log(`[webdl] GET ${req.url} -> ${req.status}${req.range ? ` (${req.range})` : ""}, wrote ${req.wrote} byte(s)`);
+      }
+      console.log(
+        `[webdl] ${name}: ${result.bytes} byte(s)${result.total === null ? "" : ` of ${result.total}`}, ` +
+          `${result.requests.length} request(s), probe ${result.probe ? `${result.probe.source}/${result.probe.container}${result.probe.codec ? `/${result.probe.codec}` : ""}` : "off"}`,
+      );
+      if (job.stopping) return;
+      await persist({
+        status: "completed",
+        progress: 1,
+        size: BigInt(result.bytes),
+        downloaded: BigInt(result.bytes),
+        files: JSON.stringify([{ index: 0, path: path.basename(final), size: result.bytes, progress: 1 }]),
+        completedAt: new Date(),
+        error: null,
+      });
+      await importDownload(id);
+      await db.download.update({ where: { id }, data: { status: "imported", importedAt: new Date() } }).catch(() => {});
+    } catch (e) {
+      await rm(temp, { force: true }).catch(() => {});
+      if (job.stopping === "paused") {
+        await persist({ status: "paused", error: null, downloaded: BigInt(0), progress: 0, size: BigInt(0) });
+        return;
+      }
+      if (job.stopping === "cancelled") return;
+      await persist({ status: "error", error: errMsg(e), downloaded: BigInt(0), progress: 0 });
+    } finally {
+      state.jobs.delete(id);
+    }
+  })();
+}
+
+/** HLS: FFmpeg copies the playlist into the temp file. No range resume and no Content-Length check on this path. */
+function runFfmpegJob(input: TransferJobInput): void {
+  const { id, stream, temp, final, name } = input;
   const args = ["-y", "-nostdin", "-loglevel", "error", "-progress", "pipe:1"];
   const ua = stream.headers["User-Agent"] ?? stream.headers["user-agent"];
   const block = ffmpegHeaderBlock(stream.headers);
   if (ua) args.push("-user_agent", ua);
   if (block) args.push("-headers", block);
   args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5");
-  args.push("-i", stream.url, "-c", "copy", "-f", "matroska", part);
+  args.push("-i", stream.url, "-c", "copy", "-f", "matroska", temp);
 
-  const proc = spawn(ffmpegBin(), args, { stdio: ["ignore", "pipe", "pipe"] });
-  const job: Job = { id, proc, part, final, durationSec: stream.durationSec, lastPersist: 0, stderr: "" };
+  const proc = spawn(process.env.FFMPEG_PATH || "ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+  const job: Job = { id, proc, temp, final, lastPersist: 0, stderr: "", durationSec: stream.durationSec };
   state.jobs.set(id, job);
-  if (!stream.durationSec) {
-    console.log(`[webdl] ${name}: duration unknown, progress stays at 0 until the copy finishes`);
-  }
-
   const persist = async (patch: Record<string, unknown>) => {
     job.lastPersist = Date.now();
     await db.download.update({ where: { id }, data: patch }).catch(() => {});
@@ -266,43 +408,40 @@ function spawnFfmpeg(id: string, stream: ResolvedStream, part: string, final: st
     }
     if (seconds === null || !job.durationSec) return;
     if (Date.now() - job.lastPersist < PROGRESS_EVERY) return;
-    const progress = Math.max(0, Math.min(0.999, seconds / job.durationSec));
-    void persist({ progress, downloaded: BigInt(0) });
+    void persist({ progress: Math.max(0, Math.min(0.999, seconds / job.durationSec)) });
   });
   proc.stderr.on("data", (chunk: Buffer) => {
-    job.stderr = (job.stderr + chunk.toString("utf8")).slice(-2000);
+    job.stderr = ((job.stderr ?? "") + chunk.toString("utf8")).slice(-2000);
   });
-
   proc.once("error", (e: NodeJS.ErrnoException) => {
-    const msg = e.code === "ENOENT" ? `ffmpeg is not installed (tried "${ffmpegBin()}")` : e.message;
     state.jobs.delete(id);
+    const msg = e.code === "ENOENT" ? "ffmpeg is not installed" : e.message;
     void persist({ status: "error", error: msg });
   });
-
   proc.once("close", (code) => {
     state.jobs.delete(id);
     void (async () => {
       if (job.stopping === "cancelled") return;
       if (job.stopping === "paused") {
-        await rm(part, { force: true }).catch(() => {});
-        await persist({ status: "paused", error: null });
+        await rm(temp, { force: true }).catch(() => {});
+        await persist({ status: "paused", error: null, progress: 0 });
         return;
       }
       if (code !== 0) {
-        await rm(part, { force: true }).catch(() => {});
-        const tail = job.stderr.trim().split("\n").slice(-2).join(" ");
+        await rm(temp, { force: true }).catch(() => {});
+        const tail = (job.stderr ?? "").trim().split("\n").slice(-2).join(" ");
         await persist({ status: "error", error: `ffmpeg exited with code ${code}: ${tail || "no output"}` });
         return;
       }
       try {
-        await rename(part, final);
-        const st = await stat(final);
+        await rename(temp, final);
+        const size = (await stat(final)).size;
         await persist({
           status: "completed",
           progress: 1,
-          size: BigInt(st.size),
-          downloaded: BigInt(st.size),
-          files: JSON.stringify([{ index: 0, path: path.basename(final), size: st.size, progress: 1 }]),
+          size: BigInt(size),
+          downloaded: BigInt(size),
+          files: JSON.stringify([{ index: 0, path: path.basename(final), size, progress: 1 }]),
           completedAt: new Date(),
           error: null,
         });
@@ -313,14 +452,16 @@ function spawnFfmpeg(id: string, stream: ResolvedStream, part: string, final: st
       }
     })();
   });
+  console.log(`[webdl] ${name}: HLS copy with FFmpeg (no resume on this path)`);
 }
 
-/** Pause = stop ffmpeg and throw the partial file away (HLS restarts from the beginning on resume). */
+/** Pause = stop the transfer and delete the partial file (a resume resolves the page again). */
 export async function pauseHostDownload(id: string): Promise<void> {
   const job = state.jobs.get(id);
   if (job) {
     job.stopping = "paused";
-    job.proc.kill("SIGKILL");
+    if (job.abort) job.abort.abort();
+    else job.proc?.kill("SIGKILL");
     return;
   }
   const row = await db.download.findUnique({ where: { id } });
@@ -330,7 +471,7 @@ export async function pauseHostDownload(id: string): Promise<void> {
   }
 }
 
-/** Resume = resolve the page again and start a fresh copy (the partial file is deleted on pause). */
+/** Resume = use the cached stream for the page when it is still fresh, else resolve the page again, then start over. */
 export async function resumeHostDownload(id: string): Promise<void> {
   const row = await db.download.findUnique({ where: { id } });
   if (!row) throw new WebdlError("Download not found", 404);
@@ -341,9 +482,14 @@ export async function resumeHostDownload(id: string): Promise<void> {
   if (!pageUrl) throw new WebdlError("This download has no saved source page; add the link again.", 409, "no-source");
   await db.download.update({ where: { id }, data: { status: "metadata", error: null, progress: 0, downloaded: BigInt(0) } });
   try {
-    const { stream } = await resolveHostUrl(pageUrl);
+    const cached = cachedStream(pageUrl);
+    const stream = cached ?? (await resolveHostUrl(pageUrl)).stream;
     if (stream.live) throw new WebdlError("This is a live playlist; live streams are not supported.", 400, "live");
-    spawnFfmpeg(id, stream, `${row.savePath}.part`, row.savePath, row.name);
+    const s = await getSettings();
+    await mkdir(tempDirFor(s.downloadDir), { recursive: true });
+    const temp = tempFileFor(s.downloadDir, id);
+    await rm(temp, { force: true }).catch(() => {});
+    runTransfer({ id, stream, temp, final: row.savePath, name: row.name });
     await db.download.update({ where: { id }, data: { status: "downloading" } });
   } catch (e) {
     await db.download.update({ where: { id }, data: { status: "error", error: errMsg(e) } }).catch(() => {});
@@ -355,13 +501,17 @@ export async function cancelHostDownload(id: string, opts: { deleteFiles: boolea
   const job = state.jobs.get(id);
   if (job) {
     job.stopping = "cancelled";
-    job.proc.kill("SIGKILL");
+    if (job.abort) job.abort.abort();
+    else job.proc?.kill("SIGKILL");
+    state.jobs.delete(id);
   }
   const row = await db.download.findUnique({ where: { id } });
   if (!row) return;
   if (opts.deleteFiles) {
+    const s = await getSettings();
     await rm(row.savePath, { force: true }).catch(() => {});
     await rm(`${row.savePath}.part`, { force: true }).catch(() => {});
+    await rm(tempFileFor(s.downloadDir, id), { force: true }).catch(() => {});
     await db.mediaFile.updateMany({ where: { path: row.savePath }, data: { status: "missing" } }).catch(() => {});
   }
   await db.download.delete({ where: { id } }).catch(() => {});
@@ -374,7 +524,8 @@ export const isHostJobRunning = (id: string): boolean => state.jobs.has(id);
 export async function shutdownHostDownloads(): Promise<void> {
   for (const job of state.jobs.values()) {
     job.stopping = "paused";
-    job.proc.kill("SIGKILL");
+    if (job.abort) job.abort.abort();
+    else job.proc?.kill("SIGKILL");
   }
   state.jobs.clear();
 }
