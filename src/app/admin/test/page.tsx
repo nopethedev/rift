@@ -10,7 +10,7 @@ interface ServerTry { name: string; adapter: string | null; outcome: "resolved" 
 interface Run {
   id: string; input: { id: string; type: "movie" | "tv"; season?: number; episode?: number };
   running: boolean; startedAt: number; finishedAt: number | null; steps: Step[]; servers: ServerTry[];
-  outcome: string | null; error: string | null; frames: number;
+  outcome: string | null; error: string | null; frames: number; summary: string | null;
 }
 interface Resp { run: Run | null; frames: Frame[] }
 
@@ -150,6 +150,7 @@ export default function TestModePage() {
               {run.error && <span className="ml-2 text-red-300">{run.error}</span>}
             </p>
           )}
+          {run && !run.running && run.summary && <p className="mt-1 text-xs text-muted">{run.summary}</p>}
         </Card>
         <Card className="!p-0 overflow-hidden">
           <div className="flex items-center justify-between px-4 py-3">

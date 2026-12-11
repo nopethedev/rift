@@ -1007,36 +1007,44 @@ The test mode tried every server of the source in order and keeps one row per se
 media host) in the same table style as the panel. `WEB_DL_TEST_TIMEOUT_MS` raises the 3 minute run limit for that full
 table (the run below used 900 s; `WEB_DL_TIMEOUT_MS=20000` kept each link try short).
 
-### Real result for `tt0241527`, all 21 servers (2026-12-11, with the six new adapters)
+The rows run in parallel: `WEB_DL_TEST_CONCURRENCY` sets how many at once (default 3, hard max 4), and every row keeps its
+own Camoufox process, so no two rows share a browser. The table stays in the source's order. A run that stops (Stop
+button, time limit) kills the browser process group of every running row; the rows that never started say `not reached:
+the run stopped before this row got a browser`. At the end, one line under the outcome gives the totals and each distinct
+failure reason with its row count, for example:
+`21 row(s) · 0 resolved · 13 failed · 8 not reached · reasons: <reason> (13)`.
 
-**All 21 servers now have a host adapter.** **None resolved**: every row that the run reached failed at the source's
-link call with the same sentence: `The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox
-could be clicked).` That is a host/link reason now, not "no host adapter". The 900 s run limit stopped the run after 13
-rows, so rows 14–21 were never captured; they were next in the same order.
+### Real result for `tt0241527`, all 21 servers (2026-12-11, parallel rows)
+
+**All 21 rows finished inside the 900 s limit: 490 s, 0 resolved.** The concurrency default was 3. This box has **no
+clearance cookie**, so every row failed at the source's link call with the same Cloudflare sentence. The one-line summary
+was:
+
+`21 row(s) · 0 resolved · 21 failed · 0 not reached · reasons: The source's link page stayed behind a Cloudflare challenge for 20 s (no chec… (21)`
 
 | # | Server | Adapter | Outcome | Reason |
 | --- | --- | --- | --- | --- |
-| 1 | PrimeVid A | primevid | failed | link page stayed behind Cloudflare (20 s) |
-| 2 | PrimeVid B | primevid | failed | link page stayed behind Cloudflare (20 s) |
-| 3 | Filemoon | vidhide | failed | link page stayed behind Cloudflare (20 s) |
-| 4 | Filemoon | vidhide | failed | link page stayed behind Cloudflare (20 s) |
-| 5 | Filemoon | vidhide | failed | link page stayed behind Cloudflare (20 s) |
-| 6 | Filemoon | vidhide | failed | link page stayed behind Cloudflare (20 s) |
-| 7 | Voe | voe | failed | link page stayed behind Cloudflare (20 s) |
-| 8 | Luluvdoo | luluvdo | failed | link page stayed behind Cloudflare (20 s) |
-| 9 | Luluvdoo | luluvdo | failed | link page stayed behind Cloudflare (20 s) |
-| 10 | Dood | dood | failed | link page stayed behind Cloudflare (20 s) |
-| 11 | Dood | dood | failed | link page stayed behind Cloudflare (20 s) |
-| 12 | Dood | dood | failed | link page stayed behind Cloudflare (20 s) |
-| 13 | Streamtape | streamtape | failed | link page stayed behind Cloudflare (20 s) |
-| 14 | Streamtape | streamtape | not reached | the 900 s run limit ended the run after 13 rows |
-| 15 | Streamtape | streamtape | not reached | the 900 s run limit ended the run after 13 rows |
-| 16 | Vidmoly | vidmoly | not reached | the 900 s run limit ended the run after 13 rows |
-| 17 | Vidmoly | vidmoly | not reached | the 900 s run limit ended the run after 13 rows |
-| 18 | Vinovo | vinovo | not reached | the 900 s run limit ended the run after 13 rows |
-| 19 | Vinovo | vinovo | not reached | the 900 s run limit ended the run after 13 rows |
-| 20 | Vidara | vidara | not reached | the 900 s run limit ended the run after 13 rows |
-| 21 | Streamplay | streamplay | not reached | the 900 s run limit ended the run after 13 rows |
+| 1 | PrimeVid A | primevid | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 2 | PrimeVid B | primevid | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 3 | Filemoon | vidhide | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 4 | Filemoon | vidhide | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 5 | Filemoon | vidhide | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 6 | Filemoon | vidhide | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 7 | Voe | voe | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 8 | Luluvdoo | luluvdo | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 9 | Luluvdoo | luluvdo | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 10 | Dood | dood | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 11 | Dood | dood | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 12 | Dood | dood | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 13 | Streamtape | streamtape | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 14 | Streamtape | streamtape | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 15 | Streamtape | streamtape | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 16 | Vidmoly | vidmoly | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 17 | Vidmoly | vidmoly | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 18 | Vinovo | vinovo | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 19 | Vinovo | vinovo | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 20 | Vidara | vidara | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
+| 21 | Streamplay | streamplay | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
 
 The source lookup itself worked (21 servers, `cache hit`). What failed is Cloudflare's Turnstile widget on
 `/api/v1/l`: in this headless Camoufox it draws the "Verify you are human" checkbox but its iframe never appears in the

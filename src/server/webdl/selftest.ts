@@ -12,6 +12,7 @@ import { HttpError } from "@/server/api";
 import { adapterForSourceName, findAdapter, mapSourceServers } from "./hosts";
 import { capturePage, type CaptureResult } from "./engine";
 import { clearanceStatus, getClearance } from "./clearance";
+import { notReachedReason, runWithConcurrency, summarizeRows, testConcurrency } from "./concurrency";
 import { primesrcProvider } from "./sources/primesrc";
 import type { SourceServer } from "./sources/types";
 import { WebdlError, type HostAdapter, type ResolvedStream } from "./types";
@@ -79,6 +80,8 @@ export interface RunView {
   outcome: string | null;
   error: string | null;
   frames: number;
+  /** One line: rows, resolved, failed, not reached, and each distinct reason with its count. */
+  summary: string | null;
 }
 
 export interface SelfTestDeps {
@@ -89,6 +92,8 @@ export interface SelfTestDeps {
   capture?: (pageUrl: string, adapter: HostAdapter, opts: { onFrame: (f: { data: string; url: string }) => void; signal: AbortSignal }) => Promise<CaptureResult>;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /** How many rows may run at once (default WEB_DL_TEST_CONCURRENCY, 3; hard max 4). */
+  concurrency?: number;
 }
 
 const STEP_TITLES: Array<[string, string]> = [
@@ -116,8 +121,13 @@ interface RunState {
   frameCount: number;
   outcome: string | null;
   error: string | null;
+  summary: string | null;
+  /** Rows the source returned (the table is complete even when the run stops early). */
+  totalRows: number;
   abort: AbortController;
   timer: ReturnType<typeof setTimeout> | null;
+  /** Settles when the whole run (steps and rows) is over, even after a Stop. */
+  done: Promise<void> | null;
 }
 
 let current: RunState | null = null;
@@ -134,9 +144,10 @@ const setStep = (state: RunState, id: string, patch: Partial<StepView>): void =>
 export function selfTestView(afterSeq = 0): { run: RunView | null; frames: Frame[] } {
   if (!current) return { run: null, frames: [] };
   const s = current;
-  const { abort, timer, frames, ...rest } = s;
+  const { abort, timer, frames, done, ...rest } = s;
   void abort;
   void timer;
+  void done;
   return { run: { ...rest, frames: s.frameCount }, frames: frames.filter((f) => f.seq > afterSeq) };
 }
 
@@ -163,6 +174,7 @@ function finish(state: RunState, outcome: string, error: string | null): void {
   state.error = error;
   if (state.timer) clearTimeout(state.timer);
   state.timer = null;
+  state.summary = summarizeRows(state.servers, state.totalRows);
   // In memory only: the last frame stays for the page, the rest is dropped.
   state.frames = state.frames.slice(-1);
   console.log(`[webdl] test mode ${state.id}: ${outcome}${error ? ` (${error})` : ""}`);
@@ -186,8 +198,11 @@ export function startSelfTest(input: SelfTestInput, deps: SelfTestDeps = {}): Ru
     frameCount: 0,
     outcome: null,
     error: null,
+    summary: null,
+    totalRows: 0,
     abort: new AbortController(),
     timer: null,
+    done: null,
   };
   current = state;
   // The full table (every server of the source) needs longer than the default 3 minutes.
@@ -196,7 +211,7 @@ export function startSelfTest(input: SelfTestInput, deps: SelfTestDeps = {}): Ru
     if (current === state && state.running) stopSelfTest(`timed out after ${Math.round(timeoutMs / 1000)} s: the browser was closed`);
   }, timeoutMs);
   console.log(`[webdl] test mode ${id}: ${input.type} ${input.id}${input.season ? ` S${input.season}E${input.episode}` : ""}`);
-  void execute(state, deps).catch((e) => {
+  state.done = execute(state, deps).catch((e) => {
     if (state.running) {
       const message = e instanceof Error ? e.message : String(e);
       fail(state, message);
@@ -210,6 +225,11 @@ export function startSelfTest(input: SelfTestInput, deps: SelfTestDeps = {}): Ru
 export async function selfTestSettled(timeoutMs = 5000): Promise<void> {
   const state = current;
   if (!state) return;
+  if (state.done) {
+    // Wait for the whole run, not just the `running` flag: after a Stop the rows still write their own reason.
+    await Promise.race([state.done.catch(() => undefined), new Promise((r) => setTimeout(r, timeoutMs))]);
+    return;
+  }
   const deadline = Date.now() + timeoutMs;
   while (state.running && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
 }
@@ -302,29 +322,45 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
     if (state.frames.length > MAX_FRAMES) state.frames.splice(0, state.frames.length - MAX_FRAMES);
   };
 
-  let winner: { adapter: HostAdapter; stream: ResolvedStream; pageUrl: string; linkHit: { ageMs: number } | null } | null = null;
   const queue = override ? rows.slice(0, 1) : rows;
-  for (const row of queue) {
-    if (state.abort.signal.aborted) break;
-    const adapter = override ? overrideAdapter! : row.adapter ? adapterForSourceName(row.name) : null;
+  state.totalRows = queue.length;
+  const limit = Math.min(4, Math.max(1, deps.concurrency ?? testConcurrency()));
+  const adapterOf = (row: (typeof queue)[number]) => (override ? overrideAdapter! : row.adapter ? adapterForSourceName(row.name) : null);
+
+  // The table is complete from the start: rows that never get a browser stay "not reached".
+  state.servers = queue.map((row) => ({
+    name: row.name,
+    adapter: adapterOf(row)?.id ?? null,
+    outcome: "failed" as const,
+    reason: notReachedReason(),
+    mediaHost: null,
+  }));
+
+  type Winner = { index: number; adapter: HostAdapter; stream: ResolvedStream; pageUrl: string; linkHit: { ageMs: number } | null };
+  const winners: Winner[] = [];
+
+  // One browser per row. The pool only caps how many rows are in flight; no two rows share a Camoufox process.
+  const settled = await runWithConcurrency(queue, limit, async (row, index) => {
+    const adapter = adapterOf(row);
     if (!adapter) {
-      state.servers.push({ name: row.name, adapter: null, outcome: "failed", reason: "no host adapter for this server", mediaHost: null });
-      continue;
+      state.servers[index] = { name: row.name, adapter: null, outcome: "failed", reason: "no host adapter for this server", mediaHost: null };
+      return null;
     }
+    if (state.abort.signal.aborted) return null;
     try {
       const pageUrl = override || (await link(row.key)).link;
       const linkHit = override ? null : await getEntry<CachedLink>(keys.link(pageUrl), store);
       if (linkHit) {
         const stream = linkHit.value.stream as ResolvedStream;
-        state.servers.push({
+        state.servers[index] = {
           name: row.name,
           adapter: adapter.id,
           outcome: "resolved",
           reason: `link cache hit (${fmtAge(linkHit.ageMs)}): no browser started`,
           mediaHost: new URL(stream.url).hostname,
-        });
-        winner ??= { adapter, stream, pageUrl, linkHit };
-        continue;
+        };
+        winners.push({ index, adapter, stream, pageUrl, linkHit });
+        return null;
       }
       // No browser for the link itself is already behind us: this is the host page.
       const capture = deps.capture
@@ -352,19 +388,39 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
         challenge: capture.challenge,
       });
       if (!picked) throw new Error(blockedReason(capture, adapter.label));
-      state.servers.push({
+      state.servers[index] = {
         name: row.name,
         adapter: adapter.id,
         outcome: "resolved",
         reason: `${clearanceTag} · ${picked.kind} · challenge ${capture.challenge}${capture.challengeClicked ? " · checkbox clicked" : ""}`,
         mediaHost: new URL(picked.url).hostname,
-      });
-      winner ??= { adapter, stream: picked, pageUrl, linkHit: null };
+      };
+      winners.push({ index, adapter, stream: picked, pageUrl, linkHit: null });
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      state.servers.push({ name: row.name, adapter: adapter.id, outcome: "failed", reason: `${clearanceTag} · ${plainReason(message)}`, mediaHost: null });
+      state.servers[index] = { name: row.name, adapter: adapter.id, outcome: "failed", reason: `${clearanceTag} · ${plainReason(message)}`, mediaHost: null };
     }
+    return null;
+  });
+  // A worker that threw before it could write its row still owns that row; the rest of the table is unaffected.
+  settled.forEach((slot, index) => {
+    if (slot.ok) return;
+    const adapter = adapterOf(queue[index]);
+    state.servers[index] = {
+      name: queue[index].name,
+      adapter: adapter?.id ?? null,
+      outcome: "failed",
+      reason: `${clearanceTag} · ${plainReason(slot.error)}`,
+      mediaHost: null,
+    };
+  });
+  // Stop already finished the run (and killed every browser process group): only refresh the summary, never the steps.
+  if (!state.running) {
+    state.summary = summarizeRows(state.servers, state.totalRows);
+    return;
   }
+  winners.sort((a, b) => a.index - b.index);
+  const winner = winners[0] ?? null;
   const tried = state.servers.filter((s) => s.adapter).length;
   const resolved = state.servers.filter((s) => s.outcome === "resolved").length;
   if (!winner) {
