@@ -12,6 +12,8 @@ from camoufox.sync_api import Camoufox
 
 BASE = os.environ.get("UI_URL", "http://127.0.0.1:3123")
 OUT = os.environ.get("UI_OUT", "perf/webdl-ui")
+# "wizard" (default) runs the From-an-ID flow; "downloads-running" and "downloads-interrupted" run the Downloads panel.
+PHASE = os.environ.get("UI_PHASE", "wizard")
 os.makedirs(OUT, exist_ok=True)
 
 steps = []
@@ -58,12 +60,100 @@ def on_tmdb(route):
     }))
 
 
+RUNNING_NAME = os.environ.get("UI_RUNNING", "UI proof streamtape")
+QUEUED_NAME = "Fixture queued job"
+FAILED_NAME = "Fixture failed job"
+
+
+def login(page):
+    page.goto(f"{BASE}/login", wait_until="networkidle")
+    page.get_by_label("Username").wait_for(timeout=30_000)
+    page.get_by_label("Username").fill("admin")
+    page.get_by_label("Password").fill("rift-ui-pass")
+    page.get_by_role("button", name="Sign in").click()
+    page.wait_for_url("**/profiles", timeout=30_000)
+    page.get_by_role("button", name="Admin").first.click()
+    page.wait_for_url(lambda url: "/profiles" not in url, timeout=30_000)
+
+
+def card(page, name):
+    """The card of one download row, found by its title attribute."""
+    # The innermost div holding both the title and the row's own stats line.
+    return (
+        page.locator("div")
+        .filter(has=page.locator(f'p[title="{name}"]'))
+        .filter(has_text="web host · no peers")
+        .last
+    )
+
+
+def downloads_running(page):
+    """Shots of the panel while a real host download runs: running with speed, queued, failed with its reason."""
+    login(page)
+    page.goto(f"{BASE}/admin/downloads", wait_until="networkidle")
+    page.get_by_text(RUNNING_NAME).wait_for(timeout=30_000)
+    page.screenshot(path=f"{OUT}/14-downloads-panel.png", full_page=True)
+    record("the Downloads page opens with host rows", True)
+
+    run = card(page, RUNNING_NAME)
+    speed = run.get_by_text("↓").first.inner_text() if run.get_by_text("↓").count() else ""
+    page.screenshot(path=f"{OUT}/15-downloads-running.png", full_page=True)
+    record("a running host row shows percent and its measured speed", bool(speed) and "web host" in run.inner_text(),
+           (speed + " | " + run.inner_text().replace("\n", " "))[:120])
+
+    q = card(page, QUEUED_NAME)
+    page.screenshot(path=f"{OUT}/16-downloads-queued.png", full_page=True)
+    record("a queued row shows the queued badge and no speed", "queued" in q.inner_text() and "↓" not in q.inner_text(),
+           q.inner_text().replace("\n", " ")[:90])
+
+    f = card(page, FAILED_NAME)
+    page.screenshot(path=f"{OUT}/17-downloads-failed.png", full_page=True)
+    record("a failed row shows its reason", "socket hang up" in f.inner_text(), f.inner_text().replace("\n", " ")[:100])
+
+
+def downloads_interrupted(page):
+    """The interrupted row, the Resume button (real Streamtape row), then Cancel: three shots and three checks."""
+    login(page)
+    page.goto(f"{BASE}/admin/downloads", wait_until="networkidle")
+    page.get_by_text(RUNNING_NAME).wait_for(timeout=30_000)
+    row = card(page, RUNNING_NAME)
+    row.get_by_text("interrupted", exact=True).wait_for(timeout=30_000)
+    page.screenshot(path=f"{OUT}/18-downloads-interrupted.png", full_page=True)
+    record("the boot sweep left the row as interrupted with a Resume button", row.get_by_title("Resume").count() == 1)
+
+    row.get_by_title("Resume").click()
+    row.get_by_text("downloading", exact=True).wait_for(timeout=120_000)
+    page.screenshot(path=f"{OUT}/19-downloads-resumed.png", full_page=True)
+    record("Resume on an interrupted Streamtape row starts it again", True, "status downloading")
+
+    page.once("dialog", lambda d: d.accept())
+    card(page, RUNNING_NAME).get_by_title("Cancel and delete the temp files").click()
+    page.get_by_text(RUNNING_NAME).wait_for(state="detached", timeout=60_000)
+    page.screenshot(path=f"{OUT}/20-downloads-cancelled.png", full_page=True)
+    record("Cancel removes the row (temp files and state deleted)", page.get_by_text(RUNNING_NAME).count() == 0)
+
+
 with Camoufox(headless=True, i_know_what_im_doing=True) as browser:
     page = browser.new_page(viewport={"width": 1280, "height": 900})
     page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
     page.on("pageerror", lambda e: page_errors.append(str(e)))
     page.route("**/api/admin/tmdb/search**", on_tmdb)
     page.route("**/api/admin/downloads/host", on_host)
+
+    if PHASE.startswith("downloads"):
+        try:
+            if PHASE == "downloads-running":
+                downloads_running(page)
+            else:
+                downloads_interrupted(page)
+        except Exception as e:  # noqa: BLE001 - the report needs the failure
+            record(PHASE, False, str(e).split("\n")[0])
+            page.screenshot(path=f"{OUT}/99-downloads-failure.png")
+        for name, ok in steps:
+            print(("PASS " if ok else "FAIL ") + name)
+        failed = [s for s in steps if not s[1]]
+        print(f"{len(steps) - len(failed)}/{len(steps)} steps passed; screenshots in {OUT}")
+        sys.exit(1 if failed else 0)
 
     try:
         page.goto(f"{BASE}/login", wait_until="networkidle")

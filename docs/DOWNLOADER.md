@@ -458,11 +458,30 @@ file:      …/downloads/streamtape LQYwpG81BwiRGOv/streamtape LQYwpG81BwiRGOv.m
 path, the page URL and the captured headers with the cookie value replaced by `[redacted]` (a file on disk never carries a
 session cookie). The segment files are the truth on restart, so a buffer lost in the crash cannot double-write.
 
-On start, `boot.ts` calls `resumeHostDownloads()`, which scans `<downloadDir>/temp` for `running` states, resolves the page
-again to get fresh cookies, and continues each segment from its own offset. A state whose server total no longer matches
-the recorded total restarts that file from zero with one log line (`the server total changed (X -> Y): restarting from
-zero`). A cancelled job leaves a `cancelled` state and is never picked up. Success deletes the segments and the state;
-a failure deletes both too.
+On start, `boot.ts` calls `resumeHostDownloads()`, which scans `<downloadDir>/temp` for `running` states and continues
+each segment from its own file size. The state file also holds the signed media URL the run used, and that URL is tried
+first with the stored headers (cookie values are `[redacted]`, so a fresh cookie from the caller wins when there is one).
+**No browser opens on a normal restart.**
+
+Three cases, each with its own log line:
+
+- **The stored link still works:** the probe asks `Range: bytes=0-0`. A `206` with the same total logs
+  `stored link still valid (HTTP 206 on Range bytes=0-0), continuing the segments at their offsets`, and every segment asks
+  `Range: bytes=<its offset>-<end>`.
+- **The stored link expired** (the CDN answers `401/403/404/410`): `downloadFile` throws `expired-url`, keeps the
+  segments and the state, and the runner resolves the page **once**
+  (`the stored media link expired (…) - resolving <page> once more`). The new URL and the fresh cookies continue the same
+  offsets. If the page cannot be resolved either, the row fails with that error.
+- **A real restart:** the server total changed (`the server total changed (X -> Y): restarting from zero`) or a segment
+  answers `200` to a nonzero offset (`the server answered 200 to Range bytes=N-: restarting from zero`). Nothing else
+  restarts a file.
+
+Every ranged segment checks the answer: a `Content-Range` that starts anywhere but the asked offset is an error
+(`range-mismatch`), so bytes can never land in the wrong place. The log line per segment names its offset, the `Range` it
+sent and the `Content-Range` it got.
+
+A cancelled job leaves a `cancelled` state and is never picked up. Success deletes the segments and the state; a failure
+deletes both too.
 
 **Live crash and restart, 2026-12-11.** A download of the Streamtape file started at 15:27:20 with 8 connections. When it
 reached about 13 % the process was killed with `SIGKILL`, on purpose. The state file held `total 1526089411`, `connections
@@ -482,6 +501,44 @@ MF cmxj5do1d0000… unmatched 1526089411 mov,mp4,m4a,3gp,3g2,mj2/h264 | path=…
 Wall clock 15:27:20.971 → 15:35:20.495 = **479 s** for 1,526,089,411 bytes including the crash and the restart (≈3.2 MB/s
 average). The first segment was already complete, so it made no request; the other seven started at their recorded offsets,
 not at zero. The state file disappeared and the temp folder was empty afterwards.
+
+### Live crash and restart with the stored URL, 2026-12-11
+
+A fresh Streamtape download (`LQYwpG81BwiRGOv`, total `1526089411`) ran with `WEB_DL_MAX_JOBS=2` and 8 connections. At
+`16:33:27`, at 363,114,091 bytes (23.8 %), the app process was killed with `SIGKILL`. The state file held:
+
+```
+total 1526089411 segments [48111061, 47134157, 46142925, 46136781, 44039629, 46273996, 37748171, 47527371]
+```
+
+A new process booted at 16:33:35 and logged, without any browser:
+
+```
+[webdl] resuming Resume proof streamtape (cmxj7ex1z000172tkaeinq4mb) from 363114091 byte(s)
+[webdl] cmxj7ex1z000172tkaeinq4mb: stored link still valid (HTTP 206 on Range bytes=0-0), continuing the segments at their offsets
+[webdl] segment 0: resuming at byte 48111061 from 48111061 byte(s) already in cmxj7ex1z000172tkaeinq4mb.part.part.0
+[webdl] segment 1: resuming at byte 238872230 from 48111053 byte(s) already in cmxj7ex1z000172tkaeinq4mb.part.part.1
+[webdl] segment 2: resuming at byte 429633407 from 48111053 byte(s) already in cmxj7ex1z000172tkaeinq4mb.part.part.2
+[webdl] segment 3: resuming at byte 618420312 from 46136781 byte(s) already in cmxj7ex1z000172tkaeinq4mb.part.part.3
+[webdl] segment 4: resuming at byte 807100721 from 44056013 byte(s) already in cmxj7ex1z000172tkaeinq4mb.part.part.4
+[webdl] segment 5: resuming at byte 1001916937 from 48111052 byte(s) already in cmxj7ex1z000172tkaeinq4mb.part.part.5
+[webdl] segment 6: resuming at byte 1182315233 from 37748171 byte(s) already in cmxj7ex1z000172tkaeinq4mb.part.part.6
+[webdl] segment 7: resuming at byte 1383439290 from 48111051 byte(s) already in cmxj7ex1z000172tkaeinq4mb.part.part.7
+[webdl] segment 0: has 48111061 byte(s), asked Range bytes=48111061-190761176, got HTTP 206 Content-Range bytes 48111061-190761176/1526089411 - continues at the offset
+[webdl] segment 4: has 44056013 byte(s), asked Range bytes=807100721-953805884, got HTTP 206 Content-Range bytes 807100721-953805884/1526089411 - continues at the offset
+[webdl] segment 1: has 48111053 byte(s), asked Range bytes=238872230-381522353, got HTTP 206 Content-Range bytes 238872230-381522353/1526089411 - continues at the offset
+[webdl] segment 5: has 48111052 byte(s), asked Range bytes=1001916937-1144567061, got HTTP 206 Content-Range bytes 1001916937-1144567061/1526089411 - continues at the offset
+[webdl] segment 2: has 48111053 byte(s), asked Range bytes=429633407-572283530, got HTTP 206 Content-Range bytes 429633407-572283530/1526089411 - continues at the offset
+[webdl] segment 7: has 48111051 byte(s), asked Range bytes=1383439290-1526089410, got HTTP 206 Content-Range bytes 1383439290-1526089410/1526089411 - continues at the offset
+[webdl] segment 3: has 46136781 byte(s), asked Range bytes=618420312-763044707, got HTTP 206 Content-Range bytes 618420312-763044707/1526089411 - continues at the offset
+[webdl] segment 6: has 37748171 byte(s), asked Range bytes=1182315233-1335328238, got HTTP 206 Content-Range bytes 1182315233-1335328238/1526089411 - continues at the offset
+[webdl] Resume proof streamtape: 1526089411 byte(s) of 1526089411, 9 request(s) on 8 connection(s), probe full/mov,mp4,m4a,3gp,3g2,mj2/h264
+```
+
+`Content-Range` starts at the asked offset for all eight segments, the merged file is `1,526,089,411` bytes (equal to the
+server total), the row went `imported`, `/downloads` held no temp file, and the finished file on disk was
+`1,526,089,411` bytes. The signature had not expired during those 8 s, so no re-resolve line appears in this run; the
+`expired-url` path is covered by the unit test that asserts the segments and state survive a `410`.
 
 ### HLS through the same transfer
 
@@ -772,6 +829,30 @@ temp files; **Resume** calls the existing resolve-and-continue path and goes bac
 **The Downloads page** shows, for a host row: the status badge (`queued`, `downloading`, `interrupted`, `imported` or
 `error`), percent from the row, the measured MB/s (`↓`), `web host · no peers` instead of peers/ratio, the error text
 when it failed, and a Cancel button while it is queued or running. Resume appears for `interrupted`, `paused` and `error`.
+The speed line appears only for `downloading` and `metadata`, so a queued row shows the badge and no `0 B/s`.
+
+### The Downloads page, clicked through in a browser (2026-12-11)
+
+`scripts/webdl-ui-proof.py` gained a Downloads phase (`UI_PHASE=downloads-running` and `UI_PHASE=downloads-interrupted`).
+It logs in as the admin, opens Admin → Downloads, asserts each row and screenshots it into `perf/webdl-ui/`:
+
+| Step | What it asserts | Screenshot |
+| --- | --- | --- |
+| panel opens | the host rows are on the page | `14-downloads-panel.png` |
+| running | badge `downloading`, `42.8%`, `↓ 2.8 MB/s`, `web host · no peers`, a Cancel square | `15-downloads-running.png` |
+| queued | badge `queued`, `0.0%`, no `↓` line, a Cancel square | `16-downloads-queued.png` |
+| failed | badge `error` and the reason `Segment 3 stopped at 12000000 of 48000000 byte(s): socket hang up.` | `17-downloads-failed.png` |
+| interrupted | badge `interrupted` and a Resume (play) button | `18-downloads-interrupted.png` |
+| Resume | the same Streamtape row goes to `downloading` after the click | `19-downloads-resumed.png` |
+| Cancel | the row is gone after the click (temp files and state deleted) | `20-downloads-cancelled.png` |
+
+All 7 steps passed. The running row was a real Streamtape download (`UI proof streamtape`) and the interrupted row was the
+same page stopped with `SIGKILL`, its state file removed and the app restarted, so the boot sweep marked it `interrupted`
+(`[webdl] UI proof interrupted: marked interrupted (no transfer, no state file)`). **Resume on that row was real**: it
+resolved the page again and the row went back to `downloading`; Cancel then removed it. **Stubbed:** the `queued` row and
+the `failed` row were rows written straight into the database (names `Fixture queued job`, `Fixture failed job`), because a
+second queued host job needs a second Streamtape page and this box has one; their badge and text are what the API returns
+for those rows, but no transfer ran for them.
 
 ### The soak that was run here
 
@@ -790,10 +871,10 @@ Three jobs started from one process with `WEB_DL_MAX_JOBS=2`: one real Streamtap
 - Sweep at boot: `[webdl] removed a stale state and its segments: …cmxj6to4i….part` (its row had already failed) and
   `[webdl] Soak kill streamtape: marked interrupted (no transfer, no state file)`.
 - `SIGKILL` on the app during the Streamtape transfer left a state file claiming 248,573,547 bytes in 8 segments; the boot
-  logged `resuming Soak kill streamtape (cmxj70fda…) from 248573547 byte(s)`. **It then restarted the transfer from byte 0**
-  into `<job>.part` instead of appending to the segment files (a fresh resolve returns a signed URL that does not match the
-  one in the state), so byte-level continuation of an MP4 through a reboot is **not** proven by this run; only the HLS path
-  was proven to continue in an earlier chunk. Cancelling that run removed the 8 segment files, the temp file and the state
+  logged `resuming Soak kill streamtape (cmxj70fda…) from 248573547 byte(s)`. In that run the transfer then restarted at
+  byte 0: the runner resolved the page first and `downloadFile` never used the stored URL, so the offsets were dropped.
+  That is the bug fixed in the next chunk (see *Durable resume across a restart* and the 16:33 proof, where every segment
+  continued at its offset). Cancelling that run removed the 8 segment files, the temp file and the state
   (`cancelled, temp files and state removed`, folder empty, no `ffmpeg`/Camoufox left in `ps`).
 
 The Streamtape page itself resolves (about 18 s) and serves ranged 206 responses; the 25 MB cap ends it with
@@ -803,8 +884,11 @@ The Streamtape page itself resolves (about 18 s) and serves ranged 206 responses
 
 `queue.test.ts` (11): the default of 2 and the guard against 0, two slots then a FIFO line, slot release to the next in
 line, no duplicate id, promote and remove, the reusable statuses, the boot sweep (mark, keep, orphan), and the panel labels
-and buttons. `cleanup.test.ts` (2): the temp file, all segments and the state file go, another job's files stay, and a
-missing file is not an error.
+and buttons. `cleanup.test.ts` (3): the temp file, all segments and the state file go, another job's files stay, a
+missing file is not an error, and `hasJobFiles` reports a leftover until it is gone. `transfer.test.ts` gained four resume
+tests: the stored URL is used and every segment asks from its own offset (the fresh URL is never requested), a `410` raises
+`expired-url` and keeps segments plus state, a changed total restarts from zero, and a `200` to a nonzero offset restarts
+from zero.
 
 ## On-demand playback: which source plays (`Stream source`)
 
