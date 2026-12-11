@@ -10,8 +10,8 @@
  * the same browser stack the host adapters use. No second browser, and the Primewire site itself is never scraped: only
  * these two JSON endpoints.
  */
-import { fetchJsonInBrowser } from "../engine";
 import { WebdlError } from "../types";
+import { fetchSourceJson } from "./session";
 import { parseProviderJson, type JsonFetch, type SourceProvider, type SourceQuery, type SourceLink, type SourceServer } from "./types";
 
 export const DEFAULT_SOURCE_URL = "https://primesrc.me/api/v1";
@@ -54,7 +54,7 @@ export const primesrcProvider: SourceProvider = {
   baseUrl: sourceBaseUrl,
 
   async lookup(query, opts = {}) {
-    const fetchJson = opts.fetchJson ?? fetchJsonInBrowser;
+    const fetchJson = opts.fetchJson ?? fetchSourceJson;
     const url = primesrcSearchUrl(query);
     const res = await fetchJson(url);
     const data = parseProviderJson<{ servers?: RawServer[] }>(res, `source lookup (${query.type})`);
@@ -77,7 +77,7 @@ export const primesrcProvider: SourceProvider = {
   },
 
   async link(key, opts = {}) {
-    const fetchJson = opts.fetchJson ?? fetchJsonInBrowser;
+    const fetchJson = opts.fetchJson ?? fetchSourceJson;
     const res = await fetchJson(primesrcLinkUrl(key));
     const data = parseProviderJson<{ link?: unknown; host?: unknown; host_id?: unknown }>(res, "source link");
     const link = text(data.link);

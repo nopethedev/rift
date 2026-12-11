@@ -1,0 +1,107 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { forgetSourceSessions, fetchSourceJson, type SessionDeps } from "./session";
+import type { CaptureResult } from "../engine";
+import { CHALLENGE_HTML, MOVIE_LINK } from "./fixtures";
+
+const URL_L = "https://primesrc.test/api/v1/l?key=_ot5l";
+
+function capture(over: Partial<CaptureResult> = {}): CaptureResult {
+  return {
+    finalUrl: "https://primesrc.test/",
+    title: "",
+    html: "",
+    requests: [],
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Firefox/158.0",
+    cookies: "cf_clearance=abc123; __cf_bm=def",
+    challenge: "none",
+    log: ["loaded"],
+    json: [],
+    ...over,
+  };
+}
+
+const challenge = { status: 403, body: CHALLENGE_HTML, contentType: "text/html" };
+const json = { status: 200, body: MOVIE_LINK, contentType: "application/json" };
+
+function deps(overrides: Partial<SessionDeps> = {}) {
+  const persist = vi.fn(async (_info: { url: string; status: number; body: string; log: string[] }) => "/tmp/perf/webdl-test");
+  const d: SessionDeps = {
+    capture: vi.fn(async () => capture({ json: [{ url: URL_L, ...json, strategy: "same-context" }] })),
+    http: vi.fn(async () => json),
+    persist,
+    ...overrides,
+  };
+  return { d, persist };
+}
+
+describe("source session strategies", () => {
+  beforeEach(() => forgetSourceSessions());
+
+  it("strategy 1: uses the cleared context and never starts a plain request", async () => {
+    const { d } = deps();
+    const res = await fetchSourceJson(URL_L, d);
+    expect(res.strategy).toBe("same-context");
+    expect(d.http).not.toHaveBeenCalled();
+    expect(d.capture).toHaveBeenCalledWith(expect.objectContaining({ strategies: ["same-context"], origin: "https://primesrc.test" }));
+  });
+
+  it("strategy 1 returns a challenge, strategy 2 returns JSON → success", async () => {
+    const http = vi.fn(async () => json);
+    const { d } = deps({ http, capture: vi.fn(async () => capture({ json: [{ url: URL_L, ...challenge, strategy: "same-context" }] })) });
+    const res = await fetchSourceJson(URL_L, d);
+    expect(res.strategy).toBe("clearance-http");
+    expect(res.body).toContain("voe.sx");
+    // The plain request carries the exact cookies and user agent the browser exported.
+    expect(http).toHaveBeenCalledWith(URL_L, "cf_clearance=abc123; __cf_bm=def", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Firefox/158.0");
+    expect(d.capture).toHaveBeenCalledTimes(1);
+  });
+
+  it("strategy 3: navigates when both the context and the plain request are challenged", async () => {
+    const captureMock = vi
+      .fn()
+      .mockResolvedValueOnce(capture({ json: [{ url: URL_L, ...challenge, strategy: "same-context" }] }))
+      .mockResolvedValueOnce(capture({ json: [{ url: URL_L, ...json, strategy: "navigate" }] }));
+    const { d } = deps({ capture: captureMock, http: vi.fn(async () => challenge) });
+    const res = await fetchSourceJson(URL_L, d);
+    expect(res.strategy).toBe("navigate");
+    expect(captureMock.mock.calls[1][0]).toMatchObject({ strategies: ["navigate"] });
+  });
+
+  it("strategy 4: saves the last answer and throws one clear error when every strategy fails", async () => {
+    const { d, persist } = deps({
+      capture: vi.fn(async () => capture({ json: [{ url: URL_L, ...challenge, strategy: "same-context" }] })),
+      http: vi.fn(async () => challenge),
+    });
+    const error = (await fetchSourceJson(URL_L, d).catch((e: unknown) => e)) as Error & { code?: string };
+    expect(error.code).toBe("source-challenge");
+    expect(error.message).toMatch(/every strategy got a Cloudflare challenge/);
+    expect(error.message).toMatch(/webdl-test/);
+    expect(persist).toHaveBeenCalledTimes(1);
+    const saved = persist.mock.calls[0][0];
+    expect(saved.status).toBe(403);
+    expect(saved.body).toContain("Just a moment");
+  });
+
+  it("keeps the clearance per process: the second call skips the browser", async () => {
+    const { d } = deps({
+      capture: vi.fn(async () => capture({ json: [{ url: URL_L, ...challenge, strategy: "same-context" }] })),
+    });
+    await fetchSourceJson(URL_L, d);
+    expect(d.capture).toHaveBeenCalledTimes(1);
+
+    const again = await fetchSourceJson("https://primesrc.test/api/v1/l?key=second", d);
+    expect(again.strategy).toBe("cached-clearance");
+    expect(d.capture).toHaveBeenCalledTimes(1);
+    expect(d.http).toHaveBeenCalledTimes(2);
+  });
+
+  it("never turns a challenge into JSON", async () => {
+    const { d } = deps({
+      capture: vi.fn(async () => capture({ json: [{ url: URL_L, ...challenge }] })),
+      http: vi.fn(async () => challenge),
+    });
+    const value = await fetchSourceJson(URL_L, d).catch((e: unknown) => e);
+    expect(value).toBeInstanceOf(Error);
+    expect((value as Error).message).not.toMatch(/"servers"/);
+  });
+});

@@ -10,3 +10,6 @@ next-env.d.ts
 /downloads
 /transcode
 /uploads
+
+# Saved source-API failures (docs/DOWNLOADER.md, strategy 4): evidence, not source code
+/perf

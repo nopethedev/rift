@@ -311,7 +311,28 @@ async def run_attempt(launch: dict, url: str, budget_s: float, settle_ms: int, c
         }
 
 
-# Runs inside the cleared page: same origin, cookies and clearance as the browser session.
+# Strategy 1: in-page fetch from the page that just passed the challenge, with a referrer and same-origin mode.
+FETCH_SAME_ORIGIN_JS = """
+async ([urls, referrer]) => {
+  const out = [];
+  for (const u of urls) {
+    try {
+      const r = await fetch(u, {
+        credentials: "include",
+        mode: "same-origin",
+        referrer,
+        headers: { accept: "application/json, text/plain, */*" },
+      });
+      out.push({ url: u, status: r.status, body: (await r.text()).slice(0, 300000), type: r.headers.get("content-type") || "" });
+    } catch (e) {
+      out.push({ url: u, status: 0, body: String(e), type: "" });
+    }
+  }
+  return out;
+}
+"""
+
+# Fallback for navigation: same origin, cookies and clearance as the browser session.
 FETCH_JS = """
 async (urls) => {
   const out = [];
@@ -385,7 +406,33 @@ async def fetch_json_in_page(page, url: str, rng: random.Random, deadline: float
         return {"url": url, "status": 0, "body": f"{type(e).__name__}: {e}", "type": ""}
 
 
-async def run_api_main(launch: dict, origin_url: str, urls: list[str], timeout_ms: int, attempts: int, rng: random.Random, cookie_header: str = "") -> int:
+def judge_api_answer(results: list[dict]) -> tuple[bool, str]:
+    """Did every requested URL come back as JSON?"""
+    if not results:
+        return False, "no answer"
+    answered = 0
+    for result in results:
+        body = (result.get("body") or "").lstrip()
+        if 200 <= int(result.get("status") or 0) < 300 and body[:1] in ("{", "["):
+            answered += 1
+    first = results[0]
+    head = (first.get("body") or "").lstrip()[:70].replace("\n", " ")
+    outcome = f"HTTP {first.get('status')}, {answered}/{len(results)} JSON answer(s)"
+    if answered != len(results):
+        outcome += f"; first body: {head}"
+    return answered == len(results), outcome
+
+
+async def run_api_main(
+    launch: dict,
+    origin_url: str,
+    urls: list[str],
+    timeout_ms: int,
+    attempts: int,
+    rng: random.Random,
+    cookie_header: str = "",
+    strategies: list[str] | None = None,
+) -> int:
     """Source API mode: pass the challenge once, then run the JSON GETs inside that cleared page."""
     from camoufox.async_api import AsyncCamoufox
 
@@ -410,10 +457,34 @@ async def run_api_main(launch: dict, origin_url: str, urls: list[str], timeout_m
                 log(f"api session on {page.url}")
                 state, reason = await solve_challenge(page, rng, time.monotonic() + budget_s)
                 log(f"api session: challenge {state} ({reason or 'no challenge'})")
-                results = []
+                results: list[dict] = []
                 api_deadline = time.monotonic() + budget_s
-                for target in urls:
-                    results.append(await fetch_json_in_page(page, target, rng, api_deadline))
+                for name in strategies or ["same-context"]:
+                    if name == "same-context":
+                        log("strategy 1: in-page fetch from the page that passed the challenge")
+                        data = await page.evaluate(FETCH_SAME_ORIGIN_JS, [urls, page.url])
+                        for item in data:
+                            item["strategy"] = "same-context"
+                        worked, reason = judge_api_answer(data)
+                        results = data
+                    elif name == "navigate":
+                        log("strategy 3: navigate the tab to the API URL")
+                        data = []
+                        for target in urls:
+                            item = await fetch_json_in_page(page, target, rng, api_deadline)
+                            item["strategy"] = "navigate"
+                            data.append(item)
+                        worked, reason = judge_api_answer(data)
+                        results = data
+                    else:
+                        worked, reason = False, f"unknown strategy {name}"
+                        log(f"strategy {name}: {reason}")
+                        continue
+                    emit({"type": "strategy", "name": name, "outcome": reason})
+                    log(f"strategy {name}: {reason}")
+                    if worked:
+                        break
+
                 cookies = "; ".join(f"{c['name']}={c['value']}" for c in await context.cookies())
                 emit({"type": "cookies", "value": cookies})
 
@@ -426,10 +497,11 @@ async def run_api_main(launch: dict, origin_url: str, urls: list[str], timeout_m
                             "status": result["status"],
                             "body": result["body"],
                             "contentType": result.get("type") or "",
+                            "strategy": result.get("strategy") or "",
                         }
                     )
                     body = (result["body"] or "").lstrip()
-                    if 200 <= result["status"] < 300 and not body.startswith("<"):
+                    if 200 <= result["status"] < 300 and body[:1] in ("{", "["):
                         answered += 1
                 log(f"api attempt {n}: {answered}/{len(urls)} JSON answer(s), challenge {state}")
                 if answered == len(urls):
@@ -477,7 +549,8 @@ async def main() -> int:
 
     json_urls = [str(u) for u in (job.get("jsonUrls") or []) if u]
     if json_urls:
-        return await run_api_main(launch, url, json_urls, timeout_ms, attempts, random.Random(), cookie_header)
+        strategies = [str(s) for s in (job.get("strategies") or ["same-context"]) if s]
+        return await run_api_main(launch, url, json_urls, timeout_ms, attempts, random.Random(), cookie_header, strategies)
 
     # Every attempt needs its own slice of the Node-side budget.
     budget_s = max(20.0, (timeout_ms / 1000) / attempts)
