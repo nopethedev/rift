@@ -246,6 +246,19 @@ export function cachedStream(key: string): ResolvedStream | undefined {
   return hit.stream;
 }
 
+/** A stream rebuilt from the state file: the signed URL the last run used, tried again before any browser opens. */
+function stateStream(st: TransferState): ResolvedStream {
+  return {
+    host: "saved",
+    pageUrl: st.pageUrl ?? "",
+    kind: st.kind === "hls" ? "hls" : "mp4",
+    url: st.url,
+    variants: [],
+    headers: st.headers,
+    notes: ["resumed from the state file"],
+  };
+}
+
 /** Title and year from the TMDB id when one was given; the page title, then the host name, when it fails. */
 async function titleFor(input: StartHostInput, stream: ResolvedStream, pageTitle?: string): Promise<{ base: string; year?: number }> {
   if (input.tmdbId) {
@@ -487,14 +500,14 @@ function runTransfer(input: TransferJobInput): void {
   };
 
   void (async () => {
-    try {
-      const result = await downloadFile({
-        url: stream.url,
-        headers: stream.headers,
+    const attempt = (url: string, headers: Record<string, string>, resume?: TransferState) =>
+      downloadFile({
+        url,
+        headers,
         temp,
         final,
         pageUrl: stream.pageUrl,
-        resume: input.resume,
+        resume,
         signal: abort.signal,
         limitBytes: input.limitBytes,
         onProgress: ({ bytes, total }) => {
@@ -504,6 +517,17 @@ function runTransfer(input: TransferJobInput): void {
           void persist({ downloaded: BigInt(bytes), size: total ? BigInt(total) : BigInt(0), progress });
         },
       });
+    try {
+      let result;
+      try {
+        result = await attempt(stream.url, stream.headers, input.resume);
+      } catch (e) {
+        if (!(e instanceof WebdlError) || e.code !== "expired-url" || !stream.pageUrl || job.stopping) throw e;
+        console.log(`[webdl] ${name}: the stored media link expired (${errMsg(e)}) - resolving ${stream.pageUrl} once more`);
+        const fresh = (await resolveHostUrl(stream.pageUrl)).stream;
+        const latest = (await readState(stateFileFor(temp))) ?? input.resume;
+        result = await attempt(fresh.url, fresh.headers, latest);
+      }
       for (const req of result.requests) {
         console.log(`[webdl] GET ${req.url} -> ${req.status}${req.range ? ` (${req.range})` : ""}, wrote ${req.wrote} byte(s)`);
       }
@@ -653,15 +677,15 @@ export async function resumeHostDownload(id: string): Promise<void> {
   if (!pageUrl) throw new WebdlError("This download has no saved source page; add the link again.", 409, "no-source");
   await db.download.update({ where: { id }, data: { status: "metadata", error: null, progress: 0, downloaded: BigInt(0) } });
   try {
-    const cached = cachedStream(pageUrl);
-    const stream = cached ?? (await resolveHostUrl(pageUrl)).stream;
-    if (stream.live && stream.kind !== "hls") throw new WebdlError("This is a live stream; live streams are not supported.", 400, "live");
     const s = await getSettings();
     await mkdir(tempDirFor(s.downloadDir), { recursive: true });
     const temp = tempFileFor(s.downloadDir, id);
-    await rm(temp, { force: true }).catch(() => {});
-    const resume = stream.kind === "hls" ? await readState(stateFileFor(temp)) : null;
-    const started = enqueueJob({ id, stream, temp, final: row.savePath, name: row.name, resume: resume ?? undefined });
+    const saved = await readState(stateFileFor(temp));
+    // An MP4 with a state file resumes on its stored signed URL; the page is resolved only when that link has expired.
+    const stream = saved && saved.kind !== "hls" ? stateStream(saved) : cachedStream(pageUrl) ?? (await resolveHostUrl(pageUrl)).stream;
+    if (stream.live && stream.kind !== "hls") throw new WebdlError("This is a live stream; live streams are not supported.", 400, "live");
+    if (!saved) await rm(temp, { force: true }).catch(() => {});
+    const started = enqueueJob({ id, stream, temp, final: row.savePath, name: row.name, resume: saved ?? undefined });
     await db.download.update({ where: { id }, data: { status: started ? "downloading" : "queued" } });
   } catch (e) {
     await db.download.update({ where: { id }, data: { status: "error", error: errMsg(e) } }).catch(() => {});
@@ -733,7 +757,8 @@ export async function resumeHostDownloads(): Promise<string[]> {
     if (state.jobs.has(st.jobId) || state.jobs.size >= maxJobs()) continue;
     const pageUrl = st.pageUrl ?? (row.magnet?.startsWith(PAGE_PREFIX) ? row.magnet.slice(PAGE_PREFIX.length) : undefined);
     try {
-      const stream = (pageUrl ? cachedStream(pageUrl) : undefined) ?? (pageUrl ? (await resolveHostUrl(pageUrl)).stream : undefined);
+      // The state file has the signed URL: try it first, and resolve the page only if the link has expired.
+      const stream: ResolvedStream | undefined = st.kind === "hls" ? (pageUrl ? (await resolveHostUrl(pageUrl)).stream : undefined) : stateStream(st);
       if (!stream || stream.live) continue;
       await db.download.update({ where: { id: row.id }, data: { status: "downloading", error: null } });
       if (st.kind === "hls" || stream.kind === "hls") {

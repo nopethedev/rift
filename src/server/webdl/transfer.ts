@@ -174,6 +174,22 @@ async function mergeSegments(temp: string, count: number): Promise<number> {
 
 const isRangeIgnored = (e: unknown) => e instanceof WebdlError && e.code === "range-ignored";
 
+/** A stored link that answers one of these is expired: the caller resolves the page again and keeps the offsets. */
+const EXPIRED_STATUS = new Set([401, 403, 404, 410]);
+const isExpired = (e: unknown) => e instanceof WebdlError && e.code === "expired-url";
+const expiredError = (where: string, status: number) =>
+  new WebdlError(`${where} answered HTTP ${status}: the stored media link has expired.`, 502, "expired-url");
+
+/**
+ * Headers for a resumed run: the state file keeps every header but the cookie values (they are `[redacted]`), and the
+ * fresh headers win. A placeholder is never sent.
+ */
+function resumeHeaderSet(stored: Record<string, string> | undefined, fresh: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(stored ?? {})) if (value !== "[redacted]") out[key] = value;
+  return { ...out, ...fresh };
+}
+
 /**
  * Download `url` into `temp`, then move it to `final`. Throws WebdlError and leaves no file behind on any failure.
  */
@@ -189,6 +205,10 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
   const cancelled = () => opts.signal?.aborted || controller.signal.aborted;
 
   await mkdir(path.dirname(opts.temp), { recursive: true });
+
+  // The state file holds the signed media URL: a restart tries it first, and only an expired answer forces a new resolve.
+  const baseUrl = opts.resume?.url ?? opts.url;
+  const baseHeaders = resumeHeaderSet(opts.resume?.headers, opts.headers);
 
   let have = await sizeOf(opts.temp);
   let total: number | null = null;
@@ -213,17 +233,26 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
     if (wanted > 1 && have === 0 && !opts.signal?.aborted) {
       let probe: Response | null = null;
       try {
-        probe = await doFetch(opts.url, { headers: { ...opts.headers, Range: "bytes=0-0" }, redirect: "follow", signal: controller.signal });
+        probe = await doFetch(baseUrl, { headers: { ...baseHeaders, Range: "bytes=0-0" }, redirect: "follow", signal: controller.signal });
       } catch (e) {
         lastError = e;
       }
       if (probe) {
         requests.push({ url: probe.url || opts.url, status: probe.status, range: "bytes=0-0", wrote: 0 });
         const probeTotal = totalFrom(probe, 0);
+        if (EXPIRED_STATUS.has(probe.status)) {
+          await probe.body?.cancel().catch(() => {});
+          throw expiredError("The stored media link", probe.status);
+        }
         await probe.body?.cancel().catch(() => {});
         if (probe.status === 206 && probeTotal !== null) {
           total = probeTotal;
-          connections = Math.min(wanted, Math.max(1, probeTotal));
+          connections = Math.min(wanted, opts.resume?.connections ?? wanted, Math.max(1, probeTotal));
+          if (opts.resume) {
+            console.log(
+              `[webdl] ${jobId}: stored link still valid (HTTP 206 on Range bytes=0-0), continuing the segments at their offsets`,
+            );
+          }
         } else if (probe.status === 200) {
           notes.push("the server answered 200 to a ranged request: single connection mode");
           console.log("[webdl] server ignored Range on the probe: single connection mode");
@@ -274,6 +303,8 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
             const end = Math.min(size - 1, start + chunk - 1);
             return runSegment({
               ...opts,
+              url: baseUrl,
+              headers: baseHeaders,
               doFetch,
               retries,
               index,
@@ -305,11 +336,11 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
       connections = 1;
       for (let attempt = 1; attempt <= retries + 1; attempt++) {
         if (cancelled()) throw new WebdlError("The download was cancelled.", 499, "cancelled");
-        const headers: Record<string, string> = { ...opts.headers };
+        const headers: Record<string, string> = { ...baseHeaders };
         if (have > 0) headers.Range = `bytes=${have}-`;
         let res: Response;
         try {
-          res = await doFetch(opts.url, { headers, redirect: "follow", signal: controller.signal });
+          res = await doFetch(baseUrl, { headers, redirect: "follow", signal: controller.signal });
         } catch (e) {
           if (cancelled()) throw new WebdlError("The download was cancelled.", 499, "cancelled");
           lastError = e;
@@ -323,12 +354,20 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
           await res.body?.cancel().catch(() => {});
           break;
         }
+        if (EXPIRED_STATUS.has(res.status)) {
+          await res.body?.cancel().catch(() => {});
+          throw expiredError("The stored media link", res.status);
+        }
         if (!res.ok) {
           await res.body?.cancel().catch(() => {});
           throw new WebdlError(`The CDN answered HTTP ${res.status} for the media file.`, 502, "download-http");
         }
         total = totalFrom(res, have) ?? total;
-        if (have > 0 && res.status !== 206) have = 0;
+        if (have > 0 && res.status !== 206) {
+          console.log(`[webdl] ${jobId}: the server answered 200 to Range bytes=${have}-: restarting from zero`);
+          notes.push(`a segment got HTTP 200 for a nonzero offset (${have}): restarting from zero`);
+          have = 0;
+        }
         const before = have;
         let streamError: Error | null = null;
         if (res.body) {
@@ -416,6 +455,11 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
     await removeState(stateFile);
     return { bytes: have, total, requests, probe, connections, notes };
   } catch (e) {
+    // An expired link is not a failure of the bytes: keep the segments and the state so the caller can resolve again.
+    if (isExpired(e) && !cancelled()) {
+      if (state) await saveState("running", true);
+      throw e;
+    }
     const wasCancelled = cancelled() || (e instanceof WebdlError && e.code === "cancelled");
     if (wasCancelled && state) await saveState("cancelled", true);
     await removeTemp(opts.temp, Math.max(connections, 8));
@@ -456,6 +500,11 @@ async function runSegment(input: SegmentInput): Promise<void> {
   const file = segmentFile(input.temp, input.index);
   let have = await sizeOf(file);
   input.written[input.index] = have;
+  if (have > 0) {
+    console.log(
+      `[webdl] segment ${input.index}: resuming at byte ${input.start + have} from ${have} byte(s) already in ${path.basename(file)}`,
+    );
+  }
   let lastError: unknown = null;
   for (let attempt = 1; attempt <= input.retries + 1; attempt++) {
     if (input.signal.aborted) throw new WebdlError("The download was cancelled.", 499, "cancelled");
@@ -478,6 +527,10 @@ async function runSegment(input: SegmentInput): Promise<void> {
     const before = have;
     const entry: TransferRequest = { url: res.url || input.url, status: res.status, range: `bytes=${from}-${input.end}`, wrote: 0 };
     input.requests.push(entry);
+    if (EXPIRED_STATUS.has(res.status)) {
+      await res.body?.cancel().catch(() => {});
+      throw expiredError(`Segment ${input.index}`, res.status);
+    }
     if (res.status === 200) {
       await res.body?.cancel().catch(() => {});
       throw new WebdlError("The server ignored Range (HTTP 200).", 502, "range-ignored");
@@ -486,6 +539,21 @@ async function runSegment(input: SegmentInput): Promise<void> {
       await res.body?.cancel().catch(() => {});
       throw new WebdlError(`Segment ${input.index} got HTTP ${res.status}.`, 502, "download-http");
     }
+    // The offset must be honoured: a Content-Range that starts anywhere else would put bytes in the wrong place.
+    const cr = res.headers.get("content-range") ?? "";
+    const crStart = /bytes\s+(\d+)-/i.exec(cr)?.[1];
+    if (crStart !== undefined && Number(crStart) !== from) {
+      await res.body?.cancel().catch(() => {});
+      throw new WebdlError(
+        `Segment ${input.index} asked for bytes=${from}- but Content-Range starts at ${crStart} (${cr}).`,
+        502,
+        "range-mismatch",
+      );
+    }
+    console.log(
+      `[webdl] segment ${input.index}: has ${have} byte(s), asked Range bytes=${from}-${input.end}, ` +
+        `got HTTP 206 Content-Range ${cr || "(none)"}${have > 0 ? " - continues at the offset" : ""}`,
+    );
     const out = createWriteStream(file, { flags: have > 0 ? "a" : "w" });
     const reader = res.body?.getReader();
     let streamError: Error | null = null;

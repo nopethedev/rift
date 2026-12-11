@@ -428,3 +428,131 @@ describe("downloadFile, restart from saved state", () => {
     expect(await exists(stateFileFor(temp))).toBe(false);
   });
 });
+
+/**
+ * Resume from the state file: the stored signed URL is tried first, every segment continues at its own offset, and the
+ * three restart cases are explicit (expired link, changed total, a server that answers 200).
+ */
+describe("downloadFile resume", () => {
+  const seed = async (temp: string, total: number, counts: number[], url = "https://cdn.test/stored.mp4") => {
+    const state = {
+      version: 1 as const,
+      jobId: path.basename(temp).replace(/\.part$/, ""),
+      pageUrl: "https://streamtape.com/e/x",
+      url,
+      total,
+      connections: counts.length,
+      segments: counts,
+      temp,
+      final: temp.replace(/\.part$/, ".mkv"),
+      headers: { Referer: "https://streamtape.com/" },
+      status: "running" as const,
+      createdAt: "2026-12-11T15:00:00.000Z",
+      updatedAt: "2026-12-11T15:00:00.000Z",
+    };
+    await writeState(stateFileFor(temp), state);
+    for (const [i, n] of counts.entries()) if (n > 0) await writeFile(segmentFor(temp, i), Buffer.alloc(n, i + 1));
+    return state;
+  };
+
+  it("continues every segment at its offset on the stored URL, with no new URL asked for", async () => {
+    const temp = path.join(dir, "resume.part");
+    const total = 100;
+    const counts = [10, 0, 5, 0];
+    const state = await seed(temp, total, counts);
+    const asked: { url: string; range: string }[] = [];
+    const fetchImpl = mockFetch(async (url, init) => {
+      const range = (init?.headers as Record<string, string>).Range;
+      asked.push({ url, range });
+      if (range === "bytes=0-0") return new Response(null, { status: 206, headers: { "content-range": `bytes 0-0/${total}` } });
+      const m = /bytes=(\d+)-(\d+)/.exec(range)!;
+      const from = Number(m[1]);
+      const to = Math.min(Number(m[2]), total - 1);
+      const body = Buffer.alloc(to - from + 1, 9);
+      return new Response(new Uint8Array(body), { status: 206, headers: { "content-range": `bytes ${from}-${to}/${total}` } });
+    });
+
+    const result = await downloadFile({
+      url: "https://cdn.test/fresh.mp4",
+      headers: { Referer: "https://streamtape.com/", Cookie: "sid=new" },
+      temp,
+      final: temp.replace(/\.part$/, ".mkv"),
+      connections: 4,
+      probe: false,
+      resume: state,
+      fetchImpl,
+    });
+
+    expect(result.bytes).toBe(total);
+    expect(asked.every((a) => a.url === "https://cdn.test/stored.mp4")).toBe(true);
+    expect(asked.some((a) => a.range === "bytes=0-0")).toBe(true);
+    expect(asked.some((a) => a.range.startsWith("bytes=10-24"))).toBe(true);
+    expect(asked.some((a) => a.range.startsWith("bytes=25-49"))).toBe(true);
+    expect(asked.some((a) => a.range.startsWith("bytes=55-74"))).toBe(true);
+    expect((await readFile(temp.replace(/\.part$/, ".mkv"))).length).toBe(total);
+  });
+
+  it("stops with expired-url when the stored link answers 410, and keeps the segments", async () => {
+    const temp = path.join(dir, "expired.part");
+    const state = await seed(temp, 100, [10, 10, 10, 10]);
+    const fetchImpl = mockFetch(async () => new Response("gone", { status: 410 }));
+    await expect(
+      downloadFile({ url: "https://cdn.test/stored.mp4", headers: {}, temp, final: temp.replace(/\.part$/, ".mkv"), connections: 4, probe: false, resume: state, fetchImpl }),
+    ).rejects.toMatchObject({ code: "expired-url" });
+    expect(await exists(segmentFor(temp, 0))).toBe(true);
+    expect(await exists(stateFileFor(temp))).toBe(true);
+  });
+
+  it("restarts from zero when the server total changed", async () => {
+    const temp = path.join(dir, "changed.part");
+    const state = await seed(temp, 100, [10, 10, 10, 10]);
+    const asked: string[] = [];
+    const fetchImpl = mockFetch(async (_url, init) => {
+      const range = (init?.headers as Record<string, string>).Range as string | undefined;
+      if (!range) return new Response(new Uint8Array(50), { status: 200, headers: { "content-length": "50" } });
+      asked.push(range);
+      if (range === "bytes=0-0") return new Response(null, { status: 206, headers: { "content-range": "bytes 0-0/50" } });
+      const m = /bytes=(\d+)-(\d*)/.exec(range)!;
+      const from = Number(m[1]);
+      const to = m[2] ? Number(m[2]) : 49;
+      return new Response(new Uint8Array(to - from + 1), { status: 206, headers: { "content-range": `bytes ${from}-${to}/50` } });
+    });
+    const result = await downloadFile({
+      url: "https://cdn.test/stored.mp4",
+      headers: {},
+      temp,
+      final: temp.replace(/\.part$/, ".mkv"),
+      connections: 4,
+      probe: false,
+      resume: state,
+      fetchImpl,
+    });
+    expect(result.bytes).toBe(50);
+    expect(asked[0]).toBe("bytes=0-0");
+    expect(result.total).toBe(50);
+    expect((await readFile(temp.replace(/\.part$/, ".mkv"))).length).toBe(50);
+  });
+
+  it("restarts from zero when the server answers 200 to a nonzero offset", async () => {
+    const temp = path.join(dir, "norange.part");
+    const total = 20;
+    const state = await seed(temp, total, [total], "https://cdn.test/stored.mp4");
+    await writeFile(temp, Buffer.alloc(7));
+    let calls = 0;
+    const fetchImpl = mockFetch(async () => {
+      calls += 1;
+      return new Response(new Uint8Array(Buffer.alloc(total - (calls > 1 ? 7 : 0))), { status: 200 });
+    });
+    const result = await downloadFile({
+      url: "https://cdn.test/stored.mp4",
+      headers: {},
+      temp,
+      final: temp.replace(/\.part$/, ".mkv"),
+      connections: 1,
+      probe: false,
+      resume: state,
+      fetchImpl,
+    });
+    expect(result.bytes).toBe(total);
+  });
+});
