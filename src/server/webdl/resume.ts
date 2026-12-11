@@ -12,12 +12,17 @@ import path from "node:path";
 export interface TransferState {
   version: 1;
   jobId: string;
+  /** "file" (one byte range per connection) or "hls" (one file per playlist segment). */
+  kind?: "file" | "hls";
+  /** HLS only: `<segment count>:<media sequence>`. A different value means the playlist was rebuilt. */
+  signature?: string;
   /** Page the stream came from, needed to get fresh cookies after a restart. */
   pageUrl?: string;
   url: string;
+  /** Server total in bytes. 0 for HLS, where the playlist does not state a byte size. */
   total: number;
   connections: number;
-  /** Bytes recorded per segment, index order. */
+  /** Bytes recorded per segment, index order (HLS: one entry per playlist segment; file: one per byte range). */
   segments: number[];
   temp: string;
   final: string;
@@ -63,7 +68,7 @@ export async function removeState(file: string): Promise<void> {
   await rm(file, { force: true }).catch(() => {});
 }
 
-/** Unfinished jobs in one temp directory: only `running` states with bytes on disk. A cancelled job is never returned. */
+/** Unfinished jobs in one temp directory: only `running` states with at least one segment on disk. A cancelled job is never returned. */
 export async function listUnfinished(tempDir: string): Promise<TransferState[]> {
   let names: string[] = [];
   try {
@@ -75,7 +80,9 @@ export async function listUnfinished(tempDir: string): Promise<TransferState[]> 
   for (const name of names) {
     const state = await readState(path.join(tempDir, name));
     if (!state || state.status !== "running") continue;
-    if (!state.total || state.segments.every((n) => n <= 0)) continue;
+    // HLS states carry no byte total, so the segments on disk decide whether there is anything to continue.
+    if (!state.total && state.segments.every((n) => n <= 0)) continue;
+    if (state.total && state.segments.every((n) => n <= 0)) continue;
     out.push(state);
   }
   return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));

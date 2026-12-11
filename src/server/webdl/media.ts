@@ -133,6 +133,41 @@ export function parseMasterPlaylist(text: string, baseUrl: string): Variant[] {
   return out.sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || (b.bandwidth ?? 0) - (a.bandwidth ?? 0));
 }
 
+export interface MediaSegment {
+  url: string;
+  duration: number;
+}
+
+export interface MediaPlaylist {
+  segments: MediaSegment[];
+  /** #EXT-X-MEDIA-SEQUENCE, 0 when absent. Changes when the playlist is rebuilt. */
+  mediaSequence: number;
+  hasEndlist: boolean;
+}
+
+/** Segments of a media playlist in order (relative URIs resolved against the playlist URL). */
+export function parseMediaPlaylist(text: string, baseUrl: string): MediaPlaylist {
+  const lines = text.split(/\r?\n/);
+  const segments: MediaSegment[] = [];
+  let duration = 0;
+  let sequence = 0;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    const seq = /^#EXT-X-MEDIA-SEQUENCE:\s*(\d+)/i.exec(line);
+    if (seq) sequence = Number(seq[1]);
+    const inf = /^#EXTINF:\s*([\d.]+)/i.exec(line);
+    if (inf) {
+      duration = Number(inf[1]);
+      continue;
+    }
+    if (line.startsWith("#")) continue;
+    segments.push({ url: resolveUri(baseUrl, line), duration });
+    duration = 0;
+  }
+  return { segments, mediaSequence: sequence, hasEndlist: /#EXT-X-ENDLIST/i.test(text) };
+}
+
 /** Total duration of a VOD media playlist (sum of #EXTINF), or null when it is live / unparsable. */
 export function playlistDuration(text: string): number | null {
   let total = 0;

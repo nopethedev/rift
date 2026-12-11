@@ -20,7 +20,8 @@ import { importDownload } from "@/server/library/importer";
 import { getMovie, getTv } from "@/server/tmdb";
 import { ffmpegHeaderBlock } from "./media";
 import { titleFromTmdb, type TmdbTitleData } from "./titles";
-import { listUnfinished, removeState, stateFileFor, type TransferState } from "./resume";
+import { listUnfinished, readState, removeState, stateFileFor, type TransferState } from "./resume";
+import { cleanHlsTemp, downloadHls } from "./hls";
 import { resolveHostUrl, type ResolveResult } from "./resolve";
 import { adapterForSourceName, mapSourceServers, type SourceServerView } from "./hosts";
 import { downloadFile } from "./transfer";
@@ -245,7 +246,7 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
   if (!saved) throw new WebdlError("Resolve the link first (the saved resolution expired).", 400, "no-resolution");
 
   const stream = saved.stream;
-  if (stream.live) throw new WebdlError("This is a live playlist; live streams are not supported.", 400, "live");
+  if (stream.live && stream.kind !== "hls") throw new WebdlError("This is a live stream; live streams are not supported.", 400, "live");
 
   if (state.jobs.size >= maxJobs()) {
     throw new WebdlError(
@@ -296,9 +297,13 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
   const temp = tempFileFor(s.downloadDir, row.id);
   await rm(temp, { force: true }).catch(() => {});
   await removeState(stateFileFor(temp));
-  // mp4/mpd: one HTTP file, resumable and verified. HLS: the old FFmpeg copy (segment by segment is not built yet).
-  if (stream.kind === "hls") runFfmpegJob({ id: row.id, stream, temp, final, name: baseName });
-  else runTransfer({ id: row.id, stream, temp, final, name: baseName, limitBytes: input.limitBytes });
+  // HLS VOD: every segment through the durable transfer. Anything else (mp4, mpd) is one HTTP file.
+  // A live playlist keeps the FFmpeg copy: it has no end, so there are no segments to list and no resume.
+  if (stream.kind === "hls" && !stream.live) runHlsJob({ id: row.id, stream, temp, final, name: baseName });
+  else if (stream.kind === "hls") {
+    console.log(`[webdl] ${baseName}: live playlist, so FFmpeg copies it (no segments, no resume)`);
+    runFfmpegJob({ id: row.id, stream, temp, final, name: baseName });
+  } else runTransfer({ id: row.id, stream, temp, final, name: baseName, limitBytes: input.limitBytes });
   return { id: row.id, name: baseName, status: "downloading", savePath: final, tempPath: temp };
 }
 
@@ -311,6 +316,68 @@ interface TransferJobInput {
   limitBytes?: number;
   /** State from a run before the restart: segments continue from their files. */
   resume?: TransferState;
+}
+
+/** HLS VOD: the media playlist through downloadHls — segments, state file, join, remux. */
+function runHlsJob(input: TransferJobInput): void {
+  const { id, stream, temp, final, name } = input;
+  const abort = new AbortController();
+  const job: Job = { id, abort, temp, final, lastPersist: 0 };
+  state.jobs.set(id, job);
+
+  const persist = async (patch: Record<string, unknown>) => {
+    job.lastPersist = Date.now();
+    await db.download.update({ where: { id }, data: patch }).catch(() => {});
+  };
+
+  void (async () => {
+    try {
+      const result = await downloadHls({
+        url: stream.url,
+        headers: stream.headers,
+        temp,
+        final,
+        pageUrl: stream.pageUrl,
+        resume: input.resume,
+        signal: abort.signal,
+        onProgress: ({ bytes, done, total }) => {
+          if (Date.now() - job.lastPersist < PROGRESS_EVERY) return;
+          void persist({ downloaded: BigInt(bytes), progress: total ? Math.min(0.999, done / total) : 0 });
+        },
+      });
+      for (const req of result.requests) {
+        console.log(`[webdl] GET ${req.url} -> ${req.status}${req.range ? ` (${req.range})` : ""}, wrote ${req.wrote} byte(s)`);
+      }
+      console.log(
+        `[webdl] ${name}: ${result.bytes} byte(s) in ${result.segments} HLS segment(s), joined in playlist order, ` +
+          `remux: ${result.remuxed ? "ok" : "failed, the joined MPEG-TS file was kept"}`,
+      );
+      for (const note of result.notes) console.log(`[webdl] ${name}: ${note}`);
+      if (job.stopping) return;
+      await persist({
+        status: "completed",
+        progress: 1,
+        size: BigInt(result.bytes),
+        downloaded: BigInt(result.bytes),
+        files: JSON.stringify([{ index: 0, path: path.basename(final), size: result.bytes, progress: 1 }]),
+        completedAt: new Date(),
+        error: null,
+      });
+      await importDownload(id);
+      await db.download.update({ where: { id }, data: { status: "imported", importedAt: new Date() } }).catch(() => {});
+    } catch (e) {
+      await rm(temp, { force: true }).catch(() => {});
+      await removeState(stateFileFor(temp));
+      if (job.stopping === "paused") {
+        await persist({ status: "paused", error: null, downloaded: BigInt(0), progress: 0, size: BigInt(0) });
+        return;
+      }
+      if (job.stopping === "cancelled") return;
+      await persist({ status: "error", error: errMsg(e), downloaded: BigInt(0), progress: 0 });
+    } finally {
+      state.jobs.delete(id);
+    }
+  })();
 }
 
 function runTransfer(input: TransferJobInput): void {
@@ -483,12 +550,18 @@ export async function resumeHostDownload(id: string): Promise<void> {
   try {
     const cached = cachedStream(pageUrl);
     const stream = cached ?? (await resolveHostUrl(pageUrl)).stream;
-    if (stream.live) throw new WebdlError("This is a live playlist; live streams are not supported.", 400, "live");
+    if (stream.live && stream.kind !== "hls") throw new WebdlError("This is a live stream; live streams are not supported.", 400, "live");
     const s = await getSettings();
     await mkdir(tempDirFor(s.downloadDir), { recursive: true });
     const temp = tempFileFor(s.downloadDir, id);
     await rm(temp, { force: true }).catch(() => {});
-    runTransfer({ id, stream, temp, final: row.savePath, name: row.name });
+    if (stream.kind === "hls" && !stream.live) {
+      const resume = await readState(stateFileFor(temp));
+      runHlsJob({ id, stream, temp, final: row.savePath, name: row.name, resume: resume ?? undefined });
+    } else if (stream.kind === "hls") {
+      console.log(`[webdl] ${row.name}: live playlist, so FFmpeg copies it (no segments, no resume)`);
+      runFfmpegJob({ id, stream, temp, final: row.savePath, name: row.name });
+    } else runTransfer({ id, stream, temp, final: row.savePath, name: row.name });
     await db.download.update({ where: { id }, data: { status: "downloading" } });
   } catch (e) {
     await db.download.update({ where: { id }, data: { status: "error", error: errMsg(e) } }).catch(() => {});
@@ -510,7 +583,10 @@ export async function cancelHostDownload(id: string, opts: { deleteFiles: boolea
     const s = await getSettings();
     await rm(row.savePath, { force: true }).catch(() => {});
     await rm(`${row.savePath}.part`, { force: true }).catch(() => {});
-    await rm(tempFileFor(s.downloadDir, id), { force: true }).catch(() => {});
+    const temp = tempFileFor(s.downloadDir, id);
+    await cleanHlsTemp(temp);
+    await rm(temp, { force: true }).catch(() => {});
+    await removeState(stateFileFor(temp));
     await db.mediaFile.updateMany({ where: { path: row.savePath }, data: { status: "missing" } }).catch(() => {});
   }
   await db.download.delete({ where: { id } }).catch(() => {});
@@ -535,10 +611,16 @@ export async function resumeHostDownloads(): Promise<string[]> {
     const pageUrl = st.pageUrl ?? (row.magnet?.startsWith(PAGE_PREFIX) ? row.magnet.slice(PAGE_PREFIX.length) : undefined);
     try {
       const stream = (pageUrl ? cachedStream(pageUrl) : undefined) ?? (pageUrl ? (await resolveHostUrl(pageUrl)).stream : undefined);
-      if (!stream || stream.live || stream.kind === "hls") continue;
+      if (!stream || stream.live) continue;
       await db.download.update({ where: { id: row.id }, data: { status: "downloading", error: null } });
-      console.log(`[webdl] resuming ${row.name} (${st.jobId}) from ${st.segments.reduce((a, b) => a + b, 0)} byte(s)`);
-      runTransfer({ id: row.id, stream, temp: st.temp, final: row.savePath, name: row.name, resume: st });
+      if (st.kind === "hls" || stream.kind === "hls") {
+        const done = st.segments.filter((n) => n > 0).length;
+        console.log(`[webdl] resuming ${row.name} (${st.jobId}) from ${done} of ${st.segments.length} HLS segment(s)`);
+        runHlsJob({ id: row.id, stream, temp: st.temp, final: row.savePath, name: row.name, resume: st });
+      } else {
+        console.log(`[webdl] resuming ${row.name} (${st.jobId}) from ${st.segments.reduce((a, b) => a + b, 0)} byte(s)`);
+        runTransfer({ id: row.id, stream, temp: st.temp, final: row.savePath, name: row.name, resume: st });
+      }
       resumed.push(row.id);
     } catch (e) {
       await db.download.update({ where: { id: row.id }, data: { status: "error", error: `resume failed: ${errMsg(e)}` } }).catch(() => {});
