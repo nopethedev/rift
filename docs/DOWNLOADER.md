@@ -8,6 +8,10 @@ subtitles, scan.
 The downloader is **admin only** and **optional**. Rift builds and runs without it. Without the Python sidecar the
 wizard shows "engine not installed" and every other feature works.
 
+**The operator pastes only the host page URL.** That is the whole point: no stream link, no token, no manifest and no
+header is known in advance. The engine opens the page, finds the stream the player asks for, and builds the request
+headers itself. The wizard never asks for anything else.
+
 ## Legal note
 
 Use this only for content that you own or that you have a licence to download. Passing a host's technical check does not
@@ -71,8 +75,30 @@ Camoufox needs the usual Firefox system libraries (GTK 3, NSS, ALSA, libxkbcommo
 they are already there. On a bare container install them first, for example
 `apt-get install -y libgtk-3-0 libnss3 libasound2 libxkbcommon0 libdbus-glib-1-2`. Rift itself does not need them.
 
-The Docker image in this repo does **not** include Python or Camoufox. If you want host downloads in Docker, build a
-derived image that installs them and sets `CAMOUFOX_PYTHON`, or run the app on a host that has them.
+The normal Docker image in this repo does **not** include Python or Camoufox. Use the image in the next section, or run
+the app on a host that has them. Rift itself builds and runs without any of this.
+
+### Docker image with the browser (optional)
+
+`docker/webdl/Dockerfile` is the normal Rift image plus Python, the GTK/ALSA/NSS libraries and a baked-in Camoufox
+browser. Use it only when you want host downloads in Docker; the plain `Dockerfile` is smaller and needs none of it. The
+rest of the app is the same.
+
+```bash
+docker build -f docker/webdl/Dockerfile -t rift-webdl .
+docker run -d --name rift-webdl -p 3000:3000 -p 4100:4100 \
+  -v rift-data:/app/data -v rift-media:/media rift-webdl
+```
+
+The image sets `CAMOUFOX_PYTHON=/opt/camoufox/bin/python`, `CAMOUFOX_SCRIPT=/app/scripts/camoufox/capture.py`,
+`WEB_DL_HEADLESS=true` and `XDG_CACHE_HOME=/opt/camoufox-cache`. The build runs `python -m camoufox fetch`, so the
+browser is inside the image and nothing is downloaded on the first job.
+
+Size: the browser build alone is about 2.4 GB on disk (measured here) and the GTK/Python packages about 300 MB, on top of
+about 1 GB for Node, FFmpeg and the app. Expect a **2.5–3.5 GB image**. The `Dockerfile` in the repo root stays at its
+usual size; this one is bigger only because of the browser.
+
+The browser build is needed only by the sidecar. The app does not use it, and the normal `Dockerfile` does not include it.
 
 Check the install from Admin → Add media → From a video host; the card shows the engine version. From a shell:
 
@@ -215,21 +241,57 @@ not a guess.
 
 ### What is proven, and what is not
 
-- Proven: the URL/header extraction and the adapter matching, with 33 unit tests against saved fixtures
-  (`npx vitest run src/server/webdl` → 3 files, 33 passed); the resolve pipeline (master → best variant, duration, live
-  detection); `npx tsc --noEmit` clean; `npm run build` exit 0; the full suite `npm test` → 30 files passed, 2 skipped,
-  303 tests passed, 8 skipped (with FFmpeg on `PATH`; without it the music tests that spawn FFmpeg fail, as before this
-  change).
-- Proven with the fixture path: `scripts/webdl-resolve.ts` on a saved capture returned `hls` for Voe (master URL and
-  replay headers), `mp4` for Streamtape (the CDN file) and `mp4` for Dood (the tokenised CDN link), with the referer,
-  origin, user agent and cookies it would replay.
-- Not proven in this environment: a live end-to-end run against a real host. The cloud sandbox has no GTK 3, so the
-  Camoufox browser cannot start. The command above returns: `Camoufox exited with code 1: BrowserType.launch: Failed to
-  launch the browser process. libgtk-3.so.0: cannot open shared object file` and there is no root to install it. No bytes
-  from Voe, Streamtape or Dood were seen here.
-- Also not proven: that the challenge click works on a real Turnstile; that these hosts accept a datacenter IP at all;
-  that FFmpeg finishes a full file from each host. On a normal Linux host with GTK 3 the `--probe` command above is the
-  first thing to run.
+**Live proof, Streamtape.** On 2026-12-11 the engine opened `https://streamtape.com/e/LQYwpG81BwiRGOv` in Camoufox in this
+cloud VM and found the file itself; only the page URL was given.
+
+```
+host:      streamtape
+page:      https://streamtape.com/v/LQYwpG81BwiRGOv
+kind:      mp4
+stream:    https://861134107.tapecontent.net/radosgw/LQYwpG81BwiRGOv/<signature>/<name>.mkv.mp4?stream=1
+headers:   {"Referer":"https://streamtape.com/","Origin":"https://streamtape.com",
+            "User-Agent":"Mozilla/5.0 (… rv:158.0) Gecko/20100101 Firefox/158.0","Cookie":"14 cookie(s)"}
+challenge: none  requests: 1  took: 22.7s
+probe: HTTP 206 video/mp4 16 byte(s), first hex 0000002066747970
+probe: MP4 'ftyp' box: real file bytes
+```
+
+So: no challenge on this host from this IP, one media request captured, and a real MP4 came back (`HTTP 206`,
+`video/mp4`, 16 bytes asked for, first bytes `00 00 00 20 66 74 79 70` = the `ftyp` box). The probe sent only the replay
+headers, not a cookie jar from the operator.
+
+**Voe did not pass.** `https://voe.sx/e/8vi96tm5uufc` ends at a DDoS-Guard page. The browser ran, the challenge was not
+accepted, and the run stopped with:
+
+```
+error: Voe: the challenge page was never passed (the turnstile did not accept the click). 0 media request(s) were seen
+on https://voe.sx/e/8vi96tm5uufc.
+```
+
+The same URL returns `HTTP 403` with `<title>DDoS-Guard` to a plain curl from this IP. That is the datacenter IP or the
+challenge, not a proven Voe path. Voe stays fixture-only.
+
+**Dood not tested live.** `dood.to` answers `301` and I had no current Dood file code, so there is nothing to prove. Dood
+stays fixture-only.
+
+**App path, same host.** `resolveForAdmin` (the function `POST /api/admin/downloads/host` calls for
+`{action:"resolve", url}`) was run against the same page with only the page URL as input. It returned a `resolutionId`,
+`kind: "mp4"`, the header names `Referer`, `Origin`, `User-Agent`, `Accept`, `Cookie`, `hasCookies: true`, and the note
+about the referer check. Cookie values stayed on the server; the browser gets the UUID only. The download step
+(`startHostDownload`) was not run, so no file was copied into a library here.
+
+**Tests.** `npx vitest run src/server/webdl` → 3 files, 36 tests passed (the new "page URL only" cases included).
+`npx tsc --noEmit` is clean and `npm run build` exits 0. The full suite `npm test` → 30 files passed, 2 skipped, 306 tests
+passed, 8 skipped (with FFmpeg on `PATH`; without it the music tests that spawn FFmpeg fail, as before this change).
+
+**Docker image not built.** There is no Docker daemon in this cloud VM (`docker: command not found`, no
+`/var/run/docker.sock`), so `docker/webdl/Dockerfile` is written but **not built or run**. The live proof above came from
+the same components installed without Docker: Python venv with Camoufox, the GTK/ALSA/NSS libraries in a prefix, and
+`LD_LIBRARY_PATH`; the image does the same thing inside the container.
+
+**Still not proven:** a full download to the end of a file (the probe fetched 16 bytes, not a whole film); the challenge
+click on a real Turnstile; Voe and Dood. To check those, run `npx tsx scripts/webdl-resolve.ts <page> --probe` and then
+start a download from the wizard.
 
 ## Stubs and approximations
 
@@ -243,7 +305,8 @@ not a guess.
 - HLS is downloaded as one FFmpeg `-c copy` run, not segment by segment. There is no resume of a partial file: pause
   stops FFmpeg and resume starts again from the beginning.
 - Only one job runs by default (`WEB_DL_MAX_JOBS=1`). A job holds one browser and one FFmpeg.
-- No tests run a browser. The fixtures are hand-written, not recorded from a live session.
+- No test runs a browser. The fixtures are hand-written, not recorded from a live session. The one live run above was
+  done by hand with the CLI, and its output is quoted, not stored as a fixture.
 - The editor's live preview of the stream in the browser is not built; the file is downloaded, then played from the
   library.
 
