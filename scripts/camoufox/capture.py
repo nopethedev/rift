@@ -830,7 +830,12 @@ async def main() -> int:
     proxy = job.get("proxy")
     locale = job.get("locale") or "en-US"
     humanize = bool(job.get("humanize", True))
-    headless = bool(job.get("headless", True))
+    # `false` (or the string "false") opens a real window; anything else stays headless.
+    raw_headless = job.get("headless", True)
+    if isinstance(raw_headless, str):
+        headless = raw_headless.strip().lower() != "false"
+    else:
+        headless = bool(raw_headless)
     cookie_header = str(job.get("cookies") or "")
     user_agent = str(job.get("userAgent") or "")
     attempts = min(MAX_ATTEMPTS, max(1, int(job.get("attempts") or 3)))
@@ -845,6 +850,10 @@ async def main() -> int:
     rng = random.Random()
     start = time.monotonic()
     launch: dict = {"headless": headless, "humanize": humanize, "locale": locale}
+    if not headless:
+        # A real desktop window, not a fixed viewport: Camoufox then leaves the page at the window size it draws.
+        launch["window"] = (1280, 800)
+        log("headed window 1280x800")
     addons = addon_dirs()
     if addons:
         launch["addons"] = addons

@@ -90,6 +90,25 @@ export function proxyForHost(host: string): string | undefined {
 /** Fresh-browser attempts per resolve (2 by default: a Turnstile that failed once rarely takes on the same context). */
 export const captureAttempts = () => Math.min(4, Math.max(1, Number(process.env.WEB_DL_CHALLENGE_ATTEMPTS) || 3));
 
+/** Headless is the default. Only the exact value `false` opens a real window. */
+export function headlessFrom(value: string | undefined): boolean {
+  return (value ?? "").trim().toLowerCase() !== "false";
+}
+
+/**
+ * A headed browser needs a display on Linux. Returns the one sentence to show when there is none, or null when the
+ * launch can go ahead. Windows and macOS always have a desktop session.
+ */
+export function headedDisplayError(
+  headless: boolean,
+  env: Record<string, string | undefined> = process.env,
+  platform: string = process.platform,
+): string | null {
+  if (headless || platform !== "linux") return null;
+  if (env.DISPLAY || env.WAYLAND_DISPLAY) return null;
+  return "A headed browser needs a display: set DISPLAY (a desktop session or Xvfb) or run with WEB_DL_HEADLESS=true.";
+}
+
 export const camoufoxPython = () => process.env.CAMOUFOX_PYTHON || "python3";
 export const camoufoxScript = () => process.env.CAMOUFOX_SCRIPT || path.join(process.cwd(), "scripts", "camoufox", "capture.py");
 
@@ -104,12 +123,15 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
 
   const timeoutMs = opts.timeoutMs ?? (Number(process.env.WEB_DL_TIMEOUT_MS) || DEFAULT_TIMEOUT);
   const attempts = opts.attempts ?? captureAttempts();
+  const headless = opts.headless ?? headlessFrom(process.env.WEB_DL_HEADLESS);
+  const noDisplay = headedDisplayError(headless);
+  if (noDisplay) throw new WebdlError(noDisplay, 503, "no-display");
   const job = {
     url: opts.pageUrl,
     host: opts.host,
     timeoutMs,
     attempts,
-    headless: opts.headless ?? process.env.WEB_DL_HEADLESS !== "false",
+    headless,
     proxy: opts.proxy ?? proxyForHost(opts.host) ?? null,
     clickText: opts.clickText ?? [],
     settleMs: opts.settleMs ?? 5000,

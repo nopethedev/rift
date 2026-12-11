@@ -185,7 +185,7 @@ All settings are environment variables. No secrets are committed.
 | `CAMOUFOX_SCRIPT` | `scripts/camoufox/capture.py` | Path to the sidecar script. |
 | `WEB_DL_ENGINE` | `on` | `off` disables host downloads even when Camoufox is installed. |
 | `WEB_DL_SOURCE_URL` | `https://primesrc.me/api/v1` | Source API base for `from-id` lookups. |
-| `WEB_DL_HEADLESS` | `true` | `false` shows the browser window (local debugging only). |
+| `WEB_DL_HEADLESS` | `true` | `false` opens a real browser window (1280x800) instead of the headless build. Needs an X display on Linux; without one the run stops with one sentence. |
 | `WEB_DL_HUMANIZE` | `true` | Human-like mouse/scroll before the challenge click. |
 | `WEB_DL_TIMEOUT_MS` | `90000` | Budget for one page: load, challenge, first media request. |
 | `WEB_DL_MAX_JOBS` | `1` | Parallel host downloads. Each job uses one browser and one FFmpeg. |
@@ -196,6 +196,21 @@ All settings are environment variables. No secrets are committed.
 | `WEB_DL_PROXY_<HOST>` | empty | Per-host proxy, wins over `WEB_DL_PROXY` (`WEB_DL_PROXY_VOE`, `WEB_DL_PROXY_STREAMTAPE`, `WEB_DL_PROXY_DOOD`, `WEB_DL_PROXY_MIXDROP`, `WEB_DL_PROXY_VIDHIDE`). |
 | `WEB_DL_FIXTURE` | empty | Replay one saved capture JSON instead of a browser (tests, debugging). |
 | `FFMPEG_PATH` | `ffmpeg` | FFmpeg binary used to copy the stream. |
+
+### A headed browser (`WEB_DL_HEADLESS=false`)
+
+Headless stays the default. `WEB_DL_HEADLESS=false` starts Camoufox as a real 1280x800 window, which is what a desktop
+browser does. On Linux that window needs an X display. Use a desktop session, or a virtual one:
+
+```bash
+Xvfb :99 -screen 0 1280x800x24 &
+export DISPLAY=:99
+WEB_DL_HEADLESS=false npm run webdl:doctor
+```
+
+`Xvfb` comes from the `xvfb` package (`apt install xvfb`). If no `DISPLAY` (or `WAYLAND_DISPLAY`) is set, the run stops
+before a browser starts and says: "A headed browser needs a display: set DISPLAY (a desktop session or Xvfb) or run with
+WEB_DL_HEADLESS=true." Windows and macOS always have a desktop session, so the check does not apply there.
 
 ## Check the setup: `npm run webdl:doctor`
 
@@ -1047,10 +1062,16 @@ was:
 | 21 | Streamplay | streamplay | failed | The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be clicked) |
 
 The source lookup itself worked (21 servers, `cache hit`). What failed is Cloudflare's Turnstile widget on
-`/api/v1/l`: in this headless Camoufox it draws the "Verify you are human" checkbox but its iframe never appears in the
-DOM, so `input[type=checkbox]`, the label lookup and the `#cf-chl-widget-…` click all find nothing to click, and the
-page stays on `Just a moment...` for the whole run. A real desktop browser passes it; a residential proxy
-(`WEB_DL_PROXY`) or a solved `cf_clearance` cookie is the way past it from a datacenter IP.
+`/api/v1/l`: it draws the "Verify you are human" checkbox but its iframe never appears in the DOM, so
+`input[type=checkbox]`, the label lookup and the `#cf-chl-widget-…` click all find nothing to click, and the page stays
+on `Just a moment...` for the whole run.
+
+**A headed window does not change this.** The same run with `WEB_DL_HEADLESS=false` on an Xvfb display opens a real
+1280x800 window, loads the page and logs `headed window 1280x800`, but the page still says `Just a moment...`: the
+widget is drawn inside a closed shadow root, so `document.querySelectorAll('iframe')` returns 0, there is no
+`.cf-turnstile` element in the light DOM, and a mouse click on the drawn checkbox does nothing. The wall is the flagged
+datacenter IP, not the headless flag. A residential proxy (`WEB_DL_PROXY`) or a solved `cf_clearance` cookie is the way
+past it. Headless stays the default.
 
 ## Admin → Test mode: watch the browser work
 
