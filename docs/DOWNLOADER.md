@@ -94,9 +94,10 @@ The image sets `CAMOUFOX_PYTHON=/opt/camoufox/bin/python`, `CAMOUFOX_SCRIPT=/app
 `WEB_DL_HEADLESS=true` and `XDG_CACHE_HOME=/opt/camoufox-cache`. The build runs `python -m camoufox fetch`, so the
 browser is inside the image and nothing is downloaded on the first job.
 
-Size: the browser build alone is about 2.4 GB on disk (measured here) and the GTK/Python packages about 300 MB, on top of
-about 1 GB for Node, FFmpeg and the app. Expect a **2.5–3.5 GB image**. The `Dockerfile` in the repo root stays at its
-usual size; this one is bigger only because of the browser.
+Size: **not measured.** There is no Docker daemon in the environment where this file was written, so the image was never
+built. From the parts, the browser build alone is about 2.4 GB on disk (measured here) and the GTK/Python packages about
+300 MB, on top of about 1 GB for Node, FFmpeg and the app: expect **2.5–3.5 GB**. The `Dockerfile` in the repo root stays
+at its usual size; this one is bigger only because of the browser.
 
 The browser build is needed only by the sidecar. The app does not use it, and the normal `Dockerfile` does not include it.
 
@@ -119,8 +120,10 @@ All settings are environment variables. No secrets are committed.
 | `WEB_DL_HUMANIZE` | `true` | Human-like mouse/scroll before the challenge click. |
 | `WEB_DL_TIMEOUT_MS` | `90000` | Budget for one page: load, challenge, first media request. |
 | `WEB_DL_MAX_JOBS` | `1` | Parallel host downloads. Each job uses one browser and one FFmpeg. |
+| `WEB_DL_CHALLENGE_ATTEMPTS` | `3` | Fresh browser contexts per resolve when the challenge click does not take (1–4). |
 | `WEB_DL_LOCALE` | `en-US` | Browser locale. |
 | `WEB_DL_PROXY` | empty | Proxy for the browser, e.g. a residential IP when the host blocks datacenter ranges. |
+| `WEB_DL_PROXY_<HOST>` | empty | Per-host proxy, wins over `WEB_DL_PROXY` (`WEB_DL_PROXY_VOE`, `WEB_DL_PROXY_STREAMTAPE`, `WEB_DL_PROXY_DOOD`, `WEB_DL_PROXY_MIXDROP`, `WEB_DL_PROXY_VIDHIDE`). |
 | `WEB_DL_FIXTURE` | empty | Replay one saved capture JSON instead of a browser (tests, debugging). |
 | `FFMPEG_PATH` | `ffmpeg` | FFmpeg binary used to copy the stream. |
 
@@ -172,6 +175,8 @@ Helpers in `src/server/webdl/media.ts`: `classifyUrl`, `classifyByContentType`, 
 ## Add a host
 
 1. Make `src/server/webdl/hosts/<name>.ts`. Export one `HostAdapter`.
+   - If the host rotates domains, add `resolvePageUrl` (probe the mirrors with `probeDomains` from `domains.ts`, short
+     timeout, first answer wins) and `domainChoices` (for `--dry`). DoodStream is the example.
    - `matches` and `pageUrl` handle the domains and the watch-URL shape.
    - `pick` looks in `ctx.requests` first (newest successful media request wins), then in `ctx.html` (many hosts put the
      file URL in a script tag). Build the headers with `replayHeaders(request, ctx)` so `Referer`, `Origin` and
@@ -182,7 +187,15 @@ Helpers in `src/server/webdl/media.ts`: `classifyUrl`, `classifyByContentType`, 
 3. Add a fixture in `src/server/webdl/fixtures/index.ts` and a case in `src/server/webdl/hosts.test.ts`.
 4. Run `npx vitest run src/server/webdl` and `npx tsx scripts/webdl-resolve.ts <real page> --probe`.
 
-## The three hosts
+## The hosts
+
+| Host | Adapter | State |
+| --- | --- | --- |
+| Streamtape | `streamtape` | **Proven live** (2026-12-11): page URL in, real MP4 out, 16 bytes fetched, `ftyp` header. |
+| Voe | `voe` | **Blocked** from this cloud IP: DDoS-Guard with hCaptcha. Fixture tests only. |
+| DoodStream | `dood` | **Fixture only.** Live domain step works (it found `doodstream.com` → `my3cloud.com`), but no live file code was tested. |
+| Mixdrop | `mixdrop` | **Fixture only.** Never run live. |
+| Vidhide / Filemoon | `vidhide` | **Fixture only.** Never run live. |
 
 **Voe** (`voe.sx`, `.to`, `.cx`, `.lol`, `.si`). The player page carries an obfuscated `source` value. The adapter runs
 the same chain as the yt-dlp plugin: ROT13 → remove the junk pairs `@$ ^^ ~@ %? *~ !! #&` → Base64 → shift every code
@@ -193,9 +206,48 @@ the file link at runtime from string parts, e.g. `('//cloud…&token=…').subst
 for that expression: string literals, `+`, `.substring` and `.slice`. It never uses `eval`. Then it prefers the MP4 the
 player actually requested, because that URL is already proven to work.
 
-**DoodStream** (`dood.to`, `.stream`, `.watch`, `.so`, `.sh`, `.ws`). `/d/` is rewritten to `/e/`. The adapter reads the
-`pass_md5` handshake and builds `<host>/<token>?token=<pass>&expiry=…`. The CDN URL has no file extension, so it is
+**DoodStream** (`dood.to`, `dood.wf`, `dood.watch`, `dood.so`, `doods.pro`, `d0000d.com`, `ds2play.com` and the other
+mirrors). Both `/e/<code>` and `/d/<code>` are accepted; `/d/` is opened as `/e/`. DoodStream retires domains (301 to a
+parking page, then 403), so the adapter has a **domain step**: before the browser starts it asks each known domain for
+`/e/<code>` with a 3.5 s timeout, follows redirects, keeps the first that answers, and remembers it for the next resolve
+in the same process. A 404/410 ends the search (the domain works, the file is gone). The adapter then reads the
+`pass_md5` handshake and builds `<host>/<token>?token=<pass>&expiry=…`; the CDN URL has no file extension, so it is
 classified by the response `content-type` of the request the player made.
+
+**Mixdrop** (`mixdrop.co`, `.to`, `.ag`, `.bz`, `.ch`, `.club`, `.si`, `.sx`, `.vc`, `.watch` and a few more). The page
+writes a `MDCore` object with `wurl` (MP4, often protocol-relative) and `vurl`/`hls` (manifest). No handshake and no token:
+the CDN checks the Referer and the session cookie. When the page has no readable config, the captured manifest or MP4 is
+used.
+
+**Vidhide / Filemoon** (`vidhide.com`, `vidhidevip.com`, `filemoon.sx`, `filemoon.to` and the rest). The player config
+carries `sources: [{file: …}]` or a `links` object with `hls4`/`hls3`/`mp4`. Some pages are packed with
+`eval(function(p,a,c,k,e,d)…)`: those rely on the request the player makes, which the capture keeps.
+
+## How to prove a host live
+
+Run these in order. The first one needs no browser and no network, so it works on any box.
+
+```bash
+# 1. Which adapter matches, which domains it would probe, which page it would open
+npx tsx scripts/webdl-resolve.ts https://dood.to/d/CODE --dry
+
+# 2. Real run: open the page in Camoufox, find the stream, ask for the first bytes
+npx tsx scripts/webdl-resolve.ts https://streamtape.com/e/CODE --probe
+
+# 3. Offline check of the same pipeline from a saved capture (no browser)
+WEB_DL_FIXTURE=data/host-capture.json npx tsx scripts/webdl-resolve.ts https://streamtape.com/e/CODE
+```
+
+Step 2 prints the host, the final page, the kind, the stream URL, the header names, the notes, the challenge state, the
+number of media requests, and then the probe line. A host counts as proven only when the probe shows `HTTP 200/206`, a
+media content type, and a first byte pair like `0x47` (MPEG-TS) or `ftyp` (MP4). Anything else — DDoS-Guard, hCaptcha, a
+403 on every domain, no media request — means **not proven**; copy the exact error into this file.
+
+If the host blocks the cloud IP, set a residential proxy first. It is per host, so the others stay direct:
+
+```bash
+WEB_DL_PROXY_VOE=http://user:pass@host:port npx tsx scripts/webdl-resolve.ts https://voe.sx/e/CODE --probe
+```
 
 ## Rift integration
 
@@ -260,19 +312,34 @@ So: no challenge on this host from this IP, one media request captured, and a re
 `video/mp4`, 16 bytes asked for, first bytes `00 00 00 20 66 74 79 70` = the `ftyp` box). The probe sent only the replay
 headers, not a cookie jar from the operator.
 
-**Voe did not pass.** `https://voe.sx/e/8vi96tm5uufc` ends at a DDoS-Guard page. The browser ran, the challenge was not
-accepted, and the run stopped with:
+**Voe did not pass.** `https://voe.sx/e/8vi96tm5uufc` ends at a DDoS-Guard page that loads **hCaptcha**
+(`/.well-known/ddos-guard/h-captcha/index.js`, `hcaptcha.com`). Three fresh browser attempts of 20 s each all ended the
+same way:
 
 ```
-error: Voe: the challenge page was never passed (the turnstile did not accept the click). 0 media request(s) were seen
-on https://voe.sx/e/8vi96tm5uufc.
+attempt 1/3 (20 s, fresh context)
+loaded https://voe.sx/e/8vi96tm5uufc
+challenge present (DDoS-Guard); no turnstile frame appeared in 8 s and no challenge stage was visible
+hCaptcha image challenge: it cannot be solved headless (use a solved cookie or a proxy)
+attempt 1: challenge never passed ...
 ```
 
-The same URL returns `HTTP 403` with `<title>DDoS-Guard` to a plain curl from this IP. That is the datacenter IP or the
-challenge, not a proven Voe path. Voe stays fixture-only.
+The same URL returns `HTTP 403` with `<title>DDoS-Guard` to a plain curl from this IP. This is not a click that missed: an
+image-selection captcha needs a human or a paid solver, and this module has neither. Voe stays fixture-only. A residential
+proxy may avoid the challenge, but only a solved session cookie or a solver passes it from this IP.
 
-**Dood not tested live.** `dood.to` answers `301` and I had no current Dood file code, so there is nothing to prove. Dood
-stays fixture-only.
+**Dood: domain step proven live, stream not.** With a made-up code, `npx tsx scripts/webdl-resolve.ts
+https://dood.to/e/abc123def` showed the step doing its job on the real sites:
+
+```
+dood.to: HTTP 403 (629 ms), next domain
+dood.wf: HTTP 403 (529 ms), next domain
+... 15 more, all HTTP 403 ...
+doodstream.com: HTTP 200 → my3cloud.com (662 ms)
+```
+
+The browser then opened `https://my3cloud.com/e/abc123def`. No stream came back because the code is not a real file. I had
+no live Dood file code, so the adapter itself (pass_md5 + tokenised MP4) is still **fixture-only**.
 
 **App path, same host.** `resolveForAdmin` (the function `POST /api/admin/downloads/host` calls for
 `{action:"resolve", url}`) was run against the same page with only the page URL as input. It returned a `resolutionId`,
@@ -280,9 +347,10 @@ stays fixture-only.
 about the referer check. Cookie values stayed on the server; the browser gets the UUID only. The download step
 (`startHostDownload`) was not run, so no file was copied into a library here.
 
-**Tests.** `npx vitest run src/server/webdl` → 3 files, 36 tests passed (the new "page URL only" cases included).
-`npx tsc --noEmit` is clean and `npm run build` exits 0. The full suite `npm test` → 30 files passed, 2 skipped, 306 tests
-passed, 8 skipped (with FFmpeg on `PATH`; without it the music tests that spawn FFmpeg fail, as before this change).
+**Tests.** `npx vitest run src/server/webdl` → 3 files, 50 tests passed (page-URL-only cases, the Dood `/d/` code, the dead
+domain fallback, and Mixdrop/Vidhide included). `npx tsc --noEmit` is clean and `npm run build` exits 0. The full suite
+`npm test` → 30 files passed, 2 skipped, 320 tests passed, 8 skipped (with FFmpeg on `PATH`; without it the music tests that
+spawn FFmpeg fail, as before this change).
 
 **Docker image not built.** There is no Docker daemon in this cloud VM (`docker: command not found`, no
 `/var/run/docker.sock`), so `docker/webdl/Dockerfile` is written but **not built or run**. The live proof above came from
@@ -301,7 +369,15 @@ start a download from the wizard.
 - The Voe payload chain and the Streamtape expression evaluator follow the current yt-dlp extractors. If a host changes
   its player, the adapter must change too; the error message says "the host changed its player, the link is dead, or the
   cloud IP is blocked".
-- The Dood `pass_md5` handshake is built from the page, not from a signed API.
+- The Dood `pass_md5` handshake is built from the page, not from a signed API. The domain step asks the public watch
+  path (`/e/<code>`); a mirror that answers only embeds can return 403 and be skipped.
+- Mixdrop and Vidhide are written from the published player shapes and have **never been run against the live sites**.
+  Their fixtures are hand-written.
+- The challenge retries cost time: each fresh context loads the page again, so a blocked host uses the full budget. When
+  the captcha vendor is hCaptcha or reCAPTCHA the script stops after the first attempt and says so, because clicking an
+  image challenge cannot work.
+- A per-host proxy is the only per-host tuning. There is no cookie import, so a solved session from a normal browser
+  cannot be reused yet.
 - HLS is downloaded as one FFmpeg `-c copy` run, not segment by segment. There is no resume of a partial file: pause
   stops FFmpeg and resume starts again from the beginning.
 - Only one job runs by default (`WEB_DL_MAX_JOBS=1`). A job holds one browser and one FFmpeg.
