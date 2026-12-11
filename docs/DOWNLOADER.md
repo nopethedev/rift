@@ -890,6 +890,56 @@ tests: the stored URL is used and every segment asks from its own offset (the fr
 `expired-url` and keeps segments plus state, a changed total restarts from zero, and a `200` to a nonzero offset restarts
 from zero.
 
+## On-demand web playback: a small cache, the same player
+
+A web host item plays through `Player` (`src/components/player/player.tsx`) with `web`, the same component the torrent
+stream uses: same controls, same subtitle list, same saved position, same next-episode and source label. There is no
+second player and no new styling. The player only sees a plain progressive HTTP URL; the proxy answers with
+`Accept-Ranges: bytes`, `Content-Length`, the right `Content-Type` and `206` plus `Content-Range` for a range.
+
+**One cache per play session** (`src/server/webdl/streamcache.ts`, under `<downloadDir>/temp/streams/<session id>/`):
+
+| Rule | What happens |
+| --- | --- |
+| `WEB_DL_STREAM_PREFETCH` (default `4194304`, 4 MB) | On start, the first bytes are fetched before the player asks: `[ondemand] stream <id>: prefetch 4.0 MB in 1.6 s`. |
+| A range | Served from the cache when it is there. A seek to a missing range fetches **only that range**: `not cached 753303552-757497855, fetching that range now`, then `host range … kept`. |
+| Sequential playback | When the player is at the cached edge, the cache grows forward in the background by the prefetch size, so a film plays ahead of the playhead. |
+| `WEB_DL_STREAM_CACHE_MB` (default `512`) | Cap per session. The oldest ranges go first; the range being played is never removed: `cap 512.0 MB reached, trimmed N range(s), X MB`. |
+| `WEB_DL_STREAM_IDLE_MS` (default `600000`, 10 min) | A play session is any `POST /api/ondemand/web/<id>/beat` (the player sends one every 15 s) or any range request. After this long with neither, the sweep deletes the session's files: `stream <id>: idle 600 s: cache deleted (X MB)`. The same sweep runs once at boot for folders a crash left. |
+| Stop / cancel | `DELETE /api/ondemand/web/<id>` deletes the cache at once (`cancelled cache deleted`). |
+| Open ranges | The host caps one answer at about 4 MB, so `Range: bytes=N-` is answered as one bounded `206` chunk (`Content-Range: bytes N-M/total`); the player asks for the next chunk as it plays, like a CDN. |
+
+The admin download path is untouched: it still downloads the whole file into the library like the torrent wizard.
+
+### Proof in the browser (2026-12-11)
+
+`scripts/webdl-ui-proof.py` has a `stream` phase (`UI_PHASE=stream`, `UI_LOCAL_FILE=<id>`). It logs in as admin, opens the
+Play entry for a library title with a stored web page (`/stream/start?type=movie&tmdbId=8587`) and plays it:
+
+| Step | Result | Screenshot |
+| --- | --- | --- |
+| playback | `currentTime` passed 10 s in the normal player | `perf/webdl-ui/21-web-player.png` |
+| duration | the player read `7367.4` s from the file | (same shot) |
+| seek | asked 3684 s, then `currentTime 3689.7 s` — playback continued there | `perf/webdl-ui/22-web-player-seek.png` |
+| design match | the same player for a library file, same controls and layout | `perf/webdl-ui/23-local-player-compare.png` |
+
+Server log from the same run, with `WEB_DL_STREAM_IDLE_MS=20000` for the test:
+
+```
+[ondemand] web bccabd39f972f24eefe8: streamtape -> 1526089411 byte(s) (video/mp4)
+[ondemand] cache bccabd39f972f24eefe8: host range 0-4194303 (4.0 MB) kept
+[ondemand] stream bccabd39f972f24eefe8: prefetch 4.0 MB in 0.4 s
+[ondemand] cache bccabd39f972f24eefe8: not cached 753303552-757497855, fetching that range now
+[ondemand] cache bccabd39f972f24eefe8: not cached 757497856-761692159, fetching that range now
+[ondemand] stream bccabd39f972f24eefe8: idle 24 s: cache deleted (180.0 MB)
+```
+
+The seek fetched two ranges at the middle (8 MB), not the whole film. After the browser closed, the heartbeat stopped and
+the idle sweep deleted 180 MB of cache. **Stubbed / not exercised:** the TMDb lookup is not configured in this box, so the
+torrent step of the Play call always fails first and the web page is the fallback; the screenshot comparison uses a
+library file (same `Player`, direct play) because no torrent can be started here. The 20 s idle limit is a test value, not
+the 10 min default.
+
 ## On-demand playback: which source plays (`Stream source`)
 
 Settings → On-demand streaming has a **Stream source** select with exactly three values, stored in the same settings

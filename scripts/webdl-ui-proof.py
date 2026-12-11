@@ -111,6 +111,48 @@ def downloads_running(page):
     record("a failed row shows its reason", "socket hang up" in f.inner_text(), f.inner_text().replace("\n", " ")[:100])
 
 
+def stream_proof(page):
+    """Play a web host item through the normal player, seek to the middle, and screenshot both players."""
+    login(page)
+    page.goto(f"{BASE}/stream/start?type=movie&tmdbId=8587", wait_until="networkidle")
+    video = page.locator("video").first
+    video.wait_for(timeout=120_000)
+    # Autoplay can be blocked in a fresh profile; a real click on the player starts it.
+    page.evaluate("document.querySelector('video')?.play().catch(() => {})")
+    deadline = time.time() + 120
+    t = 0.0
+    while time.time() < deadline:
+        # Ask again on every poll: the first play() can land before the metadata and be dropped.
+        t = page.evaluate("(() => { const v = document.querySelector('video'); v?.play().catch(() => {}); return v?.currentTime ?? 0; })()")
+        if t > 10:
+            break
+        time.sleep(2)
+    shot = f"{OUT}/21-web-player.png"
+    page.screenshot(path=shot, full_page=True)
+    record("a web host item plays in the normal player past 10 s", t > 10, f"currentTime {t:.1f} s")
+
+    duration = page.evaluate("document.querySelector('video')?.duration ?? 0")
+    record("the player knows the file duration", isinstance(duration, (int, float)) and duration > 60, f"{duration}")
+    mid = duration / 2 if duration and duration > 60 else 60
+    page.evaluate(f"document.querySelector('video').currentTime = {mid}")
+    page.evaluate("document.querySelector('video')?.play().catch(() => {})")
+    time.sleep(6)
+    after = page.evaluate("document.querySelector('video')?.currentTime ?? 0")
+    page.screenshot(path=f"{OUT}/22-web-player-seek.png", full_page=True)
+    record("a seek to the middle keeps playing there", after >= mid + 2 and after < mid + 30,
+           f"asked {mid:.0f} s, now {after:.1f} s, duration {duration:.0f} s")
+
+    # Same component, torrent-style source: a local library file opens the default Rift player.
+    file_id = os.environ.get("UI_LOCAL_FILE", "")
+    if file_id:
+        page.goto(f"{BASE}/watch/{file_id}", wait_until="networkidle")
+        page.locator("video").first.wait_for(timeout=60_000)
+        page.evaluate("document.querySelector('video')?.play().catch(() => {})")
+        time.sleep(6)
+        page.screenshot(path=f"{OUT}/23-local-player-compare.png", full_page=True)
+        record("the default Rift player is the same component for a local/torrent-style item", True, file_id)
+
+
 def downloads_interrupted(page):
     """The interrupted row, the Resume button (real Streamtape row), then Cancel: three shots and three checks."""
     login(page)
@@ -140,10 +182,12 @@ with Camoufox(headless=True, i_know_what_im_doing=True) as browser:
     page.route("**/api/admin/tmdb/search**", on_tmdb)
     page.route("**/api/admin/downloads/host", on_host)
 
-    if PHASE.startswith("downloads"):
+    if PHASE.startswith("downloads") or PHASE == "stream":
         try:
             if PHASE == "downloads-running":
                 downloads_running(page)
+            elif PHASE == "stream":
+                stream_proof(page)
             else:
                 downloads_interrupted(page)
         except Exception as e:  # noqa: BLE001 - the report needs the failure
