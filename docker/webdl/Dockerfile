@@ -36,7 +36,12 @@ WORKDIR /app
 # Python + Camoufox, with the browser build baked into the image (about 2.4 GB unpacked, so the fetch is done here and not
 # on the first download). No runtime download, no writable cache needed for the browser itself.
 FROM base AS camoufox
-RUN python3 -m venv /opt/camoufox \
+# `camoufox fetch` asks api.github.com for the browser release, and GitHub rate-limits anonymous callers to 60 requests
+# an hour per IP (a CI runner's IP is shared, so this 403s often). A token from `--secret id=github_token` raises the
+# limit; the secret is readable only inside this step and never lands in the image.
+RUN --mount=type=secret,id=github_token,required=false \
+    export GITHUB_TOKEN="$(cat /run/secrets/github_token 2>/dev/null || true)" \
+ && python3 -m venv /opt/camoufox \
  && /opt/camoufox/bin/pip install --no-cache-dir --upgrade pip \
  && /opt/camoufox/bin/pip install --no-cache-dir "camoufox[geoip]" \
  && /opt/camoufox/bin/python -m camoufox fetch \

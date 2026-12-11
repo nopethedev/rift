@@ -151,6 +151,9 @@ jobs:
           file: docker/webdl/Dockerfile
           platforms: linux/amd64
           push: true
+          # `camoufox fetch` reads api.github.com; the token lifts its anonymous rate limit (60 requests an hour per IP).
+          secrets: |
+            github_token=${{ secrets.GITHUB_TOKEN }}
           provenance: false
           sbom: false
           tags: |
