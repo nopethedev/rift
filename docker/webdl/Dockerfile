@@ -42,6 +42,24 @@ RUN python3 -m venv /opt/camoufox \
  && /opt/camoufox/bin/python -m camoufox fetch \
  && /opt/camoufox/bin/python -c "import camoufox; print('camoufox package:', camoufox.__version__)"
 
+# NopeCHA: CAPTCHA Solver (Mozilla-signed 0.6.1, addons.mozilla.org "noptcha"). Camoufox takes an EXTRACTED addon
+# folder, not an .xpi, so the signed file is unzipped here and the manifest is checked. The key is NOT baked in: it comes
+# from NOPECHA_KEY at run time (docs/DOWNLOADER.md). A failed download fails the build instead of shipping a browser that
+# silently cannot solve a challenge.
+ARG NOPECHA_XPI_URL="https://addons.mozilla.org/firefox/downloads/file/4846234/noptcha-0.6.1.xpi"
+RUN set -eu; \
+    if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 180 "$NOPECHA_XPI_URL" -o /tmp/noptcha.xpi; then \
+      echo "ERROR: could not download the NopeCHA addon from $NOPECHA_XPI_URL (offline build or the file moved)" >&2; \
+      exit 1; \
+    fi; \
+    python3 -c "import zipfile; zipfile.ZipFile('/tmp/noptcha.xpi').extractall('/opt/camoufox-addons/noptcha')"; \
+    if [ ! -f /opt/camoufox-addons/noptcha/manifest.json ]; then \
+      echo "ERROR: the NopeCHA archive has no manifest.json at its root; Camoufox would load nothing" >&2; \
+      exit 1; \
+    fi; \
+    rm -f /tmp/noptcha.xpi; \
+    python3 -c "import json; print('noptcha addon:', json.load(open('/opt/camoufox-addons/noptcha/manifest.json'))['version'])"
+
 FROM base AS deps
 COPY package.json package-lock.json ./
 # The optional speech-to-text dependency ships binaries for every platform plus GPU libraries: keep only what this image
@@ -66,15 +84,17 @@ ENV NODE_ENV=production \
     XDG_CACHE_HOME=/opt/camoufox-cache \
     CAMOUFOX_PYTHON=/opt/camoufox/bin/python \
     CAMOUFOX_SCRIPT=/app/scripts/camoufox/capture.py \
+    CAMOUFOX_ADDONS=/opt/camoufox-addons/noptcha \
     WEB_DL_HEADLESS=true \
     WEB_DL_ENGINE=on
 ENV WHISPER_MODEL_DIR=/opt/whisper-models \
     WHISPER_CACHE_DIR=/whisper-models
 COPY --from=camoufox /opt/camoufox /opt/camoufox
 COPY --from=camoufox /opt/camoufox-cache /opt/camoufox-cache
+COPY --from=camoufox /opt/camoufox-addons /opt/camoufox-addons
 RUN mkdir -p /app/data /media /transcode /music-cache /sink /lavalink-config /opt/whisper-models /whisper-models \
  && (node scripts/fetch-whisper-model.mjs Xenova/whisper-tiny /opt/whisper-models || echo "Whisper model not baked in (offline build?): it is downloaded on first use") \
- && chown -R node:node /app /media /transcode /music-cache /sink /lavalink-config /opt/whisper-models /whisper-models /opt/camoufox /opt/camoufox-cache
+ && chown -R node:node /app /media /transcode /music-cache /sink /lavalink-config /opt/whisper-models /whisper-models /opt/camoufox /opt/camoufox-cache /opt/camoufox-addons
 USER node
 EXPOSE 3000 4100
 ENTRYPOINT ["/usr/bin/tini", "--"]

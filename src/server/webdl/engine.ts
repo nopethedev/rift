@@ -58,6 +58,8 @@ export interface CaptureResult {
   log: string[];
   /** API mode only: the bodies of the requested URLs. */
   json: CapturedJson[];
+  /** NopeCHA addon state: was it in the browser, and did it take the key. */
+  nopecha?: { loaded: boolean; keySet: string; detail?: string };
 }
 
 const DEFAULT_TIMEOUT = 90_000;
@@ -115,6 +117,7 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
   let userAgent = "";
   let cookies = "";
   let challenge: CaptureResult["challenge"] = "unknown";
+  let nopecha: CaptureResult["nopecha"];
   let stderr = "";
   let failure: string | null = null;
   const json: CapturedJson[] = [];
@@ -200,6 +203,14 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
           case "strategy":
             log.push(`strategy ${ev.name}: ${ev.outcome}`);
             break;
+          case "nopecha":
+            nopecha = {
+              loaded: Boolean(ev.loaded),
+              keySet: String(ev.keySet ?? "skipped"),
+              detail: ev.detail ? String(ev.detail) : undefined,
+            };
+            // The sidecar already logs both lines; this keeps the state on the result for the caller.
+            break;
           case "error":
             failure = String(ev.message ?? "unknown error");
             break;
@@ -227,7 +238,7 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
     throw new WebdlError(`No page content came back (${failure ?? "empty capture"}).`, 502, "empty-capture");
   }
 
-  return { finalUrl, title, html, requests, userAgent, cookies, challenge, log, json };
+  return { finalUrl, title, html, requests, userAgent, cookies, challenge, log, json, nopecha };
 }
 
 /** Read a saved capture (same shape capture.py emits) instead of driving a browser. Used by the CLI and live debugging. */

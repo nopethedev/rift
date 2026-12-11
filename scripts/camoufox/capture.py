@@ -30,11 +30,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import re
 import sys
 import time
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 MEDIA_RE = re.compile(r"\.(m3u8|mpd|mp4|m4v|webm|ts)(?:$|[?#])", re.I)
 PLAYLIST_RE = re.compile(r"\.(m3u8|mpd)(?:$|[?#])", re.I)
@@ -67,6 +68,192 @@ def log(message: str) -> None:
 
 def now_ms(start: float) -> int:
     return int((time.monotonic() - start) * 1000)
+
+
+# ------------------------------------------------------------ NopeCHA (CAPTCHA solver addon)
+
+ADDON_DEFAULT = "/opt/camoufox-addons/noptcha"
+# Signed id of "NopeCHA: CAPTCHA Solver" 0.6.1 on addons.mozilla.org.
+NOPECHA_ID = "{2f67aecb-5dac-4f76-9378-0ac4f2bedc9c}"
+NOPECHA_POPUP = "assets/1pmjta.html"
+# The addon's own import page: its content script reads the URL hash and writes the key through the background page.
+NOPECHA_SETUP = "https://nopecha.com/setup"
+_NOPECHA_DONE = False
+
+
+def addon_dirs() -> list[str]:
+    """Extracted addon folders from CAMOUFOX_ADDONS (comma or colon separated), else the image default."""
+    raw = (os.environ.get("CAMOUFOX_ADDONS") or "").strip()
+    if raw.lower() in ("none", "off", "0"):
+        return []
+    wanted = [part.strip() for part in re.split(r"[:,]", raw) if part.strip()] if raw else [ADDON_DEFAULT]
+    found = []
+    for path in wanted:
+        if os.path.isfile(os.path.join(path, "manifest.json")):
+            found.append(path)
+        else:
+            log(f"addon skipped: {path} has no manifest.json")
+    return found
+
+
+def profile_dirs() -> list[str]:
+    """Every running Camoufox profile directory from the browser command lines."""
+    found = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                args = [part.decode(errors="ignore") for part in fh.read().split(b"\0")]
+        except OSError:
+            continue
+        if "-profile" not in args:
+            continue
+        index = args.index("-profile")
+        if index + 1 < len(args) and args[index + 1] not in found:
+            found.append(args[index + 1])
+    return found
+
+
+def installed_addons() -> dict[str, str]:
+    """Addon id -> internal uuid, from the profile prefs Firefox writes while it runs."""
+    addons: dict[str, str] = {}
+    for profile in profile_dirs():
+        try:
+            with open(os.path.join(profile, "prefs.js"), errors="ignore") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        match = re.search(r'user_pref\("extensions\.webextensions\.uuids", "(.+?)"\);', text)
+        if not match:
+            continue
+        try:
+            addons.update(json.loads(match.group(1).encode().decode("unicode_escape")))
+        except (ValueError, UnicodeDecodeError):
+            continue
+    return addons
+
+
+def nopecha_artifact(name: str, text: str) -> str:
+    """Write one page or note next to the other run artifacts; returns the path for the log."""
+    stamp = time.strftime("%Y-%m-%dT%H-%M-%S", time.gmtime())
+    directory = os.path.join("perf", f"webdl-{stamp}-nopecha")
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, name)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return path
+
+
+# Fill the addon's key field, if the page ever opens in this browser: find a real input, set it through the native
+# setter (so the page's own framework sees the change), press Enter and click a save-like button.
+SET_NOPECHA_KEY_JS = """
+(key) => {
+  const inputs = Array.from(document.querySelectorAll('input, textarea'));
+  const named = (el) => [(el.placeholder || ''), (el.name || ''), (el.id || ''), (el.getAttribute('aria-label') || '')].join(' ');
+  const field = inputs.find((el) => /key|token|api/i.test(named(el))) || inputs[0];
+  if (!field) return { found: false, inputs: inputs.length, text: (document.body ? document.body.innerText : '').slice(0, 400) };
+  const proto = field.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value').set.call(field, key);
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  field.dispatchEvent(new Event('change', { bubbles: true }));
+  field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  const button = Array.from(document.querySelectorAll('button')).find((b) => /save|apply|submit|enable|ok/i.test(b.innerText || ''));
+  if (button) button.click();
+  return { found: true, tag: field.tagName, name: named(field).trim(), typed: field.value === key };
+}
+"""
+
+READ_NOPECHA_KEY_JS = """
+() => {
+  const inputs = Array.from(document.querySelectorAll('input, textarea'));
+  return inputs.map((el) => el.value || '').filter(Boolean);
+}
+"""
+
+
+async def setup_nopecha(context) -> dict:
+    """Report whether the addon is loaded, and import NOPECHA_KEY when it is set. Never raises."""
+    global _NOPECHA_DONE
+    addons = {}
+    for _ in range(24):
+        addons = installed_addons()
+        if NOPECHA_ID in addons:
+            break
+        await asyncio.sleep(0.5)
+    loaded = NOPECHA_ID in addons
+    uuid = addons.get(NOPECHA_ID)
+    log(f"nopecha loaded: {'yes' if loaded else 'no'}" + (f" (uuid {uuid})" if uuid else " (addon not in the browser prefs)"))
+    key = (os.environ.get("NOPECHA_KEY") or "").strip()
+    result = {"loaded": loaded, "keySet": "skipped", "detail": ""}
+    if not loaded:
+        result["detail"] = "the addon is not in the browser"
+    elif not key:
+        result["detail"] = "NOPECHA_KEY is not set"
+    elif _NOPECHA_DONE:
+        result.update(keySet="yes", detail="set earlier in this run")
+    else:
+        result.update(await _import_nopecha_key(context, uuid, key))
+    _NOPECHA_DONE = True
+    log(f"nopecha key set: {result['keySet']}" + (f" ({result['detail']})" if result.get("detail") else ""))
+    return result
+
+
+async def _import_nopecha_key(context, uuid: str | None, key: str) -> dict:
+    """Try the addon's settings page first, then its documented import page. Log what really happened."""
+    if uuid:
+        page = None
+        try:
+            page = await context.new_page()
+            await page.goto(f"moz-extension://{uuid}/{NOPECHA_POPUP}", wait_until="domcontentloaded", timeout=10_000)
+            html = await page.content()
+            path = nopecha_artifact("nopecha-settings.html", html.replace(key, "***"))
+            log(f"nopecha settings page opened ({len(html)} bytes, saved to {path})")
+            typed = await page.evaluate(SET_NOPECHA_KEY_JS, key)
+            if not typed.get("found"):
+                note = nopecha_artifact("nopecha-no-field.txt", json.dumps(typed, indent=2) + "\n")
+                log(f"nopecha settings page has no key field ({typed.get('inputs')} inputs); saved to {note}")
+            else:
+                await asyncio.sleep(1.5)
+                values = await page.evaluate(READ_NOPECHA_KEY_JS)
+                if key in values:
+                    return {"keySet": "yes", "detail": "read back from the settings page"}
+                log(f"nopecha settings page did not keep the key in field {typed.get('name')!r}")
+        except Exception as e:  # noqa: BLE001
+            note = nopecha_artifact("nopecha-settings-error.txt", f"{type(e).__name__}: {e}\n")
+            log(f"nopecha settings page did not open: {type(e).__name__}: {str(e).splitlines()[0][:160]} (saved to {note})")
+        finally:
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    # The addon's own import page (https://nopecha.com/setup#KEY) hands the key to its background script. That is the
+    # documented flow for a browser whose extension pages cannot be opened by automation.
+    page = None
+    try:
+        page = await context.new_page()
+        await page.goto(f"{NOPECHA_SETUP}#{quote(key, safe='')}", wait_until="domcontentloaded", timeout=45_000)
+        await page.wait_for_function("() => /Imported settings|Invalid URL/.test(document.body ? document.body.innerText : '')", timeout=20_000)
+        text = await page.evaluate("() => document.body ? document.body.innerText : ''")
+        html = await page.content()
+        path = nopecha_artifact("nopecha-import.html", html.replace(key, "***"))
+        if "Imported settings" in text and re.search(r"^key\b", text, re.M):
+            log(f"nopecha key imported through {NOPECHA_SETUP} (page saved to {path})")
+            return {"keySet": "yes", "detail": "imported through nopecha.com/setup; not re-read from addon storage"}
+        log(f"nopecha import page did not list a key ({text.strip().splitlines()[:2]!r}); saved to {path}")
+        return {"keySet": "no", "detail": "the import page did not accept the key"}
+    except Exception as e:  # noqa: BLE001
+        note = nopecha_artifact("nopecha-import-error.txt", f"{type(e).__name__}: {e}\n")
+        log(f"nopecha key import failed: {type(e).__name__}: {str(e).splitlines()[0][:160]} (saved to {note})")
+        return {"keySet": "no", "detail": "the import page did not load"}
+    finally:
+        if page is not None:
+            try:
+                await page.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 async def challenge_present(page) -> bool:
@@ -455,6 +642,9 @@ async def run_api_main(
                 page = await context.new_page()
                 await page.goto(origin_url, wait_until="domcontentloaded", timeout=60_000)
                 log(f"api session on {page.url}")
+                # The addon has to be in the browser before the challenge is worth waiting for.
+                nopecha = await setup_nopecha(context)
+                emit({"type": "nopecha", **nopecha})
                 state, reason = await solve_challenge(page, rng, time.monotonic() + budget_s)
                 log(f"api session: challenge {state} ({reason or 'no challenge'})")
                 results: list[dict] = []
@@ -485,7 +675,13 @@ async def run_api_main(
                     if worked:
                         break
 
-                cookies = "; ".join(f"{c['name']}={c['value']}" for c in await context.cookies())
+                # Only the source origin's cookies: the NopeCHA setup tab has its own, and they do not belong here.
+                origin_host = urlparse(origin_url).hostname or ""
+                cookies = "; ".join(
+                    f"{c['name']}={c['value']}"
+                    for c in await context.cookies()
+                    if origin_host and (c.get("domain") or "").lstrip(".").endswith(origin_host)
+                )
                 emit({"type": "cookies", "value": cookies})
 
                 answered = 0
@@ -543,6 +739,12 @@ async def main() -> int:
     rng = random.Random()
     start = time.monotonic()
     launch: dict = {"headless": headless, "humanize": humanize, "locale": locale}
+    addons = addon_dirs()
+    if addons:
+        launch["addons"] = addons
+        log(f"addons: {', '.join(addons)}")
+    else:
+        log("addons: none, running without extensions")
     if proxy:
         launch["proxy"] = {"server": proxy}
         log("using the configured proxy")
