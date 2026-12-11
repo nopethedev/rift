@@ -14,5 +14,7 @@ export default defineConfig({
   test: {
     include: ["src/**/*.test.ts", "shared/**/*.test.ts", "worker/**/*.test.ts"],
     environment: "node",
+    // A throwaway migrated SQLite file, so a test that reads settings needs no dev database.
+    globalSetup: ["./vitest.global-setup.ts"],
   },
 });
