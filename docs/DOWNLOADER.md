@@ -60,6 +60,38 @@ admin wizard  ──POST (start)──►  ffmpeg -c copy  ──►  <downloadD
 Cookies never go to the browser. `resolve` stores the stream and its headers in a server-side map for 15 minutes under a
 UUID; the wizard gets only the header names.
 
+## Source provider: a title id instead of a pasted URL
+
+The operator does not have to find a host page. `src/server/webdl/sources/` asks a source provider where the servers are
+for a movie or an episode, and the adapter for the returned host page does the rest:
+
+```
+{action:"from-id", tmdbId | imdbId, type, season?, episode?, host?}
+   │
+   ▼  PrimeSrc JSON API, through the cleared Camoufox session
+GET {WEB_DL_SOURCE_URL}/s?imdb=tt0110357&type=movie      → servers[]
+GET {WEB_DL_SOURCE_URL}/l?key=<key>                      → { link, host_id, host }
+   │
+   ▼  servers[].name → adapter (Voe, Streamtape, Dood, Mixdrop, Vidhide)
+resolveHostUrl(link)  → the same capture, adapters, proxy and retries as a pasted URL
+```
+
+- Movie: `GET /s?imdb=tt0110357&type=movie` or `GET /s?tmdb=8587&type=movie`.
+- TV: `GET /s?tmdb=32726&season=1&episode=1&type=tv`.
+- Link: `GET /l?key=<key>` returns `{ link, host_id, host }`; `link` is the real host page (`https://voe.sx/e/…`).
+- Base URL: `WEB_DL_SOURCE_URL`, default `https://primesrc.me/api/v1`. Nothing else is hardcoded.
+- The API sits behind Cloudflare: a plain request gets `403`, `cf-mitigated: challenge` and `<title>Just a moment...</title>`.
+  The lookup therefore runs inside one Camoufox session: open the origin, pass the challenge, then ask for the JSON with the
+  page's own cookies. The clearance is kept in memory for the next request to the same origin, and the Primewire site
+  itself is never scraped.
+- Server names map to adapters in `hosts/index.ts` (`Voe` → voe, `Filemoon` → vidhide, `Dood` → dood). A name with no
+  adapter (`Streamplay`, `Luluvdoo`) is listed as unsupported and skipped; the other servers stay usable.
+- `host` picks one server and resolves it right away. Without `host`, the action only lists the servers so the UI can show
+  the choices first.
+
+The interface is `src/server/webdl/sources/types.ts`; PrimeSrc is `primesrc.ts`. Another source only has to implement
+`lookup` and `link` and be added to `sources/index.ts`.
+
 ## Install (optional sidecar)
 
 The sidecar needs Python 3.10+ and the `camoufox` package. It is a separate process; it is not part of the Node build.
@@ -101,6 +133,32 @@ at its usual size; this one is bigger only because of the browser.
 
 The browser build is needed only by the sidecar. The app does not use it, and the normal `Dockerfile` does not include it.
 
+### Pull the published image instead of building it
+
+CI builds `docker/webdl/Dockerfile` on every push to main and pushes it to `ghcr.io/nopethedev/rift-webdl` with `:main`
+and `:sha-<short>` tags (the `webdl` job in `.github/workflows/docker.yml`; amd64 only, skipped on pull requests, and
+docs-only pushes are ignored by the trigger). That job has not been run yet: no Actions runner here, so the first real
+build is still to come. Pull it after CI has built it once, and either run the whole app from it:
+
+```bash
+docker pull ghcr.io/nopethedev/rift-webdl:main
+docker run -d --name rift -p 3000:3000 -p 4100:4100 \
+  -v rift-data:/app/data -v rift-media:/media ghcr.io/nopethedev/rift-webdl:main
+```
+
+…or keep the app where it is and point the sidecar at the image, so only the browser runs in a container (useful when
+the app host cannot install GTK). `scripts/camoufox/camoufox-docker.sh` is that shim:
+
+```bash
+CAMOUFOX_PYTHON="$PWD/scripts/camoufox/camoufox-docker.sh" \
+CAMOUFOX_SCRIPT=/app/scripts/camoufox/capture.py \
+docker pull ghcr.io/nopethedev/rift-webdl:main
+```
+
+The shim runs the image with `--network host` (needed so the browser can reach the host sites) and passes the arguments the
+engine sends. On Docker Desktop there is no `--network host`; remove that line or run the whole app in the container.
+Every capture starts one container, so a resolve costs a few seconds of `docker run` on top of the browser.
+
 Check the install from Admin → Add media → From a video host; the card shows the engine version. From a shell:
 
 ```bash
@@ -116,6 +174,7 @@ All settings are environment variables. No secrets are committed.
 | `CAMOUFOX_PYTHON` | `python3` | Interpreter that has the `camoufox` package. |
 | `CAMOUFOX_SCRIPT` | `scripts/camoufox/capture.py` | Path to the sidecar script. |
 | `WEB_DL_ENGINE` | `on` | `off` disables host downloads even when Camoufox is installed. |
+| `WEB_DL_SOURCE_URL` | `https://primesrc.me/api/v1` | Source API base for `from-id` lookups. |
 | `WEB_DL_HEADLESS` | `true` | `false` shows the browser window (local debugging only). |
 | `WEB_DL_HUMANIZE` | `true` | Human-like mouse/scroll before the challenge click. |
 | `WEB_DL_TIMEOUT_MS` | `90000` | Budget for one page: load, challenge, first media request. |
@@ -252,6 +311,8 @@ WEB_DL_PROXY_VOE=http://user:pass@host:port npx tsx scripts/webdl-resolve.ts htt
 ## Rift integration
 
 - `GET /api/admin/downloads/host` returns the adapter list and the engine status.
+- `POST /api/admin/downloads/host` with `{action:"from-id", tmdbId | imdbId, type, season?, episode?, host?}` asks the
+  source for the servers of a title and, when `host` is given, resolves that one.
 - `POST /api/admin/downloads/host` with `{action:"resolve", url}` captures and resolves. With
   `{action:"start", resolutionId | url, name, tmdbId, mediaType, season}` it starts the FFmpeg copy.
 - `PATCH /api/admin/downloads/[id]` and `DELETE` on the same URL handle `web:` rows in `webdl/manager.ts` (pause, resume,
@@ -347,10 +408,41 @@ no live Dood file code, so the adapter itself (pass_md5 + tokenised MP4) is stil
 about the referer check. Cookie values stayed on the server; the browser gets the UUID only. The download step
 (`startHostDownload`) was not run, so no file was copied into a library here.
 
-**Tests.** `npx vitest run src/server/webdl` → 3 files, 50 tests passed (page-URL-only cases, the Dood `/d/` code, the dead
-domain fallback, and Mixdrop/Vidhide included). `npx tsc --noEmit` is clean and `npm run build` exits 0. The full suite
-`npm test` → 30 files passed, 2 skipped, 320 tests passed, 8 skipped (with FFmpeg on `PATH`; without it the music tests that
-spawn FFmpeg fail, as before this change).
+**Source lookup: the search step is proven live, the link step is blocked.** On 2026-12-11, from this cloud IP:
+
+```
+curl 'https://primesrc.me/api/v1/s?imdb=tt0110357&type=movie'
+→ HTTP 403, cf-mitigated: challenge, <title>Just a moment...
+```
+
+Through the Camoufox session the same URL came back as JSON: **10 servers** for The Lion King (Filemoon ×2, Voe ×2,
+Luluvdoo, Dood, …), with keys, sizes and file names. So: the challenge pass, the in-page request and the parsing work
+against the real API.
+
+The link step did **not** pass. `GET /l?key=…` answered `403` with the same “Just a moment…” page on every try, both as a
+navigation from the cleared session and as an in-page fetch, with the session clearance restored and with the challenge
+waited on and clicked (three attempts, one per fresh context). The provider reports it as:
+
+```
+error: source-challenge  source link: the source answered with a challenge page (HTTP 403), not JSON.
+The browser session did not pass Cloudflare.
+```
+
+So `{action:"from-id"}` without `host` works live; with `host` it lists the servers and then stops at the link step. The
+full “title id → host page → manifest” chain is therefore **not proven**. It needs either a solved `cf_clearance` for
+`/api/v1/l` (a cookie import, not built) or a residential proxy. This is written down so nobody reads the search working
+as the whole feature working.
+
+**Tests.** `npx vitest run src/server/webdl` → 4 files, 59 tests passed (page-URL-only cases, the Dood `/d/` code, the dead
+domain fallback, the redirect chain, Mixdrop/Vidhide, and the PrimeSrc fixtures: movie, episode, adapter by name, unknown
+server skipped, challenge HTML). `npx tsc --noEmit` is clean and `npm run build` exits 0. The full suite `npm test` → 31
+files passed, 2 skipped, 329 tests passed, 8 skipped (with FFmpeg on `PATH`; without it the music tests that spawn FFmpeg
+fail, as before this change).
+
+**CI job not run.** There is no GitHub Actions runner here. The `webdl` job in `.github/workflows/docker.yml` was only
+checked by parsing the YAML (jobs `test`, `build`, `publish`, `webdl`; `needs: test`, `timeout-minutes: 90`, builds
+`docker/webdl/Dockerfile` for `linux/amd64` with `:main` and `:sha-<short>` tags and the `webdl` gha cache). Whether the
+build succeeds on a runner is **unproven**.
 
 **Docker image not built.** There is no Docker daemon in this cloud VM (`docker: command not found`, no
 `/var/run/docker.sock`), so `docker/webdl/Dockerfile` is written but **not built or run**. The live proof above came from
@@ -377,7 +469,9 @@ start a download from the wizard.
   the captcha vendor is hCaptcha or reCAPTCHA the script stops after the first attempt and says so, because clicking an
   image challenge cannot work.
 - A per-host proxy is the only per-host tuning. There is no cookie import, so a solved session from a normal browser
-  cannot be reused yet.
+  cannot be reused yet — that is also why the source's `/api/v1/l` link step still fails from a flagged IP.
+- The source provider only finds the host page. Everything after that is the existing capture and adapters; if the link
+  step fails, `from-id` returns the server list and the error, and the operator can still paste a page URL.
 - HLS is downloaded as one FFmpeg `-c copy` run, not segment by segment. There is no resume of a partial file: pause
   stops FFmpeg and resume starts again from the beginning.
 - Only one job runs by default (`WEB_DL_MAX_JOBS=1`). A job holds one browser and one FFmpeg.
