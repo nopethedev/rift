@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import clsx from "clsx";
-import { Activity, ArrowLeft, Download, Film, HardDrive, LayoutDashboard, Music2, PlusCircle, Settings, SlidersHorizontal, Users } from "lucide-react";
+import { Activity, ArrowLeft, Download, Film, FlaskConical, HardDrive, LayoutDashboard, Music2, PlusCircle, Settings, SlidersHorizontal, Users } from "lucide-react";
 import { Logo } from "@/components/brand";
 
 const ITEMS = [
@@ -13,6 +13,7 @@ const ITEMS = [
   { href: "/admin/music", label: "Music", icon: Music2, exact: true },
   { href: "/admin/music/settings", label: "Music settings", icon: SlidersHorizontal },
   { href: "/admin/streams", label: "Active streams", icon: Activity },
+  { href: "/admin/test", label: "Test mode", icon: FlaskConical },
   { href: "/admin/users", label: "Users", icon: Users },
   { href: "/admin/storage", label: "Storage", icon: HardDrive },
   { href: "/admin/settings", label: "Settings", icon: Settings },

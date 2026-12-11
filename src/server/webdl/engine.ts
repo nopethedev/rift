@@ -36,6 +36,12 @@ export interface CaptureOptions {
   cookies?: string;
   /** API mode only: which strategies to run in this session (`same-context`, `navigate`). Default: both. */
   strategies?: string[];
+  /** Stream a JPEG screenshot about twice a second (admin test mode). Never written to disk. */
+  frames?: boolean;
+  /** Called for every frame; `data` is base64 JPEG. */
+  onFrame?: (frame: { data: string; url: string }) => void;
+  /** Stop the browser now (admin Stop button, run timeout). */
+  signal?: AbortSignal;
 }
 
 export interface CapturedJson {
@@ -104,11 +110,20 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
     jsonUrls: opts.json ?? [],
     cookies: opts.cookies ?? "",
     strategies: opts.strategies ?? [],
+    frames: opts.frames ?? false,
     humanize: process.env.WEB_DL_HUMANIZE !== "false",
     locale: process.env.WEB_DL_LOCALE || "en-US",
   };
 
-  const child = spawn(camoufoxPython(), [camoufoxScript()], { stdio: ["pipe", "pipe", "pipe"] });
+  // Own process group: a stop must kill the Python sidecar *and* the Camoufox browser it started, never leave one behind.
+  const child = spawn(camoufoxPython(), [camoufoxScript()], { stdio: ["pipe", "pipe", "pipe"], detached: true });
+  const killTree = () => {
+    try {
+      if (child.pid) process.kill(-child.pid, "SIGKILL");
+    } catch {
+      child.kill("SIGKILL");
+    }
+  };
   const requests: CapturedRequest[] = [];
   const log: string[] = [];
   let html = "";
@@ -124,14 +139,21 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
 
   // One attempt can use the whole timeout; every retry needs its own time before this kill switch fires.
   const budgetMs = timeoutMs * attempts + 30_000;
+  const onAbort = () => {
+    failure = failure ?? "the run was stopped";
+    killTree();
+  };
+  opts.signal?.addEventListener("abort", onAbort, { once: true });
+  if (opts.signal?.aborted) onAbort();
   const killTimer = setTimeout(() => {
     failure = failure ?? `the browser did not finish within ${Math.round(budgetMs / 1000)} s (${attempts} attempt(s))`;
-    child.kill("SIGKILL");
+    killTree();
   }, budgetMs);
 
   await new Promise<void>((resolve, reject) => {
     const onFail = (e: NodeJS.ErrnoException) => {
       clearTimeout(killTimer);
+      opts.signal?.removeEventListener("abort", onAbort);
       reject(
         e.code === "ENOENT"
           ? new WebdlError(
@@ -203,6 +225,9 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
           case "strategy":
             log.push(`strategy ${ev.name}: ${ev.outcome}`);
             break;
+          case "frame":
+            if (ev.data) opts.onFrame?.({ data: String(ev.data), url: String(ev.url ?? "") });
+            break;
           case "nopecha":
             nopecha = {
               loaded: Boolean(ev.loaded),
@@ -224,6 +249,7 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
     });
     child.once("close", (code) => {
       clearTimeout(killTimer);
+      opts.signal?.removeEventListener("abort", onAbort);
       if (code !== 0 && !requests.length && !html && !json.length) {
         const tail = stderr.trim().split("\n").slice(-4).join(" | ");
         return reject(

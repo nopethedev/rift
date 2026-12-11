@@ -29,6 +29,7 @@ Install (optional, see docs/DOWNLOADER.md):
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import random
@@ -55,6 +56,8 @@ MAX_HTML = 1_500_000
 MAX_BODY = 300_000
 MAX_ATTEMPTS = 4
 TURNSTILE_POLL_S = 8.0
+# Live frames for the admin test mode: about two screenshots a second, in memory only.
+FRAME_INTERVAL_S = 0.3
 
 
 def emit(event: dict) -> None:
@@ -413,23 +416,34 @@ async def solve_challenge(page, rng: random.Random, deadline: float) -> tuple[st
     return state, reason
 
 
-async def run_attempt(launch: dict, url: str, budget_s: float, settle_ms: int, click_text: list[str], rng: random.Random) -> dict:
+async def pump_frames(page, stop: asyncio.Event) -> None:
+    """Emit a JPEG frame about twice a second until `stop` is set. A screenshot failure is never fatal."""
+    while not stop.is_set():
+        try:
+            shot = await page.screenshot(type="jpeg", quality=55, timeout=4000)
+            emit({"type": "frame", "data": base64.b64encode(shot).decode("ascii"), "url": page.url})
+        except Exception:  # noqa: BLE001 - a closed or busy page simply has no frame
+            pass
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=FRAME_INTERVAL_S)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def run_attempt(
+    launch: dict, url: str, budget_s: float, settle_ms: int, click_text: list[str], rng: random.Random, frames: bool = False
+) -> dict:
     """One fresh context: load, solve the challenge, wait for media. Returns data, never raises for a missing stream."""
     from camoufox.async_api import AsyncCamoufox
 
     start = time.monotonic()
     requests: list[dict] = []
-    media_count = 0
-    last_media_at = 0.0
 
     async def handle_response(response) -> None:
-        nonlocal media_count, last_media_at
         request = response.request
         target = request.url
         if any(r["url"] == target for r in requests) or not MEDIA_RE.search(target):
             return
-        media_count += 1
-        last_media_at = time.monotonic()
         info = {
             "type": "request",
             "url": target,
@@ -452,50 +466,75 @@ async def run_attempt(launch: dict, url: str, budget_s: float, settle_ms: int, c
         page = await context.new_page()
         page.on("response", lambda r: asyncio.create_task(handle_response(r)))
 
-        await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-        log(f"loaded {page.url}")
-
-        deadline = time.monotonic() + budget_s
-        state, click_reason = await solve_challenge(page, rng, deadline)
-
-        await click_texts(page, click_text)
-
-        # Keep listening for a media request: players start on a timer, on a click, or after an ad.
-        media_deadline = min(deadline, time.monotonic() + max(8.0, settle_ms / 1000 + 8))
-        while time.monotonic() < media_deadline:
-            if media_count and time.monotonic() - last_media_at > settle_ms / 1000:
-                break
-            await human_idle(page, rng)
-            await asyncio.sleep(rng.uniform(0.5, 1.2))
-
+        stop_frames = asyncio.Event()
+        frame_task = asyncio.create_task(pump_frames(page, stop_frames)) if frames else None
         try:
-            html = (await page.content())[:MAX_HTML]
-        except Exception:
-            html = ""
-        cookies = "; ".join(f"{c['name']}={c['value']}" for c in await context.cookies())
+            return await watch_page(page, context, url, start, requests, budget_s, settle_ms, click_text, rng, frames)
+        finally:
+            if frame_task:
+                stop_frames.set()
+                await frame_task
+
+
+async def watch_page(
+    page, context, url: str, start: float, requests: list[dict], budget_s: float, settle_ms: int,
+    click_text: list[str], rng: random.Random, play: bool = False,
+) -> dict:
+    """Load, solve, listen for media, and return the attempt data (frames are pumped around this call)."""
+    await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+    log(f"loaded {page.url}")
+
+    deadline = time.monotonic() + budget_s
+    state, click_reason = await solve_challenge(page, rng, deadline)
+
+    await click_texts(page, click_text)
+    if play:
+        # Test mode only: start the video so the live frames really change (a paused poster would look identical).
         try:
-            user_agent = await page.evaluate("() => navigator.userAgent")
-        except Exception:
-            user_agent = ""
+            await page.evaluate(
+                "() => { const v = document.querySelector('video'); if (v) { v.muted = true; v.play().catch(() => {}); } }"
+            )
+        except Exception:  # noqa: BLE001 - no video element on the page
+            pass
 
-        if media_count:
-            reason = f"{media_count} media request(s), challenge {state}"
-        elif state == "unsolved":
-            reason = f"challenge never passed: the page stayed behind the turnstile ({click_reason or 'no click taken'})"
-        else:
-            reason = f"page loaded (challenge {state}), no media request: the player did not start or the link is dead"
+    # Keep listening for a media request: players start on a timer, on a click, or after an ad.
+    media_deadline = min(deadline, time.monotonic() + max(8.0, settle_ms / 1000 + 8))
+    while time.monotonic() < media_deadline:
+        if requests and (time.monotonic() - start) - requests[-1].get("at", 0) / 1000 > settle_ms / 1000:
+            break
+        await human_idle(page, rng)
+        await asyncio.sleep(rng.uniform(0.5, 1.2))
 
-        return {
-            "requests": requests,
-            "finalUrl": page.url,
-            "title": await page.title(),
-            "html": html,
-            "challenge": state,
-            "userAgent": user_agent,
-            "cookies": cookies,
-            "reason": reason,
-            "media": media_count,
-        }
+    try:
+        html = (await page.content())[:MAX_HTML]
+    except Exception:
+        html = ""
+    cookies = "; ".join(f"{c['name']}={c['value']}" for c in await context.cookies())
+    try:
+        user_agent = await page.evaluate("() => navigator.userAgent")
+    except Exception:
+        user_agent = ""
+
+    media = len(requests)
+    if media:
+        reason = f"{media} media request(s), challenge {state}"
+    elif state == "unsolved":
+        reason = f"challenge never passed: the page stayed behind the turnstile ({click_reason or 'no click taken'})"
+    else:
+        reason = f"page loaded (challenge {state}), no media request: the player did not start or the link is dead"
+
+    return {
+        "requests": requests,
+        "finalUrl": page.url,
+        "title": await page.title(),
+        "html": html,
+        "challenge": state,
+        "userAgent": user_agent,
+        "cookies": cookies,
+        "reason": reason,
+        "media": media,
+    }
+
 
 
 # Strategy 1: in-page fetch from the page that just passed the challenge, with a referrer and same-origin mode.
@@ -729,6 +768,7 @@ async def main() -> int:
     headless = bool(job.get("headless", True))
     cookie_header = str(job.get("cookies") or "")
     attempts = min(MAX_ATTEMPTS, max(1, int(job.get("attempts") or 3)))
+    frames = bool(job.get("frames", False))
 
     try:
         from camoufox.async_api import AsyncCamoufox  # noqa: F401 - checked here for the error message below
@@ -762,7 +802,7 @@ async def main() -> int:
     for n in range(1, attempts + 1):
         log(f"attempt {n}/{attempts} ({int(budget_s)} s, fresh context)")
         try:
-            result = await run_attempt(launch, url, budget_s, settlement, click_text, rng)
+            result = await run_attempt(launch, url, budget_s, settlement, click_text, rng, frames)
         except Exception as e:  # noqa: BLE001
             reason = f"{type(e).__name__}: {e}"
             reasons.append(f"attempt {n}: {reason}")
