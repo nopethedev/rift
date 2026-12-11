@@ -15,6 +15,7 @@ import {
   stopCache,
   sweepIdle,
   touchCache,
+  waitCacheIdle,
   type CacheSession,
 } from "./streamcache";
 
@@ -68,6 +69,22 @@ afterEach(async () => {
 const start = (id: string, over: Partial<Parameters<typeof startCache>[0]> = {}) =>
   startCache({ id, root, url: base, total: FILE.length, prefetch: 64 * 1024, ...over });
 
+/** Does a `bytes=start-end` request touch [from, to]? */
+const overlaps = (header: string, from: number, to: number): boolean => {
+  const m = /bytes=(\d+)-(\d*)/.exec(header);
+  if (!m) return false;
+  const start = Number(m[1]);
+  const end = m[2] ? Number(m[2]) : Number.POSITIVE_INFINITY;
+  return start <= to && end >= from;
+};
+
+/** Does a `bytes=start-end` request cover the whole [from, to]? */
+const covers = (header: string, from: number, to: number): boolean => {
+  const m = /bytes=(\d+)-(\d*)/.exec(header);
+  if (!m) return false;
+  return Number(m[1]) <= from && (m[2] ? Number(m[2]) : Number.POSITIVE_INFINITY) >= to;
+};
+
 const bodyOf = async (stream: ReadableStream<Uint8Array>): Promise<Buffer> => {
   const chunks: Buffer[] = [];
   const reader = stream.getReader();
@@ -88,9 +105,12 @@ describe("stream cache", () => {
 
   it("serves the first playback bytes from the cache, with no new host request", async () => {
     await start("s1");
-    requests.length = 0;
+    // Mark, do not clear: a background fetch from the prefetch may still land, and it is not what we assert on.
+    const mark = requests.length;
     const out = await serveCacheRange("s1", 0, 32 * 1024 - 1);
-    expect(requests).toEqual([]);
+    await waitCacheIdle("s1");
+    const overlapping = requests.slice(mark).filter((r) => overlaps(r, 0, 32 * 1024 - 1));
+    expect(overlapping).toEqual([]);
     expect(out.status).toBe(206);
     expect(out.headers["content-range"]).toBe(`bytes 0-${32 * 1024 - 1}/${FILE.length}`);
     expect(out.headers["accept-ranges"]).toBe("bytes");
@@ -104,8 +124,14 @@ describe("stream cache", () => {
     requests.length = 0;
     const startByte = 900_000;
     const endByte = startByte + 1000;
+    const mark = requests.length;
     const out = await serveCacheRange("s1", startByte, endByte);
-    expect(requests).toEqual([`bytes=${startByte}-${endByte}`]);
+    await waitCacheIdle("s1");
+    // The asked range is fetched once; a later background extend may fetch after it, never over it.
+    const asked = requests.slice(mark).filter((r) => overlaps(r, startByte, endByte));
+    expect(asked).toEqual([`bytes=${startByte}-${endByte}`]);
+    const refetched = requests.slice(mark).filter((r) => covers(r, startByte, endByte));
+    expect(refetched).toEqual([`bytes=${startByte}-${endByte}`]);
     const body = await bodyOf(out.body);
     expect(body.equals(FILE.subarray(startByte, endByte + 1))).toBe(true);
   });
@@ -114,7 +140,7 @@ describe("stream cache", () => {
     const s = await start("s1");
     const before = s.ranges.length;
     await serveCacheRange("s1", 60 * 1024, 64 * 1024 - 1); // the player reached the cached end
-    await new Promise((r) => setTimeout(r, 300));
+    await waitCacheIdle("s1"); // wait on the actual condition, never on a fixed sleep
     const after = getCache("s1");
     expect(after!.ranges.length).toBeGreaterThan(before);
     expect(Math.max(...after!.ranges.map((r) => r.end))).toBeGreaterThan(64 * 1024);

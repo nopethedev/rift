@@ -373,6 +373,22 @@ export async function serveCacheRange(
   };
 }
 
+/**
+ * Wait until no range fetch is in flight and the background extend has stopped. The tests use it instead of a sleep, so
+ * an assertion never races a prefetch that started a moment ago.
+ */
+export async function waitCacheIdle(id: string, timeoutMs = 8000): Promise<void> {
+  const session = sessions.get(id);
+  if (!session) return;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const chain = session.chain;
+    await Promise.race([chain.catch(() => {}), new Promise((r) => setTimeout(r, 20))]);
+    if (!session.extending && session.chain === chain) return;
+    if (Date.now() > deadline) return;
+  }
+}
+
 /** Delete the caches of sessions with no range request and no heartbeat for their idle limit. */
 export async function sweepIdle(map: Map<string, CacheSession> = sessions, now = Date.now()): Promise<string[]> {
   const removed: string[] = [];
