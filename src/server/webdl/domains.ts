@@ -69,14 +69,8 @@ export async function probeDomains(
     const url = new URL(pathOf(origin), origin).toString();
     const started = Date.now();
     try {
-      const res = await fetchImpl(url, {
-        method: "GET",
-        redirect: "follow",
-        headers: { "user-agent": BROWSER_UA, accept: "text/html,application/xhtml+xml,*/*;q=0.8" },
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      const { res, finalUrl } = await followChain(fetchImpl, url, timeoutMs, notes);
       const ms = Date.now() - started;
-      const finalUrl = res.url || url;
       if (res.status === 404 || res.status === 410) {
         notes?.push(`${hostOf(origin)}: HTTP ${res.status} (the domain answers, the video does not exist)`);
         return { origin, pageUrl: finalUrl, status: res.status };
@@ -85,8 +79,7 @@ export async function probeDomains(
         notes?.push(`${hostOf(origin)}: HTTP ${res.status} (${ms} ms), next domain`);
         continue;
       }
-      const redirected = hostOf(finalUrl) !== hostOf(origin) ? ` → ${hostOf(finalUrl)}` : "";
-      notes?.push(`${hostOf(origin)}: HTTP ${res.status}${redirected} (${ms} ms)`);
+      notes?.push(`${hostOf(origin)}: HTTP ${res.status} after ${ms} ms`);
       rememberDomain(hostId, origin);
       return { origin, pageUrl: finalUrl, status: res.status };
     } catch (e) {
@@ -94,6 +87,41 @@ export async function probeDomains(
     }
   }
   return null;
+}
+
+const MAX_HOPS = 5;
+
+/**
+ * Follow the redirect chain by hand, one hop per request, so every hop is visible and a redirect to a player domain
+ * (`dood.to` → `doodstream.com` → `my3cloud.com`) is accepted instead of only the first answer.
+ */
+async function followChain(
+  fetchImpl: typeof fetch,
+  url: string,
+  timeoutMs: number,
+  notes?: string[],
+): Promise<{ res: Response; finalUrl: string }> {
+  let current = url;
+  for (let hop = 0; hop <= MAX_HOPS; hop++) {
+    const res = await fetchImpl(current, {
+      method: "GET",
+      redirect: "manual",
+      headers: { "user-agent": BROWSER_UA, accept: "text/html,application/xhtml+xml,*/*;q=0.8" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const location = res.headers.get("location");
+    if (res.status >= 300 && res.status < 400 && location) {
+      const next = new URL(location, current).toString();
+      notes?.push(`${hostOf(current)}: HTTP ${res.status} → ${hostOf(next)}`);
+      current = next;
+      continue;
+    }
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(`HTTP ${res.status} without a Location header`);
+    }
+    return { res, finalUrl: current };
+  }
+  throw new Error(`more than ${MAX_HOPS} redirects`);
 }
 
 /** Origin list: the input's own origin, then the mirror that answered before, then the known domains, each once. */

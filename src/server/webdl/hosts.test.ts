@@ -41,6 +41,8 @@ describe("adapter matching", () => {
     expect(findAdapter("https://dood.watch/d/abc")?.id).toBe("dood");
     expect(findAdapter("https://d000d.com/e/abc")?.id).toBe("dood");
     expect(findAdapter("https://doods.pro/d/abc")?.id).toBe("dood");
+    expect(findAdapter("https://doodstream.com/e/abc")?.id).toBe("dood");
+    expect(findAdapter("https://my3cloud.com/e/abc")?.id).toBe("dood");
     expect(findAdapter("https://mixdrop.co/e/abc")?.id).toBe("mixdrop");
     expect(findAdapter("https://mixdrop.ag/e/abc")?.id).toBe("mixdrop");
     expect(findAdapter("https://vidhide.com/e/abc")?.id).toBe("vidhide");
@@ -145,6 +147,21 @@ describe("DoodStream", () => {
     expect(hit?.notes[0]).toMatch(/dood\.to: ENOTFOUND/);
     expect(hit?.notes.join(" ")).toMatch(/dood\.wf: HTTP 200/);
     expect(rememberedDomain("dood")).toBe("https://dood.wf");
+  });
+
+  it("follows the redirect chain dood.to → doodstream.com → my3cloud.com", async () => {
+    const chainFetch = (async (input: RequestInfo | URL) => {
+      const target = String(input);
+      if (target === "https://dood.to/e/abc123") return new Response("", { status: 301, headers: { location: "https://doodstream.com/e/abc123" } });
+      if (target === "https://doodstream.com/e/abc123") return new Response("", { status: 302, headers: { location: "https://my3cloud.com/e/abc123" } });
+      if (target === "https://my3cloud.com/e/abc123") return new Response("<html>player</html>", { status: 200 });
+      return new Response("blocked", { status: 403 });
+    }) as typeof fetch;
+    const hit = await doodAdapter.resolvePageUrl!(new URL("https://dood.to/e/abc123"), { fetchImpl: chainFetch });
+    expect(hit?.pageUrl).toBe("https://my3cloud.com/e/abc123");
+    expect(hit?.notes.join(" ")).toMatch(/dood\.to: HTTP 301 → doodstream\.com/);
+    expect(hit?.notes.join(" ")).toMatch(/doodstream\.com: HTTP 302 → my3cloud\.com/);
+    expect(rememberedDomain("dood")).toBe("https://dood.to");
   });
 
   it("lists the domains it would try, with the pasted one first", () => {

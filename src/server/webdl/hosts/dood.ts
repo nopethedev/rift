@@ -20,6 +20,8 @@ const DOMAINS = [
   "dood.to", "dood.wf", "dood.watch", "dood.so", "doods.pro", "d0000d.com", "d000d.com", "ds2play.com",
   "dood.ws", "dood.la", "dood.li", "dood.yt", "dood.re", "dood.pm", "dood.sh", "dooood.com", "doodstream.com",
   "doodstream.to", "playmogo.com",
+  // The 200/301 answers from a live run: doodstream.com and ds2play.com redirect to the my3cloud player.
+  "my3cloud.com", "my3cloud.net",
 ];
 
 /** The file code from `/e/<code>`, `/d/<code>` or a bare `/<code>` path. */
