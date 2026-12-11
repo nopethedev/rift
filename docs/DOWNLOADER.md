@@ -341,7 +341,7 @@ host:      streamtape
 page:      https://streamtape.com/v/LQYwpG81BwiRGOv
 kind:      mp4
 stream:    https://861134107.tapecontent.net/radosgw/LQYwpG81BwiRGOv/<signature>/<name>.mkv.mp4?stream=1
-headers:   {"Referer":…,"Origin":…,"User-Agent":…,"Accept":…,"Cookie":"14 cookie(s)"}
+headers:   {"Referer":…,"Origin":…,"User-Agent":…,"Accept":…,"Cookie":"8 cookie pair(s)"}
 challenge: none  requests seen: 1  took: 23.3s
 ```
 
