@@ -76,6 +76,12 @@ export interface PickContext {
   challenge?: "none" | "solved" | "unsolved" | "unknown";
 }
 
+/** Result of the optional live-domain step: which page the browser should open. */
+export interface PageStepResult {
+  pageUrl: string;
+  notes: string[];
+}
+
 export interface HostAdapter {
   id: string;
   label: string;
@@ -84,6 +90,14 @@ export interface HostAdapter {
   matches(url: URL): boolean;
   /** Normalize a watch/embed URL to the page the player lives on. */
   pageUrl(url: URL): string;
+  /**
+   * Optional async step before the browser starts, for hosts whose mirrors rotate: probe the known domains with a short
+   * timeout, follow redirects, and return the live one. null = no domain answered (the caller keeps the original page
+   * and says so in the notes).
+   */
+  resolvePageUrl?(url: URL, opts: { fetchImpl?: typeof fetch; timeoutMs?: number }): Promise<PageStepResult | null>;
+  /** Domains the step would probe, in order, for `--dry` (no network). */
+  domainChoices?(url: URL): string[];
   /** Wait a little longer after load before picking (players start lazily). */
   settleMs?: number;
   /** Buttons to click if they show up before the player starts (age gates, "continue", play). */

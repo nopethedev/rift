@@ -44,7 +44,20 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
   if (!adapter) {
     throw new WebdlError(`No adapter for ${url.hostname}. Supported hosts: ${adapterIds().join(", ")}.`, 400, "unsupported-host");
   }
-  const pageUrl = assertPublicUrl(adapter.pageUrl(url)).toString();
+  let pageUrl = assertPublicUrl(adapter.pageUrl(url)).toString();
+  const domainNotes: string[] = [];
+
+  // Hosts whose mirrors rotate (DoodStream) pick a live domain first. The browser then opens that page, not the pasted
+  // host; a dead domain must never reach the capture step with a useless URL.
+  if (adapter.resolvePageUrl) {
+    const step = await adapter.resolvePageUrl(url, { fetchImpl: opts.fetchImpl });
+    if (step) {
+      pageUrl = assertPublicUrl(step.pageUrl).toString();
+      domainNotes.push(...step.notes);
+    } else {
+      domainNotes.push(`${adapter.label}: no live domain answered; kept ${new URL(pageUrl).hostname}`);
+    }
+  }
 
   const capture = opts.capture
     ? await opts.capture(pageUrl, adapter)
@@ -83,6 +96,7 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
     );
   }
 
+  stream.notes.unshift(...domainNotes);
   assertPublicUrl(stream.url);
   if (stream.kind === "hls" && stream.masterUrl) await expandHls(stream, opts.fetchImpl);
   if (stream.kind === "hls" && stream.durationSec === undefined) await readMediaPlaylist(stream, stream.url, opts.fetchImpl);

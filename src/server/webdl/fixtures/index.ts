@@ -177,6 +177,79 @@ export function doodFixture(hash = "0123456789abcdef", token = "tok123"): Fixtur
   };
 }
 
+/** DoodStream page opened through a `/d/` code (the shorter embed form): the player still uses `/e/`. */
+export function doodDFixture(hash = "deadbeefcafe", token = "tokD"): Fixture {
+  const pageUrl = "https://dood.wf/e/dshort1";
+  const html = `<!doctype html><html><head><title>Fixture Movie</title></head><body>
+<script>$.get('/pass_md5/${hash}/${token}', {token: '${token}'}, function (data) {});</script>
+</body></html>`;
+  return {
+    pageUrl,
+    html,
+    title: "Fixture Movie",
+    cookies: "cf_clearance=fixture",
+    userAgent: UA,
+    requests: [
+      req(`https://cloud.doodcdn.test/pass/${hash}/ABCDEFGHIJ?token=${token}&expiry=1700000000000`, 1200, pageUrl, {
+        requestHeaders: { accept: "*/*", "user-agent": UA, referer: pageUrl },
+        responseHeaders: { "content-type": "video/mp4" },
+      }),
+    ],
+  };
+}
+
+/** Mixdrop: the player writes MDCore with a protocol-relative MP4 and an HLS manifest, and makes no request yet. */
+export function mixdropFixture(id = "mix1"): Fixture {
+  const pageUrl = `https://mixdrop.co/e/${id}`;
+  const html = `<!doctype html><html><head><title>Fixture Movie</title></head><body>
+<script>
+MDCore = {
+  wurl: "//m1.mxcontent.test/v/${id}.mp4?t=1",
+  vurl: "https://m1.mxcontent.test/hls/${id}/master.m3u8?t=2",
+  poster: "https://img.mxcontent.test/${id}.jpg"
+};
+</script>
+</body></html>`;
+  return { pageUrl, html, title: "Fixture Movie", cookies: "PHPSESSID=fixture", userAgent: UA, requests: [] };
+}
+
+/** Mixdrop page whose player config is not readable: only the captured MP4 is left. */
+export function mixdropRequestOnlyFixture(id = "mix2"): Fixture {
+  const pageUrl = `https://mixdrop.co/e/${id}`;
+  return {
+    pageUrl,
+    html: `<!doctype html><html><head><title>Fixture Movie</title></head><body><div id="player"></div></body></html>`,
+    title: "Fixture Movie",
+    cookies: "PHPSESSID=fixture",
+    userAgent: UA,
+    requests: [req(`https://m1.mxcontent.test/v/${id}.mp4?t=9`, 900, pageUrl, { responseHeaders: { "content-type": "video/mp4" } })],
+  };
+}
+
+/** Vidhide / Filemoon: the player config carries an HLS manifest and an MP4. */
+export function vidhideFixture(id = "vh1"): Fixture {
+  const pageUrl = `https://vidhide.com/e/${id}`;
+  const html = `<!doctype html><html><head><title>Fixture Movie</title></head><body>
+<script>
+var links = {"hls4":"https://v12.vidhide.test/hls4/${id}/master.m3u8","hls3":"https://v12.vidhide.test/hls3/${id}/master.m3u8","mp4":"https://v12.vidhide.test/dl/${id}.mp4"};
+</script>
+</body></html>`;
+  return { pageUrl, html, title: "Fixture Movie", cookies: "PHPSESSID=fixture", userAgent: UA, requests: [] };
+}
+
+/** Vidhide page with only the packed player: the URL comes from the request the player made. */
+export function vidhideRequestOnlyFixture(id = "vh2"): Fixture {
+  const pageUrl = `https://filemoon.sx/e/${id}`;
+  return {
+    pageUrl,
+    html: `<!doctype html><html><head><title>Fixture Movie</title></head><body><script>eval(function(p,a,c,k,e,d){return p}("junk"))</script></body></html>`,
+    title: "Fixture Movie",
+    cookies: "PHPSESSID=fixture",
+    userAgent: UA,
+    requests: [req(`https://v12.vidhide.test/hls/${id}/master.m3u8`, 1100, pageUrl)],
+  };
+}
+
 /** Build the PickContext a capture would produce. */
 export function contextOf(f: Fixture, pageUrl = f.pageUrl): PickContext {
   return {

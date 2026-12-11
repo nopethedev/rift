@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { assertPublicUrl, resolveHostUrl } from "./resolve";
 import { WebdlError } from "./types";
-import { LIVE_PLAYLIST, MASTER_PLAYLIST, MEDIA_PLAYLIST, UA, streamtapeFixture, streamtapeLinkOnlyFixture, voeBrokenFixture, voeFixture } from "./fixtures";
+import { LIVE_PLAYLIST, MASTER_PLAYLIST, MEDIA_PLAYLIST, UA, doodFixture, streamtapeFixture, streamtapeLinkOnlyFixture, voeBrokenFixture, voeFixture } from "./fixtures";
+import { forgetDomains } from "./domains";
 import type { CaptureResult } from "./engine";
 
 function captureOf(f: ReturnType<typeof voeFixture>): CaptureResult {
@@ -88,6 +89,35 @@ describe("resolveHostUrl", () => {
     expect(() => assertPublicUrl("http://127.0.0.1/x")).toThrow(/private/i);
     expect(() => assertPublicUrl("http://192.168.1.10/x")).toThrow(/private/i);
     expect(() => assertPublicUrl("not a url")).toThrow(/valid URL/);
+  });
+});
+
+describe("rotating host domains", () => {
+  it("opens the live mirror when the pasted DoodStream domain is dead", async () => {
+    forgetDomains();
+    const f = doodFixture();
+    const seen: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const target = String(input);
+      if (target.startsWith("https://dood.to")) throw Object.assign(new Error("ENOTFOUND"), { cause: { code: "ENOTFOUND" } });
+      if (target.includes("/pass_md5")) return new Response("https://cloud.doodcdn.test/pass/", { status: 200 });
+      if (/master|index/.test(target)) return new Response(MASTER_PLAYLIST, { status: 200 });
+      if (target.includes(".m3u8")) return new Response(MEDIA_PLAYLIST, { status: 200 });
+      return new Response("<html>player</html>", { status: 200 });
+    }) as typeof fetch;
+
+    const { stream } = await resolveHostUrl("https://dood.to/d/fixture9", {
+      capture: async (pageUrl) => {
+        seen.push(pageUrl);
+        return captureOf(f);
+      },
+      fetchImpl,
+    });
+
+    expect(seen[0]).toBe("https://dood.wf/e/fixture9");
+    expect(stream.pageUrl).toBe("https://dood.wf/e/fixture9");
+    expect(stream.kind).toBe("mp4");
+    expect(stream.notes.join(" ")).toMatch(/dood\.to: ENOTFOUND/);
   });
 });
 

@@ -1,17 +1,36 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { findAdapter } from "./hosts";
-import { doodAdapter, buildDoodUrl, extractDoodPass } from "./hosts/dood";
+import { doodAdapter, buildDoodUrl, doodCode, extractDoodPass } from "./hosts/dood";
+import { mixdropAdapter, extractMixdropSources } from "./hosts/mixdrop";
 import { streamtapeAdapter, evalConcat, extractStreamtapeLink } from "./hosts/streamtape";
+import { vidhideAdapter, extractVidhideSources } from "./hosts/vidhide";
 import { voeAdapter, decodeVoePayload, extractVoeSources, rot13 } from "./hosts/voe";
+import { forgetDomains, rememberedDomain } from "./domains";
 import {
   contextOf,
+  doodDFixture,
   doodFixture,
   encodeVoePayload,
+  mixdropFixture,
+  mixdropRequestOnlyFixture,
   streamtapeFixture,
   streamtapeLinkOnlyFixture,
+  vidhideFixture,
+  vidhideRequestOnlyFixture,
   voeBrokenFixture,
   voeFixture,
 } from "./fixtures";
+
+/** Only one domain answers; the rest fail like a retired mirror (no DNS record). */
+function domainFetch(alive: string): typeof fetch {
+  return (async (input: RequestInfo | URL) => {
+    const target = String(input);
+    if (!target.startsWith(alive)) {
+      throw Object.assign(new Error("getaddrinfo ENOTFOUND"), { cause: { code: "ENOTFOUND" } });
+    }
+    return new Response("<html><body>player</body></html>", { status: 200, headers: { "content-type": "text/html" } });
+  }) as typeof fetch;
+}
 
 describe("adapter matching", () => {
   it("finds the adapter by hostname, including mirrors and subdomains", () => {
@@ -21,6 +40,11 @@ describe("adapter matching", () => {
     expect(findAdapter("https://streamtape.to/e/abc")?.id).toBe("streamtape");
     expect(findAdapter("https://dood.watch/d/abc")?.id).toBe("dood");
     expect(findAdapter("https://d000d.com/e/abc")?.id).toBe("dood");
+    expect(findAdapter("https://doods.pro/d/abc")?.id).toBe("dood");
+    expect(findAdapter("https://mixdrop.co/e/abc")?.id).toBe("mixdrop");
+    expect(findAdapter("https://mixdrop.ag/e/abc")?.id).toBe("mixdrop");
+    expect(findAdapter("https://vidhide.com/e/abc")?.id).toBe("vidhide");
+    expect(findAdapter("https://filemoon.sx/e/abc")?.id).toBe("vidhide");
     expect(findAdapter("https://player.voe.sx/e/abc")?.id).toBe("voe");
     expect(findAdapter("https://example.com/e/abc")).toBeNull();
     expect(findAdapter("https://notstreamtape.com/v/1")).toBeNull();
@@ -34,6 +58,11 @@ describe("adapter matching", () => {
     expect(streamtapeAdapter.pageUrl(new URL("https://streamtape.com/v/xyz"))).toBe("https://streamtape.com/v/xyz");
     expect(doodAdapter.pageUrl(new URL("https://dood.to/d/xyz"))).toBe("https://dood.to/e/xyz");
     expect(doodAdapter.pageUrl(new URL("https://dood.to/e/xyz"))).toBe("https://dood.to/e/xyz");
+    expect(vidhideAdapter.pageUrl(new URL("https://filemoon.sx/d/xyz"))).toBe("https://filemoon.sx/e/xyz");
+    expect(mixdropAdapter.pageUrl(new URL("https://mixdrop.co/xyz"))).toBe("https://mixdrop.co/e/xyz");
+    expect(doodCode(new URL("https://dood.wf/d/abc123"))).toBe("abc123");
+    expect(doodCode(new URL("https://dood.wf/e/abc123"))).toBe("abc123");
+    expect(doodCode(new URL("https://dood.wf/"))).toBeNull();
   });
 });
 
@@ -101,6 +130,46 @@ describe("Streamtape", () => {
 });
 
 describe("DoodStream", () => {
+  beforeEach(() => forgetDomains());
+
+  it("accepts a /d/ code and keeps the same code for /e/", () => {
+    const f = doodDFixture();
+    expect(doodAdapter.pageUrl(new URL("https://dood.wf/d/dshort1"))).toBe("https://dood.wf/e/dshort1");
+    const stream = doodAdapter.pick(contextOf(f));
+    expect(stream?.url).toBe("https://cloud.doodcdn.test/pass/deadbeefcafe/ABCDEFGHIJ?token=tokD&expiry=1700000000000");
+  });
+
+  it("uses a live mirror when the pasted domain is dead, and remembers it", async () => {
+    const hit = await doodAdapter.resolvePageUrl!(new URL("https://dood.to/d/abc123"), { fetchImpl: domainFetch("https://dood.wf") });
+    expect(hit?.pageUrl).toBe("https://dood.wf/e/abc123");
+    expect(hit?.notes[0]).toMatch(/dood\.to: ENOTFOUND/);
+    expect(hit?.notes.join(" ")).toMatch(/dood\.wf: HTTP 200/);
+    expect(rememberedDomain("dood")).toBe("https://dood.wf");
+  });
+
+  it("lists the domains it would try, with the pasted one first", () => {
+    const choices = doodAdapter.domainChoices!(new URL("https://dood.to/d/abc123"));
+    expect(choices[0]).toBe("dood.to");
+    expect(choices).toContain("dood.wf");
+    expect(choices).toContain("d0000d.com");
+    expect(choices).toContain("ds2play.com");
+  });
+
+  it("stops at a 404 (the domain answers, the video is gone)", async () => {
+    const fetch404 = (async () => new Response("gone", { status: 404 })) as unknown as typeof fetch;
+    const hit = await doodAdapter.resolvePageUrl!(new URL("https://dood.to/e/abc123"), { fetchImpl: fetch404 });
+    expect(hit?.notes[0]).toMatch(/HTTP 404/);
+  });
+
+  it("keeps the pasted page and says so when no mirror answers", async () => {
+    const dead = (async () => {
+      throw Object.assign(new Error("getaddrinfo ENOTFOUND"), { cause: { code: "ENOTFOUND" } });
+    }) as unknown as typeof fetch;
+    const hit = await doodAdapter.resolvePageUrl!(new URL("https://dood.to/e/abc123"), { fetchImpl: dead });
+    expect(hit?.pageUrl).toBe("https://dood.to/e/abc123");
+    expect(hit?.notes.join(" ")).toMatch(/no DoodStream mirror answered/);
+  });
+
   it("reads the pass_md5 handshake from the page", () => {
     const pass = extractDoodPass(doodFixture("hash1", "tok1").html, "https://dood.test/e/fixture9");
     expect(pass).toEqual({ url: "https://dood.test/pass_md5/hash1/tok1", token: "tok1" });
@@ -124,5 +193,58 @@ describe("DoodStream", () => {
   it("returns null when the player never asked for the file", () => {
     const f = doodFixture();
     expect(doodAdapter.pick({ ...contextOf(f), requests: [] })).toBeNull();
+  });
+});
+
+describe("Mixdrop", () => {
+  it("reads the MDCore block, protocol-relative fields included", () => {
+    const f = mixdropFixture();
+    const sources = extractMixdropSources(f.html);
+    expect(sources.mp4).toEqual(["https://m1.mxcontent.test/v/mix1.mp4?t=1"]);
+    expect(sources.hls).toEqual(["https://m1.mxcontent.test/hls/mix1/master.m3u8?t=2"]);
+  });
+
+  it("prefers the manifest and carries the page as Referer", () => {
+    const f = mixdropFixture();
+    const stream = mixdropAdapter.pick(contextOf(f));
+    expect(stream).toMatchObject({ host: "mixdrop", kind: "hls", masterUrl: "https://m1.mxcontent.test/hls/mix1/master.m3u8?t=2" });
+    expect(stream?.headers).toMatchObject({ Referer: "https://mixdrop.co/e/mix1", Origin: "https://mixdrop.co" });
+    expect(stream?.notes[0]).toMatch(/MDCore/);
+  });
+
+  it("uses the MP4 the player requested when the page has no config", () => {
+    const f = mixdropRequestOnlyFixture();
+    const stream = mixdropAdapter.pick(contextOf(f));
+    expect(stream).toMatchObject({ kind: "mp4", url: "https://m1.mxcontent.test/v/mix2.mp4?t=9" });
+  });
+
+  it("returns null when there is nothing to use", () => {
+    expect(mixdropAdapter.pick({ ...contextOf(mixdropRequestOnlyFixture()), requests: [] })).toBeNull();
+  });
+});
+
+describe("Vidhide / Filemoon", () => {
+  it("reads the player config (hls4 before hls3 before mp4)", () => {
+    const f = vidhideFixture();
+    const sources = extractVidhideSources(f.html);
+    expect(sources.hls).toEqual(["https://v12.vidhide.test/hls4/vh1/master.m3u8", "https://v12.vidhide.test/hls3/vh1/master.m3u8"]);
+    expect(sources.mp4).toEqual(["https://v12.vidhide.test/dl/vh1.mp4"]);
+  });
+
+  it("picks the first manifest and carries the replay headers", () => {
+    const f = vidhideFixture();
+    const stream = vidhideAdapter.pick(contextOf(f));
+    expect(stream).toMatchObject({ host: "vidhide", kind: "hls", masterUrl: "https://v12.vidhide.test/hls4/vh1/master.m3u8" });
+    expect(stream?.headers.Referer).toBe("https://vidhide.com/e/vh1");
+  });
+
+  it("uses the captured manifest when the player is packed", () => {
+    const f = vidhideRequestOnlyFixture();
+    const stream = vidhideAdapter.pick(contextOf(f));
+    expect(stream).toMatchObject({ kind: "hls", masterUrl: "https://v12.vidhide.test/hls/vh2/master.m3u8" });
+  });
+
+  it("returns null when the packed player made no request", () => {
+    expect(vidhideAdapter.pick({ ...contextOf(vidhideRequestOnlyFixture()), requests: [] })).toBeNull();
   });
 });
