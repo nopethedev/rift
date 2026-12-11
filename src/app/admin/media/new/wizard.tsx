@@ -3,13 +3,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowLeft, Check, CheckCircle2, FolderInput, HardDriveUpload, Magnet, Search, Trash2, UploadCloud, XCircle, Zap } from "lucide-react";
+import { ArrowLeft, Check, CheckCircle2, FolderInput, HardDriveUpload, Link2, Magnet, Search, Trash2, UploadCloud, XCircle, Zap } from "lucide-react";
 import { fmtBytes, tmdbImg } from "@/lib/types";
 import { Badge, Button, Card, Input, ProgressBar, Select, Skeleton, api } from "@/components/ui";
 import { ErrorNote, PageHeader } from "../../parts";
 import { FileSelector, type Preview, defaultSelection } from "../../torrent-parts";
 
-type Source = "upload" | "torrent" | "folder";
+type Source = "upload" | "torrent" | "folder" | "host";
 interface Hit { tmdbId: number; type: "movie" | "tv"; title: string; year: number | null; posterPath: string | null; overview?: string }
 interface TorrentResult { id: string; title: string; provider: string; seeds: number; peers: number; size: string; sizeBytes?: number; magnet?: string; torrentUrl?: string; infoHash?: string; time?: string; desc?: string; raw?: Record<string, string | undefined> }
 
@@ -17,6 +17,7 @@ const STEP_LABEL: Record<Source, string[]> = {
   upload: ["Source", "Title", "Upload files"],
   torrent: ["Source", "Title", "Find & download"],
   folder: ["Source", "Folder"],
+  host: ["Source", "Title", "Host link"],
 };
 
 export function Wizard() {
@@ -62,6 +63,7 @@ export function Wizard() {
           {step === 1 && source !== "folder" && <PickTitle title={title} onPick={setTitle} onBack={() => setStep(0)} onNext={() => setStep(2)} />}
           {step === 2 && title && source === "upload" && <UploadStep title={title} onBack={() => setStep(1)} />}
           {step === 2 && title && source === "torrent" && <TorrentStep title={title} onBack={() => setStep(1)} />}
+          {step === 2 && title && source === "host" && <HostStep title={title} onBack={() => setStep(1)} />}
         </motion.div>
       </AnimatePresence>
     </>
@@ -75,6 +77,7 @@ function ChooseSource({ onChoose }: { onChoose: (s: Source) => void }) {
     { id: "upload", icon: HardDriveUpload, title: "Upload my own media", text: "Send video files (and subtitles) from this computer and connect them to a movie or TV show." },
     { id: "torrent", icon: Magnet, title: "Search & torrent", text: "Pick a movie or show, search torrent indexers, choose files and download them into your library." },
     { id: "folder", icon: FolderInput, title: "Import a folder", text: "Scan a directory that already exists on the server and match everything automatically." },
+    { id: "host", icon: Link2, title: "From a video host", text: "Paste a Voe, Streamtape or DoodStream page link. Rift opens it in a private browser, finds the stream and saves it to your library." },
   ];
   return (
     <div className="grid gap-4 md:grid-cols-3">
@@ -414,6 +417,130 @@ function TorrentPick({ title, season, result, onBack }: { title: Hit; season: nu
       )}
       <ErrorNote msg={err} />
       <Button variant="ghost" onClick={onBack}><ArrowLeft className="size-4" /> Back</Button>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------ step 2: video host */
+
+interface HostResolution {
+  resolutionId: string;
+  host: string;
+  pageUrl: string;
+  kind: "hls" | "mp4" | "mpd";
+  url: string;
+  variants: { url: string; resolution?: string; bandwidth?: number }[];
+  headerNames: string[];
+  hasCookies: boolean;
+  durationSec?: number;
+  live: boolean;
+  notes: string[];
+  challenge: string;
+  title: string;
+}
+
+function HostStep({ title, onBack }: { title: Hit; onBack: () => void }) {
+  const isTv = title.type === "tv";
+  const [url, setUrl] = useState("");
+  const [season, setSeason] = useState(1);
+  const [episode, setEpisode] = useState(1);
+  const [res, setRes] = useState<HostResolution | null>(null);
+  const [engine, setEngine] = useState<{ available: boolean; detail: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [started, setStarted] = useState(false);
+
+  useEffect(() => {
+    fetch("/api/admin/downloads/host").then((r) => r.json()).then((j) => setEngine(j.engine)).catch(() => setEngine(null));
+  }, []);
+
+  const name = isTv ? `${title.title} S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}` : title.title;
+
+  async function resolve() {
+    setBusy(true); setErr(""); setRes(null);
+    try {
+      const r = await fetch("/api/admin/downloads/host", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "resolve", url: url.trim() }) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error);
+      setRes(j.resolution);
+    } catch (e) { setErr((e as Error).message); }
+    setBusy(false);
+  }
+
+  async function start() {
+    if (!res) return;
+    setBusy(true); setErr("");
+    try {
+      const r = await fetch("/api/admin/downloads/host", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "start", resolutionId: res.resolutionId, name, tmdbId: title.tmdbId, mediaType: title.type, ...(isTv ? { season } : {}) }),
+      });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error);
+      setStarted(true);
+    } catch (e) { setErr((e as Error).message); }
+    setBusy(false);
+  }
+
+  if (started) {
+    return (
+      <Card className="max-w-xl space-y-3 text-center">
+        <CheckCircle2 className="mx-auto size-12 text-emerald-400" />
+        <h2 className="text-xl font-bold">Download started</h2>
+        <p className="text-sm text-muted">The stream is being copied into your library. When it finishes, the file is matched to <b className="text-white">{title.title}</b> automatically.</p>
+        <Link href="/admin/downloads" className="btn-primary inline-block rounded-lg px-5 py-2.5 text-sm font-semibold">Open downloads</Link>
+      </Card>
+    );
+  }
+
+  return (
+    <div className="max-w-3xl space-y-4">
+      <SelectedTitle t={title} />
+      <p className="text-xs text-muted">Only download content you own or are licensed to download. Rift opens the page in a private browser (Camoufox) on your server, passes the check like a person, and copies the stream the page plays.</p>
+      <Card className="space-y-3">
+        <Input label="Video host page link" value={url} onChange={(e) => { setUrl(e.target.value); setRes(null); }} placeholder="https://voe.sx/e/… · https://streamtape.com/e/… · https://dood.to/e/…" />
+        {isTv && (
+          <div className="flex items-center gap-2 text-xs">
+            S<input aria-label="Season" type="number" min={0} value={season} onChange={(e) => setSeason(+e.target.value)} className="w-14 rounded-md border border-line bg-bg px-2 py-1" />
+            E<input aria-label="Episode" type="number" min={1} value={episode} onChange={(e) => setEpisode(+e.target.value)} className="w-16 rounded-md border border-line bg-bg px-2 py-1" />
+            <span className="text-muted">Saved as “{name}.mkv” so the episode is linked automatically.</span>
+          </div>
+        )}
+        {engine && !engine.available && (
+          <p className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+            The Camoufox sidecar is not ready: {engine.detail}. Install it on the server (docs/DOWNLOADER.md) to use this page.
+          </p>
+        )}
+        <Button onClick={resolve} loading={busy} disabled={url.trim().length < 8 || !!engine && !engine.available}>
+          <Link2 className="size-4" /> Open the page &amp; find the stream
+        </Button>
+        <p className="text-xs text-muted">This opens a real browser window on the server (headless by default). It can take 20–60 s.</p>
+      </Card>
+
+      {res && (
+        <Card className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge tone="accent">{res.host}</Badge>
+            <Badge tone={res.kind === "hls" ? "green" : "default"}>{res.kind === "hls" ? "HLS" : res.kind.toUpperCase()}</Badge>
+            <Badge tone={res.live ? "red" : "default"}>{res.live ? "live (not supported)" : "VOD"}</Badge>
+            {res.durationSec ? <span className="text-xs text-muted">{Math.floor(res.durationSec / 60)} min</span> : null}
+            <span className="text-xs text-muted">challenge: {res.challenge}</span>
+          </div>
+          {res.title && <p className="text-sm"><span className="text-muted">Page title:</span> {res.title}</p>}
+          <p className="break-all text-xs text-muted">{res.url}</p>
+          {res.variants.length > 1 && (
+            <div className="flex flex-wrap gap-1.5 text-xs">
+              {res.variants.map((v, i) => <span key={v.url} className={`rounded-md border px-2 py-0.5 ${i === 0 ? "border-accent text-white" : "border-line text-muted"}`}>{v.resolution ?? `${Math.round((v.bandwidth ?? 0) / 1000)} kbps`}</span>)}
+            </div>
+          )}
+          <ul className="list-inside list-disc text-xs text-muted">{res.notes.map((n) => <li key={n}>{n}</li>)}</ul>
+          <p className="text-xs text-muted">Replaying with: {res.headerNames.join(", ") || "no extra headers"}{res.hasCookies ? " (cookies are kept on the server)" : ""}</p>
+          <Button onClick={start} loading={busy} disabled={res.live}>Download &amp; link to {title.title}{isTv ? ` · S${season}E${episode}` : ""}</Button>
+        </Card>
+      )}
+      <ErrorNote msg={err} />
+      <div className="flex justify-between pt-2"><Button variant="ghost" onClick={onBack}><ArrowLeft className="size-4" /> Back</Button></div>
     </div>
   );
 }
