@@ -15,6 +15,7 @@ function captureOf(f: ReturnType<typeof voeFixture>): CaptureResult {
     cookies: f.cookies,
     challenge: "solved",
     log: [],
+    json: [],
   };
 }
 

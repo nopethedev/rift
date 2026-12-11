@@ -27,6 +27,20 @@ export interface CaptureOptions {
   clickText?: string[];
   /** How long to keep listening after load for a media request. */
   settleMs?: number;
+  /**
+   * API mode: after the challenge is passed, run these GETs inside the cleared page (same cookies and clearance) and
+   * return their bodies. Used by the source provider; the page itself is only loaded to pass the challenge.
+   */
+  json?: string[];
+  /** Cookie header to restore before the first navigation (a clearance from an earlier API session on that origin). */
+  cookies?: string;
+}
+
+export interface CapturedJson {
+  url: string;
+  status: number;
+  body: string;
+  contentType?: string;
 }
 
 export interface CaptureResult {
@@ -38,6 +52,8 @@ export interface CaptureResult {
   cookies: string;
   challenge: "none" | "solved" | "unsolved" | "unknown";
   log: string[];
+  /** API mode only: the bodies of the requested URLs. */
+  json: CapturedJson[];
 }
 
 const DEFAULT_TIMEOUT = 90_000;
@@ -79,6 +95,8 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
     proxy: opts.proxy ?? proxyForHost(opts.host) ?? null,
     clickText: opts.clickText ?? [],
     settleMs: opts.settleMs ?? 5000,
+    jsonUrls: opts.json ?? [],
+    cookies: opts.cookies ?? "",
     humanize: process.env.WEB_DL_HUMANIZE !== "false",
     locale: process.env.WEB_DL_LOCALE || "en-US",
   };
@@ -94,6 +112,7 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
   let challenge: CaptureResult["challenge"] = "unknown";
   let stderr = "";
   let failure: string | null = null;
+  const json: CapturedJson[] = [];
 
   // One attempt can use the whole timeout; every retry needs its own time before this kill switch fires.
   const budgetMs = timeoutMs * attempts + 30_000;
@@ -164,6 +183,14 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
           case "cookies":
             cookies = String(ev.value ?? "");
             break;
+          case "json":
+            json.push({
+              url: String(ev.url),
+              status: Number(ev.status ?? 0),
+              body: String(ev.body ?? ""),
+              contentType: ev.contentType ? String(ev.contentType) : undefined,
+            });
+            break;
           case "error":
             failure = String(ev.message ?? "unknown error");
             break;
@@ -177,7 +204,7 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
     });
     child.once("close", (code) => {
       clearTimeout(killTimer);
-      if (code !== 0 && !requests.length && !html) {
+      if (code !== 0 && !requests.length && !html && !json.length) {
         const tail = stderr.trim().split("\n").slice(-4).join(" | ");
         return reject(
           new WebdlError(`Camoufox exited with code ${code}: ${failure ?? tail ?? "no output"}`, 502, "engine-failed"),
@@ -187,11 +214,11 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
     });
   });
 
-  if (!html && !requests.length) {
+  if (!html && !requests.length && !json.length) {
     throw new WebdlError(`No page content came back (${failure ?? "empty capture"}).`, 502, "empty-capture");
   }
 
-  return { finalUrl, title, html, requests, userAgent, cookies, challenge, log };
+  return { finalUrl, title, html, requests, userAgent, cookies, challenge, log, json };
 }
 
 /** Read a saved capture (same shape capture.py emits) instead of driving a browser. Used by the CLI and live debugging. */
@@ -206,7 +233,48 @@ async function readFixture(file: string): Promise<CaptureResult> {
     cookies: raw.cookies ?? "",
     challenge: raw.challenge ?? "unknown",
     log: raw.log ?? [`fixture: ${file}`],
+    json: raw.json ?? [],
   };
+}
+
+/** Clearance cookies from the last API session per origin: a second request usually reuses them instead of a new challenge. */
+const apiClearance = new Map<string, string>();
+
+const looksChallenged = (hit: { status: number; body: string }) =>
+  /cf-mitigated\s*:\s*challenge|<title>\s*(?:just a moment|attention required|ddos-guard)/i.test(hit.body.slice(0, 4000)) ||
+  (hit.status === 403 && /<html|<!doctype html/i.test(hit.body.slice(0, 2000)));
+
+/**
+ * One GET through a cleared Camoufox session. Opens the origin to pass the Cloudflare challenge, then runs the request in
+ * that page so its `cf_clearance` cookie and headers apply. Used as the default fetch of the source provider.
+ *
+ * Two GETs are usually needed per lookup (servers, then the link). Each one is a fresh browser, so the clearance from the
+ * first is kept and restored in the second; if the answer is still a challenge, one more fresh attempt is made.
+ */
+export async function fetchJsonInBrowser(url: string): Promise<{ status: number; body: string; contentType?: string }> {
+  const parsed = new URL(url);
+  const origin = parsed.origin;
+  let last: { status: number; body: string; contentType?: string } | null = null;
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const result = await capturePage({
+      pageUrl: `${origin}/`,
+      host: "source",
+      json: [url],
+      timeoutMs: 45_000,
+      cookies: apiClearance.get(origin),
+    });
+    if (result.cookies) apiClearance.set(origin, result.cookies);
+    const hit = result.json.find((j) => j.url === url) ?? result.json[0];
+    if (!hit) {
+      throw new WebdlError(`The browser session did not return an answer for ${parsed.hostname} (challenge: ${result.challenge}).`, 502, "source-empty");
+    }
+    last = hit;
+    if (!looksChallenged(hit)) return hit;
+    // Stale clearance: drop it and pass the challenge once more in a clean profile.
+    apiClearance.delete(origin);
+  }
+  return last!;
 }
 
 /** Is the sidecar installed? (One short Python import check.) */

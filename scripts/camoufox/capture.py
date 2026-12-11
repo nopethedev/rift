@@ -34,6 +34,7 @@ import random
 import re
 import sys
 import time
+from urllib.parse import urlparse
 
 MEDIA_RE = re.compile(r"\.(m3u8|mpd|mp4|m4v|webm|ts)(?:$|[?#])", re.I)
 PLAYLIST_RE = re.compile(r"\.(m3u8|mpd)(?:$|[?#])", re.I)
@@ -69,6 +70,14 @@ def now_ms(start: float) -> int:
 
 
 async def challenge_present(page) -> bool:
+    # A Cloudflare interstitial often has its wording only in the <title>: "Just a moment..." with a body that just says
+    # "Enable JavaScript and cookies to continue". Check the title before the DOM.
+    try:
+        title = (await page.title()).lower()
+        if any(mark in title for mark in ("just a moment", "attention required", "ddos-guard", "access denied")):
+            return True
+    except Exception:
+        pass
     for selector in CHALLENGE_SELECTORS:
         try:
             if await page.locator(selector).count() > 0:
@@ -185,6 +194,38 @@ async def click_texts(page, labels: list[str]) -> None:
             continue
 
 
+async def solve_challenge(page, rng: random.Random, deadline: float) -> tuple[str, str]:
+    """Wait for the challenge, click the turnstile when it is clickable. Returns (state, last reason)."""
+    state = "none"
+    clicked = False
+    reason = ""
+    while time.monotonic() < deadline:
+        if not await challenge_present(page):
+            state = "solved" if clicked else "none"
+            if clicked:
+                log(f"challenge passed ({reason})")
+            break
+        state = "unsolved"
+        emit({"type": "challenge", "state": state})
+        vendor = await captcha_vendor(page)
+        if vendor in ("hCaptcha", "reCAPTCHA"):
+            # An image selection needs a human or a paid solver. Say it once, then stop clicking into the void.
+            reason = f"{vendor} image challenge: it cannot be solved headless (use a solved cookie or a proxy)"
+            log(reason)
+            await asyncio.sleep(2.0)
+            break
+        clicked_now, reason = await click_challenge(page, rng)
+        clicked = clicked or clicked_now
+        log(f"challenge present ({vendor or 'unknown vendor'}); {reason}")
+        await asyncio.sleep(rng.uniform(2.5, 4.5))
+
+    if state == "unsolved" and not await challenge_present(page):
+        state = "solved"
+        log("challenge page disappeared after the last click")
+    emit({"type": "challenge", "state": state})
+    return state, reason
+
+
 async def run_attempt(launch: dict, url: str, budget_s: float, settle_ms: int, click_text: list[str], rng: random.Random) -> dict:
     """One fresh context: load, solve the challenge, wait for media. Returns data, never raises for a missing stream."""
     from camoufox.async_api import AsyncCamoufox
@@ -228,33 +269,7 @@ async def run_attempt(launch: dict, url: str, budget_s: float, settle_ms: int, c
         log(f"loaded {page.url}")
 
         deadline = time.monotonic() + budget_s
-        state = "none"
-        clicked = False
-        click_reason = ""
-        while time.monotonic() < deadline:
-            if not await challenge_present(page):
-                state = "solved" if clicked else "none"
-                if clicked:
-                    log(f"challenge passed ({click_reason})")
-                break
-            state = "unsolved"
-            emit({"type": "challenge", "state": state})
-            vendor = await captcha_vendor(page)
-            if vendor in ("hCaptcha", "reCAPTCHA"):
-                # An image selection needs a human or a paid solver. Say it once, then stop clicking into the void.
-                click_reason = f"{vendor} image challenge: it cannot be solved headless (use a solved cookie or a proxy)"
-                log(click_reason)
-                await asyncio.sleep(2.0)
-                break
-            clicked_now, click_reason = await click_challenge(page, rng)
-            clicked = clicked or clicked_now
-            log(f"challenge present ({vendor or 'unknown vendor'}); {click_reason}")
-            await asyncio.sleep(rng.uniform(2.5, 4.5))
-
-        if state == "unsolved" and not await challenge_present(page):
-            state = "solved"
-            log("challenge page disappeared after the last click")
-        emit({"type": "challenge", "state": state})
+        state, click_reason = await solve_challenge(page, rng, deadline)
 
         await click_texts(page, click_text)
 
@@ -296,6 +311,135 @@ async def run_attempt(launch: dict, url: str, budget_s: float, settle_ms: int, c
         }
 
 
+# Runs inside the cleared page: same origin, cookies and clearance as the browser session.
+FETCH_JS = """
+async (urls) => {
+  const out = [];
+  for (const u of urls) {
+    try {
+      const r = await fetch(u, { credentials: "include", headers: { accept: "application/json" } });
+      out.push({ url: u, status: r.status, body: (await r.text()).slice(0, 300000), type: r.headers.get("content-type") || "" });
+    } catch (e) {
+      out.push({ url: u, status: 0, body: String(e), type: "" });
+    }
+  }
+  return out;
+}
+"""
+
+
+async def wait_challenge_cleared(page, seconds: float) -> bool:
+    """Give a managed challenge time to pass on its own. True when the challenge page is gone."""
+    end = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < end:
+        if not await challenge_present(page):
+            return True
+        await asyncio.sleep(1.0)
+    return not await challenge_present(page)
+
+
+def looks_like_json(text: str) -> bool:
+    head = (text or "").lstrip()[:1]
+    return head in ("{", "[")
+
+
+async def fetch_json_in_page(page, url: str, rng: random.Random, deadline: float) -> dict:
+    """Ask for one API URL inside the browser.
+
+    A plain in-page `fetch` looks like an XHR to the WAF, so the link endpoint answers it with a challenge. A normal
+    navigation is treated as a page request and can be let through, so navigate first, read the rendered body, and if the
+    endpoint answers with a challenge page, solve that challenge on the spot and ask again. Only then fall back to `fetch`.
+    """
+    short = url.split("?")[0]
+    for attempt in (1, 2):
+        try:
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+            status = response.status if response else 0
+            content_type = (response.headers.get("content-type") if response else "") or ""
+            text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
+            if looks_like_json(text) or (200 <= status < 300 and "json" in content_type.lower()):
+                return {"url": url, "status": status, "body": text[:300000], "type": content_type}
+
+            if await challenge_present(page):
+                # A managed challenge often passes by itself once its JavaScript has run: wait before clicking anything.
+                if await wait_challenge_cleared(page, min(12.0, max(3.0, deadline - time.monotonic()))):
+                    log(f"{short}: the challenge cleared itself; asking again")
+                    if attempt == 1:
+                        continue
+                else:
+                    log(f"{short} answered with a challenge (HTTP {status}); clicking it and retrying")
+                    state, reason = await solve_challenge(page, rng, deadline)
+                    log(f"{short}: challenge {state} ({reason or 'no click needed'})")
+                    if attempt == 1 and state != "unsolved":
+                        continue
+            log(f"navigation to {short} gave HTTP {status} ({content_type or 'no type'}); trying fetch")
+            break
+        except Exception as e:  # noqa: BLE001
+            log(f"navigation to {short} failed: {type(e).__name__}: {e}")
+            break
+
+    try:
+        results = await page.evaluate(FETCH_JS, [url])
+        return results[0]
+    except Exception as e:  # noqa: BLE001
+        return {"url": url, "status": 0, "body": f"{type(e).__name__}: {e}", "type": ""}
+
+
+async def run_api_main(launch: dict, origin_url: str, urls: list[str], timeout_ms: int, attempts: int, rng: random.Random, cookie_header: str = "") -> int:
+    """Source API mode: pass the challenge once, then run the JSON GETs inside that cleared page."""
+    from camoufox.async_api import AsyncCamoufox
+
+    budget_s = max(15.0, (timeout_ms / 1000) / attempts)
+    for n in range(1, attempts + 1):
+        log(f"api attempt {n}/{attempts} ({int(budget_s)} s, fresh context)")
+        try:
+            async with AsyncCamoufox(**launch) as browser:
+                context = await browser.new_context()
+                if cookie_header:
+                    domain = urlparse(origin_url).hostname or ""
+                    cookies = []
+                    for pair in cookie_header.split(";"):
+                        if "=" in pair and domain:
+                            name, value = pair.split("=", 1)
+                            cookies.append({"name": name.strip(), "value": value.strip(), "domain": domain, "path": "/"})
+                    if cookies:
+                        await context.add_cookies(cookies)
+                        log(f"restored {len(cookies)} cookie(s) from the earlier session")
+                page = await context.new_page()
+                await page.goto(origin_url, wait_until="domcontentloaded", timeout=60_000)
+                log(f"api session on {page.url}")
+                state, reason = await solve_challenge(page, rng, time.monotonic() + budget_s)
+                log(f"api session: challenge {state} ({reason or 'no challenge'})")
+                results = []
+                api_deadline = time.monotonic() + budget_s
+                for target in urls:
+                    results.append(await fetch_json_in_page(page, target, rng, api_deadline))
+                cookies = "; ".join(f"{c['name']}={c['value']}" for c in await context.cookies())
+                emit({"type": "cookies", "value": cookies})
+
+                answered = 0
+                for result in results:
+                    emit(
+                        {
+                            "type": "json",
+                            "url": result["url"],
+                            "status": result["status"],
+                            "body": result["body"],
+                            "contentType": result.get("type") or "",
+                        }
+                    )
+                    body = (result["body"] or "").lstrip()
+                    if 200 <= result["status"] < 300 and not body.startswith("<"):
+                        answered += 1
+                log(f"api attempt {n}: {answered}/{len(urls)} JSON answer(s), challenge {state}")
+                if answered == len(urls):
+                    return 0
+        except Exception as e:  # noqa: BLE001
+            log(f"api attempt {n} failed: {type(e).__name__}: {e}")
+    emit({"type": "error", "message": "the source API never returned JSON from a cleared session"})
+    return 1
+
+
 async def main() -> int:
     raw = sys.stdin.read()
     try:
@@ -315,6 +459,7 @@ async def main() -> int:
     locale = job.get("locale") or "en-US"
     humanize = bool(job.get("humanize", True))
     headless = bool(job.get("headless", True))
+    cookie_header = str(job.get("cookies") or "")
     attempts = min(MAX_ATTEMPTS, max(1, int(job.get("attempts") or 3)))
 
     try:
@@ -329,6 +474,10 @@ async def main() -> int:
     if proxy:
         launch["proxy"] = {"server": proxy}
         log("using the configured proxy")
+
+    json_urls = [str(u) for u in (job.get("jsonUrls") or []) if u]
+    if json_urls:
+        return await run_api_main(launch, url, json_urls, timeout_ms, attempts, random.Random(), cookie_header)
 
     # Every attempt needs its own slice of the Node-side budget.
     budget_s = max(20.0, (timeout_ms / 1000) / attempts)
