@@ -78,13 +78,13 @@ describe("the run summary line", () => {
   it("counts rows, resolved, failed, not reached and groups the reasons", () => {
     const rows = [
       { outcome: "resolved" as const, reason: "no clearance · hls · challenge none" },
-      { outcome: "failed" as const, reason: "no clearance · Streamtape blocked the browser with a challenge page that never passed" },
-      { outcome: "failed" as const, reason: "with clearance · Streamtape blocked the browser with a challenge page that never passed" },
+      { outcome: "failed" as const, reason: "no clearance · Streamtape challenge page never passed" },
+      { outcome: "failed" as const, reason: "with clearance · Streamtape challenge page never passed" },
       { outcome: "failed" as const, reason: notReachedReason() },
     ];
     const line = summarizeRows(rows, 6);
     expect(line).toBe(
-      "6 row(s) · 1 resolved · 2 failed · 3 not reached · reasons: Streamtape blocked the browser with a challenge page that never passed (2)",
+      "6 row(s) · 1 resolved · 2 failed · 3 not reached · reasons: Streamtape challenge page never passed (2)",
     );
   });
 

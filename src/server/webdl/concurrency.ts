@@ -46,7 +46,8 @@ const NOT_REACHED = "not reached:";
 export function reasonKey(reason: string): string {
   const text = reason.replace(/^(with|no) clearance · /, "").trim();
   const first = text.split(/ · |\. /)[0].trim().replace(/\.$/, "");
-  return first.length > 80 ? `${first.slice(0, 77)}…` : first;
+  // Keep the whole line on one screen at 1280 px: the page shows it as a single line under the run.
+  return first.length > 60 ? `${first.slice(0, 57)}…` : first;
 }
 
 /** One line: total, resolved, failed, not reached, then each distinct reason with its count. */
@@ -69,5 +70,8 @@ export function summarizeRows(rows: Pick<ServerTry, "outcome" | "reason">[], tot
   return reasons ? `${head} · reasons: ${reasons}` : `${head} · no failure reasons`;
 }
 
-/** The text a row gets when the run stopped before it could start. */
+/** The text a row has while it waits for a free slot. A pending row must not claim the run stopped. */
+export const waitingReason = (): string => "waiting: this row has not started yet";
+
+/** The text a row gets when the run ended before it could start. */
 export const notReachedReason = (): string => `${NOT_REACHED} the run stopped before this row got a browser`;

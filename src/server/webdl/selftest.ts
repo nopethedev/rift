@@ -12,7 +12,7 @@ import { HttpError } from "@/server/api";
 import { adapterForSourceName, findAdapter, mapSourceServers } from "./hosts";
 import { capturePage, type CaptureResult } from "./engine";
 import { clearanceStatus, getClearance } from "./clearance";
-import { notReachedReason, runWithConcurrency, summarizeRows, testConcurrency } from "./concurrency";
+import { notReachedReason, runWithConcurrency, summarizeRows, testConcurrency, waitingReason } from "./concurrency";
 import { primesrcProvider } from "./sources/primesrc";
 import type { SourceServer } from "./sources/types";
 import { WebdlError, type HostAdapter, type ResolvedStream } from "./types";
@@ -174,6 +174,8 @@ function finish(state: RunState, outcome: string, error: string | null): void {
   state.error = error;
   if (state.timer) clearTimeout(state.timer);
   state.timer = null;
+  // Rows that never got a browser become "not reached" only when the run is over.
+  state.servers = state.servers.map((row) => (row.reason.startsWith("waiting:") ? { ...row, reason: notReachedReason() } : row));
   state.summary = summarizeRows(state.servers, state.totalRows);
   // In memory only: the last frame stays for the page, the rest is dropped.
   state.frames = state.frames.slice(-1);
@@ -332,7 +334,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
     name: row.name,
     adapter: adapterOf(row)?.id ?? null,
     outcome: "failed" as const,
-    reason: notReachedReason(),
+    reason: waitingReason(),
     mediaHost: null,
   }));
 
@@ -416,7 +418,9 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   });
   // Stop already finished the run (and killed every browser process group): only refresh the summary, never the steps.
   if (!state.running) {
-    state.summary = summarizeRows(state.servers, state.totalRows);
+    // Rows that never got a browser become "not reached" only when the run is over.
+  state.servers = state.servers.map((row) => (row.reason.startsWith("waiting:") ? { ...row, reason: notReachedReason() } : row));
+  state.summary = summarizeRows(state.servers, state.totalRows);
     return;
   }
   winners.sort((a, b) => a.index - b.index);

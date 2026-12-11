@@ -150,7 +150,6 @@ export default function TestModePage() {
               {run.error && <span className="ml-2 text-red-300">{run.error}</span>}
             </p>
           )}
-          {run && !run.running && run.summary && <p className="mt-1 text-xs text-muted">{run.summary}</p>}
         </Card>
         <Card className="!p-0 overflow-hidden">
           <div className="flex items-center justify-between px-4 py-3">
@@ -167,6 +166,9 @@ export default function TestModePage() {
           <p className="truncate px-4 py-2 text-xs text-muted" title={frame?.url}>{frame?.url ?? "No page open"}</p>
         </Card>
       </div>
+      {run && !run.running && run.summary && (
+        <p className="mt-4 text-xs text-muted">{run.summary}</p>
+      )}
     </>
   );
 }

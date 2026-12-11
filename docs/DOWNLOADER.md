@@ -1010,8 +1010,8 @@ table (the run below used 900 s; `WEB_DL_TIMEOUT_MS=20000` kept each link try sh
 The rows run in parallel: `WEB_DL_TEST_CONCURRENCY` sets how many at once (default 3, hard max 4), and every row keeps its
 own Camoufox process, so no two rows share a browser. The table stays in the source's order. A run that stops (Stop
 button, time limit) kills the browser process group of every running row; the rows that never started say `not reached:
-the run stopped before this row got a browser`. At the end, one line under the outcome gives the totals and each distinct
-failure reason with its row count, for example:
+the run stopped before this row got a browser`. At the end, one line under the two cards gives the totals and each distinct failure reason with its row count, for
+example:
 `21 row(s) · 0 resolved · 13 failed · 8 not reached · reasons: <reason> (13)`.
 
 ### Real result for `tt0241527`, all 21 servers (2026-12-11, parallel rows)
