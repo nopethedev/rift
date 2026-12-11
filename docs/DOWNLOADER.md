@@ -305,6 +305,12 @@ npx tsx scripts/webdl-resolve.ts https://streamtape.com/e/CODE --probe
 
 # 3. Offline check of the same pipeline from a saved capture (no browser)
 WEB_DL_FIXTURE=data/host-capture.json npx tsx scripts/webdl-resolve.ts https://streamtape.com/e/CODE
+
+# 4. The last mile: resolve, download the file, verify the size, probe it, import it
+PATH=/tmp/ff:$PATH npx tsx --conditions=react-server scripts/webdl-download.ts https://streamtape.com/e/CODE --max-mb 40
+
+# 5. The same, without a browser: reuse the saved stream URL + headers
+npx tsx --conditions=react-server scripts/webdl-download.ts --cache data/stream.json
 ```
 
 Step 2 prints the host, the final page, the kind, the stream URL, the header names, the notes, the challenge state, the
@@ -312,11 +318,60 @@ number of media requests, and then the probe line. A host counts as proven only 
 media content type, and a first byte pair like `0x47` (MPEG-TS) or `ftyp` (MP4). Anything else — DDoS-Guard, hCaptcha, a
 403 on every domain, no media request — means **not proven**; copy the exact error into this file.
 
+Step 4 needs `DATABASE_URL`, `DATA_DIR`, `MEDIA_DIR` and FFmpeg (`PATH=/tmp/ff:$PATH` on this box). It prints the resolved URL, one line per HTTP request (`GET <cdn> -> 206 (bytes=…), wrote N byte(s)`), the byte counts, the probe result, the final path, every job status change, and the library row it created. `--max-mb` stops the transfer at that size and deletes the partial file (a protection for small disks).
+
 If the host blocks the cloud IP, set a residential proxy first. It is per host, so the others stay direct:
 
 ```bash
 WEB_DL_PROXY_VOE=http://user:pass@host:port npx tsx scripts/webdl-resolve.ts https://voe.sx/e/CODE --probe
 ```
+
+## End to end
+
+The last mile is `src/server/webdl/transfer.ts`: one HTTP GET with the captured `Referer`, `Origin`, `User-Agent`, `Accept`
+and `Cookie` headers, written to `<downloadDir>/temp/<job>.part`, resumed with `Range: bytes=<have>-` when the connection
+drops (a 200 answer to a ranged request restarts the file from zero instead of appending twice), compared with
+`Content-Length`, probed with ffprobe on the first 1 MiB, then renamed into `<downloadDir>/<title>/<title>.mkv` and imported.
+The job row carries `downloaded`, `size` and `progress` from the real byte count, so the admin UI shows real progress.
+
+**Live run, 2026-12-11, `https://streamtape.com/e/LQYwpG81BwiRGOv`, free disk 26 GB of 32 GB.**
+
+```
+host:      streamtape
+page:      https://streamtape.com/v/LQYwpG81BwiRGOv
+kind:      mp4
+stream:    https://861134107.tapecontent.net/radosgw/LQYwpG81BwiRGOv/<signature>/<name>.mkv.mp4?stream=1
+headers:   {"Referer":…,"Origin":…,"User-Agent":…,"Accept":…,"Cookie":"14 cookie(s)"}
+challenge: none  requests seen: 1  took: 23.3s
+```
+
+Probe of the same URL with a 1 MiB range (a real request, headers replayed):
+
+```
+GET 206 video/mp4 range: bytes 0-1048575/1526089411 len: 1048576
+first hex 000000206674797069736f6d   (MP4 ftyp, brand isom)
+ffprobe on that 1 MiB: "reached eof, corrupted STTS atom" → the transfer falls back to probing the complete file
+```
+
+Capped run (`--max-mb 40`):
+
+```
+status:    downloading 0/0 B (0.0%)
+status:    downloading 41108984/1526089411 B (2.7%)
+error:     The file is larger than the 40 MB cap for this run.
+result:    status=error downloaded=0 size=1526089411
+file:      …/downloads/host-streamtape/host-streamtape.mkv (missing)
+library:   no MediaFile row for that path
+```
+
+The temp directory was empty afterwards and no library row was written: the cap path deletes its partial file.
+
+**The whole file did not finish.** Its `Content-Length` is 1,526,089,411 bytes (1.42 GiB). A run without the cap reached
+120,598,008 bytes in about twelve minutes and then moved at roughly 0.2 MB/s (the first ~40 MB came at ~1 MB/s), so the
+full file needs about two hours from this IP. I stopped that run and deleted the partial file. **The size check, the
+move and the import therefore never ran on a completed file.** They are covered by unit tests (`transfer.test.ts`), not
+by a live download. The one thing the live run did prove: the CDN accepts the captured headers, answers `206` with the
+true total, and the job row reports real bytes while it runs.
 
 ## Rift integration
 
@@ -324,7 +379,9 @@ WEB_DL_PROXY_VOE=http://user:pass@host:port npx tsx scripts/webdl-resolve.ts htt
 - `POST /api/admin/downloads/host` with `{action:"from-id", tmdbId | imdbId, type, season?, episode?, host?}` asks the
   source for the servers of a title and, when `host` is given, resolves that one.
 - `POST /api/admin/downloads/host` with `{action:"resolve", url}` captures and resolves. With
-  `{action:"start", resolutionId | url, name, tmdbId, mediaType, season}` it starts the FFmpeg copy.
+  `{action:"start", resolutionId | url, name, tmdbId, mediaType, season}` it starts the transfer (resumable HTTP for
+  mp4/mpd, FFmpeg for HLS). A resolved stream is cached per page URL for 15 minutes, so a second start on the same page
+  does not open a browser again.
 - `PATCH /api/admin/downloads/[id]` and `DELETE` on the same URL handle `web:` rows in `webdl/manager.ts` (pause, resume,
   import, delete). Torrent rows go to the torrent manager as before.
 - `Download` rows use `infoHash = "web:" + sha1(streamUrl)` (the column is unique and non-null) and
@@ -512,9 +569,10 @@ build succeeds on a runner is **unproven**.
 the same components installed without Docker: Python venv with Camoufox, the GTK/ALSA/NSS libraries in a prefix, and
 `LD_LIBRARY_PATH`; the image does the same thing inside the container.
 
-**Still not proven:** a full download to the end of a file (the probe fetched 16 bytes, not a whole film); the challenge
-click on a real Turnstile; Voe and Dood. To check those, run `npx tsx scripts/webdl-resolve.ts <page> --probe` and then
-start a download from the wizard.
+**Still not proven:** a full download to the end of a file, so the size check, the move and the import have never run on a
+finished file (the Streamtape file is 1.42 GiB and the CDN drops to ~0.2 MB/s after the first ~40 MB); the challenge click
+on a real Turnstile; Voe and Dood. To check those, run
+`npx tsx --conditions=react-server scripts/webdl-download.ts <page> --max-mb 400` on a box with a fast route to the CDN.
 
 ## Stubs and approximations
 
@@ -535,8 +593,9 @@ start a download from the wizard.
   cannot be reused yet — that is also why the source's `/api/v1/l` link step still fails from a flagged IP.
 - The source provider only finds the host page. Everything after that is the existing capture and adapters; if the link
   step fails, `from-id` returns the server list and the error, and the operator can still paste a page URL.
-- HLS is downloaded as one FFmpeg `-c copy` run, not segment by segment. There is no resume of a partial file: pause
-  stops FFmpeg and resume starts again from the beginning.
+- HLS is still downloaded as one FFmpeg `-c copy` run, not segment by segment: no Range resume and no `Content-Length`
+  check on that path (mp4/mpd go through `transfer.ts` and get both). Pause deletes the partial file, so a resume starts
+  from the beginning even for mp4; Range is used inside one job when the connection drops.
 - Only one job runs by default (`WEB_DL_MAX_JOBS=1`). A job holds one browser and one FFmpeg.
 - No test runs a browser. The fixtures are hand-written, not recorded from a live session. The one live run above was
   done by hand with the CLI, and its output is quoted, not stored as a fixture.
