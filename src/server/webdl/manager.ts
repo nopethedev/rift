@@ -201,7 +201,7 @@ export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> 
   }
 
   const link = await primesrcProvider.link(choice.key);
-  const r = await resolveHostUrl(link.link);
+  const r = await resolveHostUrl(link.link, { linkSession: link });
   const id = randomUUID();
   const saved: SavedResolution = { at: Date.now(), stream: r.stream, title: r.capture.title };
   state.resolutions.set(id, saved);

@@ -3,6 +3,7 @@ import { assertPublicUrl, resolveHostUrl } from "./resolve";
 import { WebdlError } from "./types";
 import { LIVE_PLAYLIST, MASTER_PLAYLIST, MEDIA_PLAYLIST, UA, doodFixture, streamtapeFixture, streamtapeLinkOnlyFixture, voeBrokenFixture, voeFixture } from "./fixtures";
 import { forgetDomains } from "./domains";
+import { memoryStore } from "./cache";
 import type { CaptureResult } from "./engine";
 
 function captureOf(f: ReturnType<typeof voeFixture>): CaptureResult {
@@ -71,6 +72,23 @@ describe("resolveHostUrl", () => {
     expect(stream.kind).toBe("mp4");
     expect(stream.url).toContain("tapecontent.test");
     expect(stream.headers.Referer).toBe("https://streamtape.com/v/abc123");
+  });
+
+  it("keeps the source link cookies and UA in the stored replay headers", async () => {
+    const store = memoryStore();
+    const f = streamtapeFixture();
+    const { stream } = await resolveHostUrl("https://streamtape.com/e/abc123", {
+      capture: async () => captureOf(f),
+      fetchImpl: fakeFetch(),
+      store,
+      linkSession: { cookies: "cf_clearance=xyz", userAgent: "UA-from-the-link-page" },
+    });
+    expect(stream.headers.Cookie).toContain("PHPSESSID=fixture");
+    expect(stream.headers.Cookie).toContain("cf_clearance=xyz");
+    const row = (await store.list()).find((r) => r.key.startsWith("link:"));
+    expect(row).toBeTruthy();
+    const stored = JSON.parse(row!.value) as { stream: { headers: Record<string, string> } };
+    expect(stored.stream.headers.Cookie).toContain("cf_clearance=xyz");
   });
 
   it("explains a capture with no stream and an unsolved challenge", async () => {

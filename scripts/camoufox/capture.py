@@ -48,6 +48,9 @@ CHALLENGE_SELECTORS = [
     # DDoS-Guard (Voe uses it, with hCaptcha)
     ".h-captcha",
     "iframe[src*='hcaptcha.com']",
+    # Cloudflare's own challenge page renders Turnstile explicitly into a div; the iframe inside it comes later.
+    "[id^='cf-chl-widget-']",
+    "input[name='cf-turnstile-response']",
     "[class*='ddos-guard' i]",
 ]
 CHALLENGE_TEXT = ["verify you are human", "checking your browser", "just a moment", "attention required", "ddos-guard"]
@@ -353,6 +356,50 @@ async def click_challenge(page, rng: random.Random) -> tuple[bool, str]:
         except Exception as e:  # noqa: BLE001 - a missing element is normal
             return False, f"turnstile frame present but the click failed: {type(e).__name__}: {e}"
 
+    # Cloudflare's challenge page mounts Turnstile into `#cf-chl-widget-…`: the checkbox sits at its left edge.
+    try:
+        widget = page.locator("[id^='cf-chl-widget-']").first
+        if await widget.count() > 0 and await widget.is_visible():
+            bounds = await widget.bounding_box()
+            if bounds and bounds["width"] > 60:
+                await move_to(page, bounds["x"] + 30, bounds["y"] + bounds["height"] / 2, rng)
+                await human_idle(page, rng)
+                await page.mouse.down()
+                await asyncio.sleep(rng.uniform(0.07, 0.18))
+                await page.mouse.up()
+                return True, "clicked the checkbox inside the Turnstile widget"
+    except Exception:
+        pass
+
+    # Other Cloudflare pages draw the checkbox inline, with no iframe: click left of its label.
+    for click in ("input[type='checkbox']",):
+        try:
+            box = page.locator(click).first
+            if await box.count() > 0 and await box.is_visible():
+                bounds = await box.bounding_box()
+                if bounds:
+                    await move_to(page, bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2, rng)
+                    await human_idle(page, rng)
+                    await page.mouse.down()
+                    await asyncio.sleep(rng.uniform(0.06, 0.16))
+                    await page.mouse.up()
+                    return True, "clicked the inline Turnstile checkbox"
+        except Exception:
+            pass
+    try:
+        label = page.get_by_text("Verify you are human", exact=False).first
+        if await label.count() > 0 and await label.is_visible():
+            bounds = await label.bounding_box()
+            if bounds:
+                await move_to(page, bounds["x"] - 26, bounds["y"] + bounds["height"] / 2, rng)
+                await human_idle(page, rng)
+                await page.mouse.down()
+                await asyncio.sleep(rng.uniform(0.06, 0.16))
+                await page.mouse.up()
+                return True, "clicked left of the inline Turnstile label"
+    except Exception:
+        pass
+
     # No frame: click the centre of the challenge stage, where the widget usually is.
     try:
         stage = page.locator("#challenge-stage, #cf-challenge-running").first
@@ -515,6 +562,10 @@ async def watch_page(
     except Exception:
         user_agent = ""
 
+    try:
+        body_text = (await page.evaluate("() => document.body ? document.body.innerText : ''"))[:MAX_BODY]
+    except Exception:
+        body_text = ""
     media = len(requests)
     if media:
         reason = f"{media} media request(s), challenge {state}"
@@ -533,6 +584,8 @@ async def watch_page(
         "cookies": cookies,
         "reason": reason,
         "media": media,
+        "bodyText": body_text,
+        "challengeClicked": reason.startswith("clicked"),
     }
 
 
@@ -832,6 +885,8 @@ async def main() -> int:
             "html": best["html"],
             "challenge": best["challenge"],
             "userAgent": best["userAgent"],
+            "bodyText": best.get("bodyText", ""),
+            "challengeClicked": best.get("challengeClicked", False),
         }
     )
     log(f"captured {best['media']} media request(s) in {((time.monotonic() - start)):.1f} s; {'; '.join(reasons)}")

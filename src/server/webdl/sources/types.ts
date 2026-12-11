@@ -28,12 +28,29 @@ export interface SourceServer {
   fileSize?: string | null;
 }
 
+/** The answer of a source API call made from inside the browser page. */
+export interface PageJson {
+  status: number;
+  body: string;
+  /** Browser session cookies and UA, so the next request can reuse the clearance. */
+  cookies?: string;
+  userAgent?: string;
+  challengeClicked?: boolean;
+  strategy?: string;
+}
+
+/** One JSON call through the browser page (the link endpoint is behind Cloudflare). */
+export type PageJsonFetch = (url: string) => Promise<PageJson>;
+
 export interface SourceLink {
   /** The host page, e.g. `https://voe.sx/e/t3isw0ddjm9v`. */
   link: string;
   /** Host the source reports, e.g. `voe.sx`. */
   host?: string | null;
   hostId?: number | null;
+  /** Cookies and UA of the browser page that answered (the host checks them on the media request). */
+  cookies?: string;
+  userAgent?: string;
 }
 
 export interface JsonResponse {
@@ -51,7 +68,7 @@ export interface SourceProvider {
   /** Base URL from `WEB_DL_SOURCE_URL` (read at call time, never baked in). */
   baseUrl(): string;
   lookup(query: SourceQuery, opts?: { fetchJson?: JsonFetch; store?: import("../cache").CacheStore }): Promise<SourceServer[]>;
-  link(key: string, opts?: { fetchJson?: JsonFetch }): Promise<SourceLink>;
+  link(key: string, opts?: { fetchJson?: JsonFetch; page?: PageJsonFetch }): Promise<SourceLink>;
 }
 
 /**

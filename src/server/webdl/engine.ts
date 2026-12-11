@@ -61,6 +61,10 @@ export interface CaptureResult {
   userAgent: string;
   cookies: string;
   challenge: "none" | "solved" | "unsolved" | "unknown";
+  /** Was a Turnstile / hCaptcha checkbox clicked, and did the page move on? */
+  challengeClicked?: boolean;
+  /** `document.body.innerText` (a JSON endpoint navigated to directly puts its answer here). */
+  bodyText?: string;
   log: string[];
   /** API mode only: the bodies of the requested URLs. */
   json: CapturedJson[];
@@ -132,6 +136,8 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
   let userAgent = "";
   let cookies = "";
   let challenge: CaptureResult["challenge"] = "unknown";
+  let challengeClicked = false;
+  let bodyText = "";
   let nopecha: CaptureResult["nopecha"];
   let stderr = "";
   let failure: string | null = null;
@@ -209,6 +215,8 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
             finalUrl = String(ev.finalUrl ?? finalUrl);
             userAgent = String(ev.userAgent ?? "");
             challenge = (ev.challenge as CaptureResult["challenge"]) ?? challenge;
+            challengeClicked = Boolean(ev.challengeClicked);
+            bodyText = String(ev.bodyText ?? "");
             break;
           case "cookies":
             cookies = String(ev.value ?? "");
@@ -264,7 +272,7 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
     throw new WebdlError(`No page content came back (${failure ?? "empty capture"}).`, 502, "empty-capture");
   }
 
-  return { finalUrl, title, html, requests, userAgent, cookies, challenge, log, json, nopecha };
+  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, bodyText, log, json, nopecha };
 }
 
 /** Read a saved capture (same shape capture.py emits) instead of driving a browser. Used by the CLI and live debugging. */
@@ -278,6 +286,8 @@ async function readFixture(file: string): Promise<CaptureResult> {
     userAgent: raw.userAgent ?? "",
     cookies: raw.cookies ?? "",
     challenge: raw.challenge ?? "unknown",
+    challengeClicked: raw.challengeClicked,
+    bodyText: raw.bodyText,
     log: raw.log ?? [`fixture: ${file}`],
     json: raw.json ?? [],
   };

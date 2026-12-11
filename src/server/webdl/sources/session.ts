@@ -13,7 +13,7 @@
 import { capturePage, type CaptureResult } from "../engine";
 import { WebdlError } from "../types";
 import { fetchWithClearance, persistSourceFailure } from "./http";
-import { isChallengeBody, type JsonResponse } from "./types";
+import { isChallengeBody, type JsonResponse, type PageJson } from "./types";
 
 export type StrategyName = "same-context" | "clearance-http" | "navigate" | "cached-clearance";
 
@@ -72,6 +72,37 @@ const remember = (origin: string, capture: CaptureResult): void => {
     at: Date.now(),
   });
 };
+
+/**
+ * A source API call that must happen inside a real page: open the URL itself (that is where Cloudflare asks for the
+ * checkbox), clear the challenge, then read the answer from the document or ask for it again inside the page.
+ * Cookies and UA come back so the caller can reuse them.
+ */
+export async function fetchJsonFromPage(
+  url: string,
+  deps: { capture?: SessionDeps["capture"]; timeoutMs?: number } = {},
+): Promise<PageJson> {
+  const timeoutMs = deps.timeoutMs ?? (Number(process.env.WEB_DL_TIMEOUT_MS) || 90_000);
+  const capture = deps.capture ?? defaultCapture;
+  const origin = new URL(url).origin;
+  const cap = await capture({ url, origin, strategies: ["same-context", "navigate"], timeoutMs });
+  const text = (cap.bodyText ?? "").trim();
+  // Navigating straight to the endpoint puts the JSON in the document itself.
+  if ((text.startsWith("{") || text.startsWith("[")) && !isChallengeBody(text, 200)) {
+    return { status: 200, body: text, cookies: cap.cookies, userAgent: cap.userAgent, challengeClicked: cap.challengeClicked, strategy: "page" };
+  }
+  // Otherwise the in-page fetch (same context, credentials included) is the answer.
+  const hit = cap.json[0];
+  if (hit && hit.status >= 200 && hit.status < 300 && !isChallengeBody(hit.body, hit.status)) {
+    return { status: hit.status, body: hit.body, cookies: cap.cookies, userAgent: cap.userAgent, challengeClicked: cap.challengeClicked, strategy: "page-fetch" };
+  }
+  const click = cap.challengeClicked ? "the checkbox was clicked once and the page did not move on" : "no checkbox could be clicked";
+  throw new WebdlError(
+    `The source's link page stayed behind a Cloudflare challenge for ${Math.round(timeoutMs / 1000)} s (${click}).`,
+    502,
+    "source-challenge",
+  );
+}
 
 export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = {}): Promise<SourceJson> {
   const d: SessionDeps = { capture: defaultCapture, http: fetchWithClearance, persist: persistSourceFailure, ...deps };

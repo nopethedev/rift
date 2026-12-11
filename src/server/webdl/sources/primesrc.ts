@@ -11,7 +11,7 @@
  * these two JSON endpoints.
  */
 import { WebdlError } from "../types";
-import { fetchSourceJson } from "./session";
+import { fetchJsonFromPage, fetchSourceJson } from "./session";
 import { cachedLookup, defaultStore, keys } from "../cache";
 import { parseProviderJson, type JsonFetch, type SourceProvider, type SourceQuery, type SourceLink, type SourceServer } from "./types";
 
@@ -89,8 +89,13 @@ export const primesrcProvider: SourceProvider = {
   },
 
   async link(key, opts = {}) {
-    const fetchJson = opts.fetchJson ?? fetchSourceJson;
-    const res = await fetchJson(primesrcLinkUrl(key));
+    const url = primesrcLinkUrl(key);
+    // The browser page is the default: this endpoint answers a Node request with a Cloudflare 403.
+    const res: { status: number; body: string; cookies?: string; userAgent?: string } = opts.page
+      ? await opts.page(url)
+      : opts.fetchJson
+        ? await opts.fetchJson(url)
+        : await fetchJsonFromPage(url);
     const data = parseProviderJson<{ link?: unknown; host?: unknown; host_id?: unknown }>(res, "source link");
     const link = text(data.link);
     if (!link || !/^https?:\/\//i.test(link)) {
@@ -100,6 +105,8 @@ export const primesrcProvider: SourceProvider = {
       link,
       host: text(data.host),
       hostId: typeof data.host_id === "number" ? data.host_id : null,
+      cookies: res.cookies,
+      userAgent: res.userAgent,
     } satisfies SourceLink;
   },
 };

@@ -26,6 +26,8 @@ export interface ResolveOptions {
   capture?: (pageUrl: string, adapter: HostAdapter) => Promise<CaptureResult>;
   /** Tests pass a memory store; production uses the WebCache table. */
   store?: CacheStore;
+  /** Cookies and UA of the browser page that answered the source link call; they join the stored headers. */
+  linkSession?: { cookies?: string; userAgent?: string };
 }
 
 export interface ResolveResult {
@@ -132,6 +134,12 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
   }
 
   stream.notes.unshift(...domainNotes);
+  // The host checks the session that asked for the link: its cookies and UA go into the replay headers.
+  if (opts.linkSession) {
+    const { cookies, userAgent } = opts.linkSession;
+    if (cookies) stream.headers.Cookie = [stream.headers.Cookie, cookies].filter(Boolean).join("; ");
+    if (userAgent && !stream.headers["User-Agent"]) stream.headers["User-Agent"] = userAgent;
+  }
   assertPublicUrl(stream.url);
   if (stream.kind === "hls" && stream.masterUrl) await expandHls(stream, opts.fetchImpl);
   if (stream.kind === "hls" && stream.durationSec === undefined) await readMediaPlaylist(stream, stream.url, opts.fetchImpl);
