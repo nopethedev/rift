@@ -940,6 +940,62 @@ torrent step of the Play call always fails first and the web page is the fallbac
 library file (same `Player`, direct play) because no torrent can be started here. The 20 s idle limit is a test value, not
 the 10 min default.
 
+## The source link call goes through the browser page
+
+`GET {base}/l?key=KEY` answers a Node request with a Cloudflare `403` and `<title>Just a moment...</title>`. It is now
+asked from inside a real page (`fetchJsonFromPage` in `sources/session.ts`):
+
+1. open the link URL itself in Camoufox — that page is where Cloudflare puts the "Verify you are human" checkbox —
+   and let the existing challenge helper click it once;
+2. read the JSON from the document when the page navigated to the endpoint, otherwise ask again with
+   `fetch(url, { credentials: "include" })` inside that page;
+3. fail with one sentence (`The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be
+   clicked).`) when it does not clear, so a server can be skipped and the next one tried, never hang;
+4. return the page's cookies and `User-Agent`. They join the stored media headers (`resolveHostUrl` gets
+   `linkSession`), because the host checks the session that asked for the link;
+5. the resolved host link is cached as before: 5 minutes, keyed by the host page URL, and a cached link that answers
+   `401/403/404/410` is deleted and resolved again.
+
+The test mode tried every server of the source in order and keeps one row per server (name, adapter, outcome, reason,
+media host) in the same table style as the panel. `WEB_DL_TEST_TIMEOUT_MS` raises the 3 minute run limit for that full
+table (the run below used 900 s; `WEB_DL_TIMEOUT_MS=20000` kept each link try short).
+
+### Real result for `tt0241527`, all 21 servers (2026-12-11)
+
+**None resolved.** 10 servers have no host adapter. 11 have one, and every one of them failed at the source's link call
+with the same sentence: `The source's link page stayed behind a Cloudflare challenge for 20 s (no checkbox could be
+clicked).` Screenshot: `perf/webdl-ui/35-test-mode-servers-table.png`.
+
+| # | Server | Adapter | Outcome | Reason |
+| --- | --- | --- | --- | --- |
+| 1 | PrimeVid A | — | failed | no host adapter |
+| 2 | PrimeVid B | — | failed | no host adapter |
+| 3 | Filemoon | vidhide | failed | link page stayed behind Cloudflare (20 s) |
+| 4 | Filemoon | vidhide | failed | link page stayed behind Cloudflare (20 s) |
+| 5 | Filemoon | vidhide | failed | link page stayed behind Cloudflare (20 s) |
+| 6 | Filemoon | vidhide | failed | link page stayed behind Cloudflare (20 s) |
+| 7 | Voe | voe | failed | link page stayed behind Cloudflare (20 s) |
+| 8 | Luluvdoo | — | failed | no host adapter |
+| 9 | Luluvdoo | — | failed | no host adapter |
+| 10 | Dood | dood | failed | link page stayed behind Cloudflare (20 s) |
+| 11 | Dood | dood | failed | link page stayed behind Cloudflare (20 s) |
+| 12 | Dood | dood | failed | link page stayed behind Cloudflare (20 s) |
+| 13 | Streamtape | streamtape | failed | link page stayed behind Cloudflare (20 s) |
+| 14 | Streamtape | streamtape | failed | link page stayed behind Cloudflare (20 s) |
+| 15 | Streamtape | streamtape | failed | link page stayed behind Cloudflare (20 s) |
+| 16 | Vidmoly | — | failed | no host adapter |
+| 17 | Vidmoly | — | failed | no host adapter |
+| 18 | Vinovo | — | failed | no host adapter |
+| 19 | Vinovo | — | failed | no host adapter |
+| 20 | Vidara | — | failed | no host adapter |
+| 21 | Streamplay | — | failed | no host adapter |
+
+The source lookup itself worked (21 servers, `cache hit`). What failed is Cloudflare's Turnstile widget on
+`/api/v1/l`: in this headless Camoufox it draws the "Verify you are human" checkbox but its iframe never appears in the
+DOM, so `input[type=checkbox]`, the label lookup and the `#cf-chl-widget-…` click all find nothing to click, and the
+page stays on `Just a moment...` for the whole run. A real desktop browser passes it; a residential proxy
+(`WEB_DL_PROXY`) or a solved `cf_clearance` cookie is the way past it from a datacenter IP.
+
 ## Admin → Test mode: watch the browser work
 
 `/admin/test` (in the admin nav) runs the real pipeline once and shows every step: the source lookup for the id, the
