@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { downloadFile, resolveConnections } from "./transfer";
+import { stateFileFor, writeState } from "./resume";
 
 const MB = 1024 * 1024;
 let dir = "";
@@ -46,6 +47,8 @@ function wholeBody(buf: Buffer, status = 200, headers: Record<string, string> = 
 
 type MockFetch = typeof fetch & { mock: { calls: [string, RequestInit?][] } };
 const mockFetch = (fn: (url: string, init?: RequestInit) => Promise<Response>): MockFetch => vi.fn(fn) as unknown as MockFetch;
+
+const segmentFor = (temp: string, index: number) => `${temp}.part.${index}`;
 
 const exists = async (file: string) => {
   try {
@@ -337,5 +340,91 @@ describe("downloadFile, parallel segments", () => {
     });
     expect(result.connections).toBe(16);
     expect(result.bytes).toBe(64);
+  });
+});
+
+describe("downloadFile, restart from saved state", () => {
+  it("continues each segment from its recorded offset instead of starting over", async () => {
+    const full = Buffer.from(Array.from({ length: 40 }, (_, i) => i + 10));
+    const { fetchImpl, calls } = rangedServer(full);
+    const temp = path.join(dir, "job.part");
+    // 5 of each segment's 10 bytes are already on disk (written by the run before the restart).
+    for (let i = 0; i < 4; i++) {
+      const start = i * 10;
+      await writeFile(segmentFor(temp, i), full.subarray(start, start + 5));
+    }
+    const state = {
+      version: 1 as const,
+      jobId: "job",
+      pageUrl: "https://streamtape.com/v/x",
+      url: "https://cdn.test/v.mp4",
+      total: 40,
+      connections: 4,
+      segments: [5, 5, 5, 5],
+      temp,
+      final: path.join(dir, "job.mkv"),
+      headers: { Cookie: "[redacted]" },
+      status: "running" as const,
+      createdAt: new Date(0).toISOString(),
+      updatedAt: new Date(0).toISOString(),
+    };
+    await writeState(stateFileFor(temp), state);
+
+    const result = await downloadFile({
+      url: "https://cdn.test/v.mp4",
+      headers: {},
+      temp,
+      final: path.join(dir, "job.mkv"),
+      probe: false,
+      connections: 4,
+      resume: state,
+      fetchImpl,
+    });
+
+    expect(calls.map((c) => c.range)).toEqual(expect.arrayContaining(["bytes=5-9", "bytes=15-19", "bytes=25-29", "bytes=35-39"]));
+    expect(calls.some((c) => c.range === "bytes=0-9")).toBe(false);
+    expect(result.bytes).toBe(40);
+    expect((await readFile(path.join(dir, "job.mkv"))).equals(full)).toBe(true);
+    expect(await exists(stateFileFor(temp))).toBe(false);
+  });
+
+  it("starts the file again when the server total shrank", async () => {
+    const small = bytes(30, 4);
+    const { fetchImpl, calls } = rangedServer(small);
+    const temp = path.join(dir, "changed.part");
+    await writeFile(segmentFor(temp, 0), bytes(10, 1));
+    const state = {
+      version: 1 as const,
+      jobId: "changed",
+      url: "https://cdn.test/v.mp4",
+      total: 40,
+      connections: 4,
+      segments: [10, 0, 0, 0],
+      temp,
+      final: path.join(dir, "changed.mkv"),
+      headers: {},
+      status: "running" as const,
+      createdAt: new Date(0).toISOString(),
+      updatedAt: new Date(0).toISOString(),
+    };
+    await writeState(stateFileFor(temp), state);
+
+    const result = await downloadFile({
+      url: "https://cdn.test/v.mp4",
+      headers: {},
+      temp,
+      final: path.join(dir, "changed.mkv"),
+      probe: false,
+      connections: 4,
+      resume: state,
+      fetchImpl,
+    });
+
+    expect(result.notes.join(" ")).toMatch(/total changed .* restarting from zero/);
+    expect(result.connections).toBe(1);
+    expect(calls.some((c) => c.range && c.range !== "bytes=0-0")).toBe(false);
+    expect(result.bytes).toBe(30);
+    expect((await readFile(path.join(dir, "changed.mkv"))).equals(small)).toBe(true);
+    expect(await exists(stateFileFor(temp))).toBe(false);
   });
 });

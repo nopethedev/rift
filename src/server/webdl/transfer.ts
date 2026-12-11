@@ -15,6 +15,7 @@ import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, open, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { probeFile } from "@shared/probe";
+import { redactedHeaders, removeState, stateFileFor, writeState, type TransferState } from "./resume";
 import { WebdlError } from "./types";
 
 export interface TransferRequest {
@@ -63,6 +64,12 @@ export interface TransferOptions {
   onProgress?: (state: { bytes: number; total: number | null }) => void;
   /** ffprobe the first bytes (default true). Tests turn it off: no ffprobe there. */
   probe?: boolean;
+  /** Page the stream came from; kept in the state file so a restart can get fresh cookies. */
+  pageUrl?: string;
+  /** Where the durable state goes. Default: `<job>.state.json` beside the temp file. */
+  statePath?: string;
+  /** State from an earlier run: continue its segments instead of starting the file again. */
+  resume?: TransferState;
 }
 
 const HEAD_BYTES = 1 << 20;
@@ -187,6 +194,19 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
   let total: number | null = null;
   let lastError: unknown = null;
   let connections = 1;
+  const stateFile = opts.statePath ?? stateFileFor(opts.temp);
+  const jobId = path.basename(opts.temp).replace(/\.part$/, "");
+  let state: TransferState | null = null;
+  let lastStateAt = 0;
+  let written: number[] = [];
+  const saveState = async (status?: TransferState["status"], force = false) => {
+    if (!state) return;
+    if (!force && Date.now() - lastStateAt < 1_000) return;
+    lastStateAt = Date.now();
+    if (written.length) state.segments = [...written];
+    if (status) state.status = status;
+    await writeState(stateFile, state).catch(() => {});
+  };
 
   try {
     // Parallel path: ask for one byte to learn the real total from Content-Range, then split it.
@@ -211,11 +231,37 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
       }
     }
 
+    // A finished job's state is no use; a recorded total that the server no longer matches means the file changed.
+    if (opts.resume && total !== null && opts.resume.total !== total) {
+      notes.push(`the server total changed (${opts.resume.total} -> ${total}): restarting from zero`);
+      console.log(`[webdl] ${jobId}: the server total changed (${opts.resume.total} -> ${total}): restarting from zero`);
+      await removeTemp(opts.temp, Math.max(wanted, opts.resume.connections));
+      have = 0;
+      connections = 1;
+    }
+
     if (connections > 1 && total !== null) {
       const size = total;
       const count = connections;
       const chunk = Math.ceil(size / count);
-      const written = new Array<number>(count).fill(0);
+      written = [];
+      for (let i = 0; i < count; i++) written.push(await sizeOf(segmentFile(opts.temp, i)));
+      state = {
+        version: 1,
+        jobId,
+        pageUrl: opts.pageUrl,
+        url: opts.url,
+        total: size,
+        connections: count,
+        segments: [...written],
+        temp: opts.temp,
+        final: opts.final,
+        headers: redactedHeaders(opts.headers),
+        status: "running",
+        createdAt: opts.resume?.createdAt ?? new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      await saveState("running", true);
       let polled = 0;
       const report = () => opts.onProgress?.({ bytes: written.reduce((a, b) => a + b, 0), total: size });
       const timer = setInterval(report, PROGRESS_MS);
@@ -226,12 +272,22 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
           Array.from({ length: count }, (_, index) => {
             const start = index * chunk;
             const end = Math.min(size - 1, start + chunk - 1);
-            return runSegment({ ...opts, doFetch, retries, index, start, end, size, requests, written, signal: controller.signal }).catch(
-              (e) => {
-                controller.abort();
-                throw e;
-              },
-            );
+            return runSegment({
+              ...opts,
+              doFetch,
+              retries,
+              index,
+              start,
+              end,
+              size,
+              requests,
+              written,
+              signal: controller.signal,
+              onBytes: () => void saveState(),
+            }).catch((e) => {
+              controller.abort();
+              throw e;
+            });
           }),
         );
       } finally {
@@ -239,6 +295,7 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
       }
       polled = written.reduce((a, b) => a + b, 0);
       opts.onProgress?.({ bytes: polled, total: size });
+      await saveState("running", true);
       have = await mergeSegments(opts.temp, count);
       if (have !== size) {
         throw new WebdlError(`The merged file has ${have} of ${size} byte(s).`, 502, "download-size");
@@ -305,6 +362,25 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
           have = await sizeOf(opts.temp);
         }
         lastError = streamError;
+        written = [have];
+        if (!state && total !== null && have > 0) {
+          state = {
+            version: 1,
+            jobId,
+            pageUrl: opts.pageUrl,
+            url: opts.url,
+            total,
+            connections: 1,
+            segments: [have],
+            temp: opts.temp,
+            final: opts.final,
+            headers: redactedHeaders(opts.headers),
+            status: "running",
+            createdAt: opts.resume?.createdAt ?? new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+          await saveState("running", true);
+        }
         entry.wrote = have - before;
         opts.onProgress?.({ bytes: have, total });
         if (!lastError && total !== null && have >= total) break;
@@ -337,9 +413,13 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
     }
     await rm(opts.final, { force: true });
     await rename(opts.temp, opts.final);
+    await removeState(stateFile);
     return { bytes: have, total, requests, probe, connections, notes };
   } catch (e) {
-    await removeTemp(opts.temp, connections);
+    const wasCancelled = cancelled() || (e instanceof WebdlError && e.code === "cancelled");
+    if (wasCancelled && state) await saveState("cancelled", true);
+    await removeTemp(opts.temp, Math.max(connections, 8));
+    if (!wasCancelled) await removeState(stateFile);
     if (isRangeIgnored(e) && !opts.signal?.aborted) {
       // The ranged probe said 206 but a segment got 200: start again with one connection.
       console.log("[webdl] a segment got 200 instead of 206: falling back to one connection");
@@ -368,17 +448,19 @@ interface SegmentInput extends TransferOptions {
   requests: TransferRequest[];
   written: number[];
   signal: AbortSignal;
+  onBytes?: () => void;
 }
 
 /** One ranged segment. Its own retries ask from its own offset, so a drop never restarts the whole file. */
 async function runSegment(input: SegmentInput): Promise<void> {
   const file = segmentFile(input.temp, input.index);
   let have = await sizeOf(file);
+  input.written[input.index] = have;
   let lastError: unknown = null;
   for (let attempt = 1; attempt <= input.retries + 1; attempt++) {
     if (input.signal.aborted) throw new WebdlError("The download was cancelled.", 499, "cancelled");
     const from = input.start + have;
-    if (from > input.end) break;
+    if (from > input.end) return; // this segment was already complete before the restart
     let res: Response;
     try {
       res = await input.doFetch(input.url, {
@@ -415,6 +497,7 @@ async function runSegment(input: SegmentInput): Promise<void> {
           if (input.signal.aborted) throw new WebdlError("The download was cancelled.", 499, "cancelled");
           have += value.byteLength;
           input.written[input.index] += value.byteLength;
+          input.onBytes?.();
           checkLimit(input.written.reduce((a, b) => a + b, 0), input.limitBytes);
           if (!out.write(value)) await once(out, "drain");
         }
@@ -432,10 +515,12 @@ async function runSegment(input: SegmentInput): Promise<void> {
     }
     entry.wrote = have - before;
     lastError = streamError;
+    input.written[input.index] = have;
     if (!streamError && have >= input.end - input.start + 1) return;
     if (attempt > input.retries) break;
     await sleep(SLEEP_MS * attempt);
   }
+  if (have >= input.end - input.start + 1) return;
   throw new WebdlError(
     `Segment ${input.index} stopped at ${have} of ${input.end - input.start + 1} byte(s): ` +
       `${lastError instanceof Error ? lastError.message : "the connection stayed closed"}.`,

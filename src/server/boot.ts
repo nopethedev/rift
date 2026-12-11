@@ -19,6 +19,9 @@ export async function bootServices() {
     startMusicWatcher();
     const { resumeAiSubtitles } = await import("./subtitle-ai");
     await resumeAiSubtitles().catch(() => {});
+    // Host downloads that were mid-flight when the process stopped continue from their segment files.
+    const { resumeHostDownloads } = await import("./webdl/manager");
+    await resumeHostDownloads().catch((e) => console.error("[webdl] resume scan failed:", e));
     console.log("[rift] background services started");
   } catch (e) {
     g.__riftBooted = false;

@@ -19,6 +19,8 @@ import { safePathSegment } from "@/server/torrents/metainfo";
 import { importDownload } from "@/server/library/importer";
 import { getMovie, getTv } from "@/server/tmdb";
 import { ffmpegHeaderBlock } from "./media";
+import { titleFromTmdb, type TmdbTitleData } from "./titles";
+import { listUnfinished, removeState, stateFileFor, type TransferState } from "./resume";
 import { resolveHostUrl, type ResolveResult } from "./resolve";
 import { adapterForSourceName, mapSourceServers, type SourceServerView } from "./hosts";
 import { downloadFile } from "./transfer";
@@ -210,20 +212,10 @@ async function titleFor(input: StartHostInput, stream: ResolvedStream, pageTitle
     try {
       const type = input.mediaType ?? "movie";
       const data = type === "tv" ? await getTv(input.tmdbId) : await getMovie(input.tmdbId);
-      const title: string = data.title ?? data.name ?? "";
-      const date: string = data.release_date ?? data.first_air_date ?? "";
-      const year = Number(date.slice(0, 4)) || undefined;
-      if (title) {
-        const base =
-          type === "tv" && input.season !== undefined && input.season !== null
-            ? `${title} - S${String(input.season).padStart(2, "0")}E${String(input.episode ?? 1).padStart(2, "0")}`
-            : year
-              ? `${title} (${year})`
-              : title;
-        return { base, year: type === "movie" ? year : undefined };
-      }
+      const named = titleFromTmdb(data as TmdbTitleData, type, input.season ?? undefined, input.episode ?? undefined);
+      if (named) return named;
     } catch (e) {
-      console.warn(`[webdl] TMDb lookup for ${input.tmdbId} failed, using the page title: ${errMsg(e)}`);
+      console.warn(`[webdl] TMDb lookup for ${input.tmdbId} failed, using the title text: ${errMsg(e)}`);
     }
   }
   const name = input.name?.trim() || pageTitle?.trim() || `host-${stream.host}`;
@@ -303,6 +295,7 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
 
   const temp = tempFileFor(s.downloadDir, row.id);
   await rm(temp, { force: true }).catch(() => {});
+  await removeState(stateFileFor(temp));
   // mp4/mpd: one HTTP file, resumable and verified. HLS: the old FFmpeg copy (segment by segment is not built yet).
   if (stream.kind === "hls") runFfmpegJob({ id: row.id, stream, temp, final, name: baseName });
   else runTransfer({ id: row.id, stream, temp, final, name: baseName, limitBytes: input.limitBytes });
@@ -316,6 +309,8 @@ interface TransferJobInput {
   final: string;
   name: string;
   limitBytes?: number;
+  /** State from a run before the restart: segments continue from their files. */
+  resume?: TransferState;
 }
 
 function runTransfer(input: TransferJobInput): void {
@@ -336,6 +331,8 @@ function runTransfer(input: TransferJobInput): void {
         headers: stream.headers,
         temp,
         final,
+        pageUrl: stream.pageUrl,
+        resume: input.resume,
         signal: abort.signal,
         limitBytes: input.limitBytes,
         onProgress: ({ bytes, total }) => {
@@ -517,6 +514,39 @@ export async function cancelHostDownload(id: string, opts: { deleteFiles: boolea
     await db.mediaFile.updateMany({ where: { path: row.savePath }, data: { status: "missing" } }).catch(() => {});
   }
   await db.download.delete({ where: { id } }).catch(() => {});
+}
+
+/**
+ * Startup: pick up every host download that was in flight when the process stopped. Each one keeps its segment files and
+ * continues from their sizes; only the cookies are fetched again (the state file holds header names, not cookie values).
+ */
+export async function resumeHostDownloads(): Promise<string[]> {
+  const s = await getSettings();
+  const tempDir = tempDirFor(s.downloadDir);
+  const states = await listUnfinished(tempDir);
+  const resumed: string[] = [];
+  for (const st of states) {
+    const row = await db.download.findUnique({ where: { id: st.jobId } }).catch(() => null);
+    if (!row) {
+      await removeState(stateFileFor(st.temp));
+      continue;
+    }
+    if (state.jobs.has(st.jobId) || state.jobs.size >= maxJobs()) continue;
+    const pageUrl = st.pageUrl ?? (row.magnet?.startsWith(PAGE_PREFIX) ? row.magnet.slice(PAGE_PREFIX.length) : undefined);
+    try {
+      const stream = (pageUrl ? cachedStream(pageUrl) : undefined) ?? (pageUrl ? (await resolveHostUrl(pageUrl)).stream : undefined);
+      if (!stream || stream.live || stream.kind === "hls") continue;
+      await db.download.update({ where: { id: row.id }, data: { status: "downloading", error: null } });
+      console.log(`[webdl] resuming ${row.name} (${st.jobId}) from ${st.segments.reduce((a, b) => a + b, 0)} byte(s)`);
+      runTransfer({ id: row.id, stream, temp: st.temp, final: row.savePath, name: row.name, resume: st });
+      resumed.push(row.id);
+    } catch (e) {
+      await db.download.update({ where: { id: row.id }, data: { status: "error", error: `resume failed: ${errMsg(e)}` } }).catch(() => {});
+      await removeState(stateFileFor(st.temp));
+      console.error(`[webdl] could not resume ${row.name}: ${errMsg(e)}`);
+    }
+  }
+  return resumed;
 }
 
 /** Find a running host job for the id (used by the admin API to answer "is it still going?"). */

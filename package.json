@@ -19,7 +19,8 @@
     "test": "vitest run",
     "test:worker": "tsx worker/selftest.ts",
     "test:torrents": "tsx --conditions=react-server scripts/test-torrents.ts",
-    "test:importer": "tsx --conditions=react-server scripts/test-importer.ts"
+    "test:importer": "tsx --conditions=react-server scripts/test-importer.ts",
+    "webdl:doctor": "tsx --conditions=react-server scripts/webdl-doctor.ts"
   },
   "dependencies": {
     "@mediabunny/ac3": "^1.66.2",
