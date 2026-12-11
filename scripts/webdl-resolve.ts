@@ -12,10 +12,14 @@
 import { resolveHostUrl } from "../src/server/webdl/resolve";
 import { fetchPlaylist, isMediaPlaylist } from "../src/server/webdl/media";
 import { assertPublicUrl } from "../src/server/webdl/resolve";
+import { findAdapter } from "../src/server/webdl/hosts";
+import { proxyForHost } from "../src/server/webdl/engine";
 
 const args = process.argv.slice(2);
 const url = args.find((a) => !a.startsWith("--"));
 const probe = args.includes("--probe");
+/** --dry: print what would happen (adapter, domains, page) and stop. No browser, no network, no GTK. */
+const dry = args.includes("--dry");
 
 function redact(headers: Record<string, string>): Record<string, string> {
   return Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, /cookie/i.test(k) ? `${v.split(";").length} cookie(s)` : v]));
@@ -47,7 +51,25 @@ async function main() {
     console.error("usage: tsx scripts/webdl-resolve.ts <page url> [--probe]");
     process.exit(2);
   }
-  assertPublicUrl(url);
+  const parsed = assertPublicUrl(url);
+  if (dry) {
+    const adapter = findAdapter(parsed);
+    if (!adapter) {
+      console.error(`no adapter for ${parsed.hostname}: supported hosts are voe, streamtape, dood, mixdrop, vidhide`);
+      process.exit(2);
+    }
+    const domains = adapter.domainChoices?.(parsed) ?? adapter.domains;
+    console.log(`host:      ${adapter.id} (${adapter.label})`);
+    console.log(`input:     ${parsed.toString()}`);
+    console.log(`page:      ${adapter.pageUrl(parsed)}`);
+    console.log(`domains:   ${domains.join(", ")}`);
+    console.log(`settle:    ${adapter.settleMs ?? 5000} ms after load`);
+    console.log(`click:     ${(adapter.clickText ?? []).join(", ") || "(nothing)"}`);
+    console.log(`domain step: ${adapter.resolvePageUrl ? `yes, probes ${domains.length} domain(s) with a short timeout, keeps the first that answers` : "no, the page URL is used as given"}`);
+    console.log(`proxy:     ${proxyForHost(adapter.id) ? "configured for this host" : "none"}`);
+    console.log("dry run: nothing was opened and no network request was made");
+    return;
+  }
   const started = Date.now();
   const { stream, capture } = await resolveHostUrl(url);
   console.log(`host:      ${stream.host}`);
