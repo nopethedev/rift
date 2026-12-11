@@ -483,6 +483,33 @@ Wall clock 15:27:20.971 → 15:35:20.495 = **479 s** for 1,526,089,411 bytes inc
 average). The first segment was already complete, so it made no request; the other seven started at their recorded offsets,
 not at zero. The state file disappeared and the temp folder was empty afterwards.
 
+### HLS through the same transfer
+
+A VOD HLS stream no longer goes to one `ffmpeg -c copy` run. `hls.ts` fetches the playlist with the captured headers, follows
+one master level to the media playlist, reads `#EXTINF` segments and checks for `#EXT-X-ENDLIST`. Then:
+
+- every segment is fetched by the same `WEB_DL_CONNECTIONS` worker pool into `<job>.seg.<n>` beside `<job>.part`, each with
+  its own `Range` resume from its own file size (a dropped segment continues at its offset, not at zero);
+- the same `<job>.state.json` is written, with two extra fields: `kind: "hls"` and `signature: "<segment count>:<media
+  sequence>"` (plus the per-segment byte list, so `segments.length` is the segment count). `total` stays `0` because an HLS
+  playlist states no byte size; the startup scan accepts such a state when at least one segment has bytes;
+- the segments are joined in playlist order (byte concat is correct for MPEG-TS) into `<job>.part`, then FFmpeg remuxes it
+  `-c copy` into the manager's `.mkv`. If the remux fails, the joined MPEG-TS file is moved to the final path and the job
+  logs `remux: failed, the joined MPEG-TS file was kept` — the download is not thrown away;
+- a different segment count or `#EXT-X-MEDIA-SEQUENCE` means the playlist was rebuilt: the job restarts from zero with one
+  line, `the playlist changed (2:0 -> 3:0): restarting from zero`;
+- cancel and failure delete every `<job>.seg.*` file and the state file. `cleanHlsTemp()` does the same from the API's cancel;
+- a live playlist (no `#EXT-X-ENDLIST`) still uses the FFmpeg copy, and the log says so: `live playlist, so FFmpeg copies it
+  (no segments, no resume)`. There is no end to such a playlist, so there is nothing to list or resume.
+
+Tests (`hls.test.ts`, a real local HTTP server, FFmpeg remux replaced by a copy): the master is followed, three segments are
+fetched in order and joined; a saved state resumes one segment with `Range: bytes=300-`; a segment that drops at 700 bytes
+continues with `Range: bytes=700-`; a changed signature restarts from zero; cancel leaves the folder empty and no state file;
+a failed remux keeps the joined file; a live playlist raises `hls-live` before writing anything.
+
+**Not proven live:** no Voe/Dood/Mixdrop HLS stream was available here (those adapters are unresolved), so this path has not
+run against a real host playlist — only against the local server in the tests.
+
 **One caveat about the job row.** The CLI stopped polling at `completed` and exited, which killed the import that runs
 after it; I ran `importDownload` for that row separately (0.3 s, the row above). The CLI now waits for `imported` or
 `error` instead of exiting at `completed`.
@@ -494,8 +521,8 @@ after it; I ran `importDownload` for that row separately (0.3 s, the row above).
   source for the servers of a title and, when `host` is given, resolves that one.
 - `POST /api/admin/downloads/host` with `{action:"resolve", url}` captures and resolves. With
   `{action:"start", resolutionId | url, name, tmdbId, mediaType, season}` it starts the transfer (resumable HTTP for
-  mp4/mpd, FFmpeg for HLS). A resolved stream is cached per page URL for 15 minutes, so a second start on the same page
-  does not open a browser again.
+  mp4/mpd, segments plus remux for HLS VOD, FFmpeg for a live HLS playlist). A resolved stream is cached per page URL for 15
+  minutes, so a second start on the same page does not open a browser again.
 - `PATCH /api/admin/downloads/[id]` and `DELETE` on the same URL handle `web:` rows in `webdl/manager.ts` (pause, resume,
   import, delete). Torrent rows go to the torrent manager as before.
 - `Download` rows use `infoHash = "web:" + sha1(streamUrl)` (the column is unique and non-null) and
@@ -711,14 +738,45 @@ inside one job only).
   cannot be reused yet — that is also why the source's `/api/v1/l` link step still fails from a flagged IP.
 - The source provider only finds the host page. Everything after that is the existing capture and adapters; if the link
   step fails, `from-id` returns the server list and the error, and the operator can still paste a page URL.
-- HLS is still downloaded as one FFmpeg `-c copy` run, not segment by segment: no Range resume and no `Content-Length`
-  check on that path (mp4/mpd go through `transfer.ts` and get both). Pause deletes the partial file, so a resume starts
-  from the beginning even for mp4; Range is used inside one job when the connection drops.
+- HLS VOD now goes through `hls.ts` (segments, state file, join, remux) and has the same resume as a plain file. Only a
+  live HLS playlist still uses one FFmpeg `-c copy` run, and that path has no resume. Pause still deletes the partial file,
+  so a manual resume starts from the beginning even for mp4; Range is used inside one job when the connection drops, and
+  the startup scan continues a job that the process stopped.
 - Only one job runs by default (`WEB_DL_MAX_JOBS=1`). A job holds one browser and one FFmpeg.
 - No test runs a browser. The fixtures are hand-written, not recorded from a live session. The one live run above was
   done by hand with the CLI, and its output is quoted, not stored as a fixture.
 - The editor's live preview of the stream in the browser is not built; the file is downloaded, then played from the
   library.
+
+## UI proof: the wizard with a real click
+
+`scripts/webdl-ui-proof.py` (run it from the repo root with the Camoufox Python environment) drives the real app with Playwright and takes a screenshot per step. A temp SQLite database
+(`data-ui/ui.db`, migrated with `prisma migrate deploy`) held a seeded admin (`admin` / a random test password) and
+`setupComplete: true`, so `/login` and `/admin/media/new` worked like a normal install. The app ran from `next build` +
+`next start -p 3123`.
+
+What was **stubbed** for this click-through: the TMDB search answer, the source's `from-id` answer (one Streamtape row) and
+the `start` call. The request bodies were checked, so the wizard's own sequence is real:
+`tmdb-search -> from-id (no host) -> from-id (host=Streamtape) -> start`. A live challenge was **not** part of this run.
+
+Steps that passed (11/11):
+
+| Step | Proof | Screenshot |
+| --- | --- | --- |
+| login form is shown | `/login` renders both fields | `perf/webdl-ui/01-login.png` |
+| admin login | redirect to `/profiles` | `perf/webdl-ui/02-after-login.png` |
+| add media opens | heading `Add media` | `perf/webdl-ui/03-add-media.png` |
+| From an ID card | opens `Which movie or TV show is this?` | `perf/webdl-ui/04-from-an-id-title-step.png` |
+| movie/TV toggle | select goes `tv` then `movie` | `perf/webdl-ui/05-type-toggle.png` |
+| TMDB hit | the stub answer renders | `perf/webdl-ui/06-search-hit.png` |
+| ID step | picked title and `TMDB id 8587` | `perf/webdl-ui/07-id-step.png` |
+| server row | `Servers (1)` and the Streamtape row | `perf/webdl-ui/08-servers.png` |
+| Download on the row | `Download started` card | `perf/webdl-ui/09-download-started.png` |
+| console | no errors, no page errors | — |
+
+The screenshots and the script output are the record here (`perf/` is gitignored, so the files stay local). The browser was
+the Playwright Firefox build via Camoufox's Python API, because Chromium in this box has no `libgbm` and no system fonts;
+Camoufox brings its own font set, so the text in the screenshots is real.
 
 ## Research: how Java-based YouTube / CDN extractors work
 
