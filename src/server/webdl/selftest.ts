@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import { HttpError } from "@/server/api";
 import { adapterForSourceName, findAdapter, mapSourceServers } from "./hosts";
 import { capturePage, type CaptureResult } from "./engine";
+import { assertPublicUrl } from "./resolve";
 import { clearanceStatus, getClearance } from "./clearance";
 import { notReachedReason, runWithConcurrency, summarizeRows, testConcurrency, waitingReason } from "./concurrency";
 import { primesrcProvider } from "./sources/primesrc";
@@ -314,6 +315,14 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   setStep(state, "adapter", { state: "running" });
   const rows = mapSourceServers(servers);
   const override = state.input.pageUrl?.trim() || "";
+  if (override) {
+    // The admin can type any page here: the same rule as a pasted link applies (http/https, public host only).
+    try {
+      assertPublicUrl(override);
+    } catch (e) {
+      return fail(state, e instanceof Error ? e.message : String(e));
+    }
+  }
   const overrideAdapter = override ? findAdapter(override) : null;
   if (override && !overrideAdapter) return fail(state, `No host adapter handles ${new URL(override).hostname}.`);
 
@@ -455,7 +464,20 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   }).catch((e: unknown) => {
     throw new Error(`The media request failed: ${e instanceof Error ? e.message : String(e)}`);
   });
-  const body = Buffer.from(await probe.arrayBuffer());
+  // Read a bounded sample: a host that ignores Range must not push a whole film through memory.
+  const MAX_PROBE_BYTES = 64 * 1024;
+  const reader = probe.body?.getReader();
+  const parts: Buffer[] = [];
+  let read = 0;
+  while (reader && read < MAX_PROBE_BYTES) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const take = value.byteLength > MAX_PROBE_BYTES - read ? value.subarray(0, MAX_PROBE_BYTES - read) : value;
+    parts.push(Buffer.from(take));
+    read += take.byteLength;
+  }
+  await reader?.cancel().catch(() => {});
+  const body = Buffer.concat(parts);
   const first = body.subarray(0, 16);
   const hex = [...first].map((b) => b.toString(16).padStart(2, "0")).join(" ");
   const contentRange = probe.headers.get("content-range") ?? "";

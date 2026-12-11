@@ -59,6 +59,8 @@ export interface CacheSession {
   prefetchBytes: number;
   idleMs: number;
   created: number;
+  /** Set when the session is deleted: a background extend must stop instead of re-creating the folder. */
+  stopped?: boolean;
 }
 
 const sessions = new Map<string, CacheSession>();
@@ -150,8 +152,14 @@ async function loadMeta(dir: string): Promise<Meta | null> {
   }
 }
 
+/** A stopped session must not write: the folder is gone and nothing would ever sweep it again. */
+function assertLive(session: CacheSession): void {
+  if (session.stopped || sessions.get(session.id) !== session) throw new Error("The cache session was stopped");
+}
+
 /** Fetch one range from the host and keep it. The bytes are written to their own file; nothing is buffered twice. */
 async function fetchRange(session: CacheSession, start: number, end: number): Promise<void> {
+  assertLive(session);
   // Another request may have filled this range while this one waited in the chain.
   if (gapsFor(session.ranges, start, end).length === 0) return;
   const at = Date.now();
@@ -160,7 +168,8 @@ async function fetchRange(session: CacheSession, start: number, end: number): Pr
   trim(session, end - start + 1, start, end);
   const file = path.join(session.dir, `r-${start}-${end}.bin`);
   const headers: Record<string, string> = { ...session.headers, Range: `bytes=${start}-${end}` };
-  const res = await fetch(session.url, { headers, redirect: "follow" });
+  // A host that never answers must not hang the player request for ever.
+  const res = await fetch(session.url, { headers, redirect: "follow", signal: AbortSignal.timeout(60_000) });
   if (!res.ok || res.status !== 206) {
     await res.body?.cancel().catch(() => {});
     throw new Error(`The host answered HTTP ${res.status} for range ${start}-${end}.`);
@@ -182,6 +191,11 @@ async function fetchRange(session: CacheSession, start: number, end: number): Pr
   } finally {
     await handle.close();
   }
+  // The session can be stopped while the host is answering: do not keep the bytes of a dead session.
+  if (session.stopped) {
+    await rm(file, { force: true }).catch(() => {});
+    throw new Error("The cache session was stopped");
+  }
   const range: Range = { start, end: start + bytes - 1, bytes, at };
   session.ranges.push(range);
   session.bytes += bytes;
@@ -192,13 +206,16 @@ async function fetchRange(session: CacheSession, start: number, end: number): Pr
 /** Delete the oldest ranges until `need` more bytes fit. Never touches the range being played. */
 function trim(session: CacheSession, need: number, playStart: number, playEnd: number): void {
   if (session.bytes + need <= session.capBytes) return;
-  const playing = { start: playStart, end: playEnd };
+  const next = { start: playStart, end: playEnd };
+  // The range being streamed to the player right now is also off limits, not only the one about to be fetched.
+  const playing = session.playing;
   const oldest = [...session.ranges].sort((a, b) => a.at - b.at);
   let removed = 0;
   let freed = 0;
   for (const r of oldest) {
     if (session.bytes + need <= session.capBytes) break;
-    if (r.end >= playing.start && r.start <= playing.end) continue;
+    if (r.end >= next.start && r.start <= next.end) continue;
+    if (playing && r.end >= playing.start && r.start <= playing.end) continue;
     session.ranges = session.ranges.filter((x) => x !== r);
     session.bytes -= r.bytes;
     removed += r.bytes;
@@ -214,6 +231,7 @@ async function extend(session: CacheSession): Promise<void> {
   session.extending = true;
   try {
     while (session.ranges.length) {
+      if (session.stopped || sessions.get(session.id) !== session) return;
       const last = Math.max(...session.ranges.map((r) => r.end));
       const next = last + 1;
       if (next >= session.total) return;
@@ -300,6 +318,7 @@ export function touchCache(id: string): boolean {
 export async function stopCache(id: string, reason = "stopped"): Promise<void> {
   const s = sessions.get(id);
   if (!s) return;
+  s.stopped = true;
   sessions.delete(id);
   const size = s.bytes;
   await rm(s.dir, { recursive: true, force: true }).catch(() => {});
@@ -318,21 +337,33 @@ export async function serveCacheRange(
   const session = sessions.get(id);
   if (!session) throw new Error("Cache session not found");
   session.lastSeen = Date.now();
-  session.playing = { start, end };
+  // Stays set while the bytes stream out, so a background extend cannot trim the piece the player is reading.
+  const playing = { start, end };
+  session.playing = playing;
   // Was the player at the edge of what we had? Only then is it playing in order and worth extending.
   const cachedEnd = session.ranges.length ? Math.max(...session.ranges.map((r) => r.end)) : -1;
   const followingEdge = end >= cachedEnd - EXTEND_MIN_GAP;
   const gaps = gapsFor(session.ranges, start, end);
   if (gaps.length) {
     session.chain = session.chain.then(async () => {
-      for (const gap of gapsFor(session.ranges, start, end)) {
-        log(`cache ${id}: not cached ${gap.start}-${gap.end}, fetching that range now`);
-        await fetchRange(session, gap.start, gap.end);
+      // Three rounds: a short answer from the host leaves a smaller gap, which the next round fills.
+      for (let round = 0; round < 3; round++) {
+        const missing = gapsFor(session.ranges, start, end);
+        if (!missing.length) return;
+        for (const gap of missing) {
+          log(`cache ${id}: not cached ${gap.start}-${gap.end}, fetching that range now`);
+          await fetchRange(session, gap.start, gap.end);
+        }
       }
     });
     await session.chain;
   }
   const pieces = piecesFor(session, start, end);
+  const missing = gapsFor(session.ranges, start, end);
+  if (missing.length) {
+    if (session.playing === playing) session.playing = null;
+    throw new Error(`The host sent only part of bytes ${start}-${end} (${missing.length} range(s) still missing).`);
+  }
 
   const streams = pieces.map((r) =>
     createReadStream(rangeFile(session.dir, r), { start: Math.max(0, start - r.start), end: Math.min(r.end, end) - r.start }),
@@ -342,6 +373,7 @@ export async function serveCacheRange(
       let i = 0;
       const next = () => {
         if (i >= streams.length) {
+          if (session.playing === playing) session.playing = null;
           controller.close();
           return;
         }
@@ -354,12 +386,12 @@ export async function serveCacheRange(
     },
     cancel() {
       for (const s of streams) s.destroy();
+      if (session.playing === playing) session.playing = null;
     },
   });
   const length = end - start + 1;
   // Sequential playback: grow the cache in the background while the player follows.
   if (!gaps.length && followingEdge) void extend(session);
-  session.playing = null;
   return {
     status: start === 0 && end === session.total - 1 ? 200 : 206,
     headers: {
@@ -394,6 +426,7 @@ export async function sweepIdle(map: Map<string, CacheSession> = sessions, now =
   const removed: string[] = [];
   for (const [id, s] of [...map]) {
     if (now - s.lastSeen < s.idleMs) continue;
+    s.stopped = true;
     map.delete(id);
     const size = s.bytes;
     await rm(s.dir, { recursive: true, force: true }).catch(() => {});

@@ -207,6 +207,7 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
   await mkdir(path.dirname(opts.temp), { recursive: true });
 
   // The state file holds the signed media URL: a restart tries it first, and only an expired answer forces a new resolve.
+  // A caller that has a fresher URL passes a state whose `url` is that URL (see the expired-link retry in manager.ts).
   const baseUrl = opts.resume?.url ?? opts.url;
   const baseHeaders = resumeHeaderSet(opts.resume?.headers, opts.headers);
 
@@ -462,7 +463,7 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
     }
     const wasCancelled = cancelled() || (e instanceof WebdlError && e.code === "cancelled");
     if (wasCancelled && state) await saveState("cancelled", true);
-    await removeTemp(opts.temp, Math.max(connections, 8));
+    await removeTemp(opts.temp, Math.max(connections, opts.resume?.connections ?? 0, 8));
     if (!wasCancelled) await removeState(stateFile);
     if (isRangeIgnored(e) && !opts.signal?.aborted) {
       // The ranged probe said 206 but a segment got 200: start again with one connection.

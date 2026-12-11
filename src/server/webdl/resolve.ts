@@ -91,7 +91,9 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
       );
     } else {
       console.log(`[webdl] host link cache hit (${fmtAge(hit.ageMs)}): no browser started`);
-      return { stream: hit.value.stream as ResolvedStream, capture: cachedCapture(pageUrl, hit.value.stream) };
+      // A row written by an older build can miss a field: give it the defaults the view code expects.
+      const stream: ResolvedStream = { ...hit.value.stream, variants: hit.value.stream.variants ?? [], notes: hit.value.stream.notes ?? [] };
+      return { stream, capture: cachedCapture(pageUrl, stream) };
     }
   } else {
     console.log("[webdl] host link cache miss: resolving");

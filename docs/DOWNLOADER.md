@@ -848,6 +848,30 @@ inside one job only).
 - The editor's live preview of the stream in the browser is not built; the file is downloaded, then played from the
   library.
 
+## Known limits: what still needs you
+
+These are not bugs in the code below; no code change fixes them from this side.
+
+- **A datacenter IP can still be refused by Cloudflare.** A headed window with a real click is not enough when the IP is
+  flagged. The fix is a `cf_clearance` cookie + user agent from your own browser (`WEB_DL_CLEARANCE`,
+  `WEB_DL_CLEARANCE_UA`, or Admin → Settings), or `WEB_DL_PROXY` / `WEB_DL_PROXY_<HOST>` with a residential proxy. The
+  test page says `challenge: unsolved` when the click did not take.
+- **`TMDB_API_KEY`** is needed for a real TMDb match (title, year, poster, folder name). Without it a download is named
+  from the page title, and the import lands as unmatched.
+- **Host adapters and their proof.** Voe, Streamtape and Dood follow the current yt-dlp extractors and were run by hand
+  from this box. Mixdrop and Vidhide are written from the published player shapes and have **never been run against the
+  live sites**. All of them are covered by hand-written fixtures only, so a player change shows up as "the host changed
+  its player, the link is dead, or the cloud IP is blocked".
+- **The source's link step can be blocked.** `from-id` needs the source's own `/l` call, which sits behind the same
+  Cloudflare. When it fails, the server list still comes back and a pasted host page URL still works.
+- **On-demand web playback is MP4 only.** An HLS or DASH source answers 501 and asks you to download it instead. The
+  cache is per play session and is deleted when you leave (`WEB_DL_STREAM_IDLE_MS`).
+- **A pause starts again from zero.** Pause deletes the partial file; a restart of the process continues a job, a manual
+  pause does not.
+- **No cookie import and no CAPTCHA solver.** A solved session from your normal browser cannot be reused as cookies, and
+  an image challenge (hCaptcha, reCAPTCHA) cannot be clicked through.
+- **There is no live preview** in the editor; the file is downloaded, then played from the library.
+
 ## Running it on a real server: the queue and the panel
 
 **`WEB_DL_MAX_JOBS` (default 2).** At most this many host downloads transfer at the same time. A start that finds a free

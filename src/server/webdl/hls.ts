@@ -310,6 +310,14 @@ export async function downloadHls(opts: HlsOptions): Promise<HlsResult> {
       }
       entry.wrote = have - before;
       lastError = streamError;
+      // A connection that closes cleanly early is still a short segment: the host says how many bytes it has, so check.
+      const crEnd = /bytes\s+\d+-(\d+)/i.exec(res.headers.get("content-range") ?? "")?.[1];
+      const length = Number(res.headers.get("content-length") ?? "");
+      const expected = crEnd !== undefined ? Number(crEnd) + 1 : res.status === 200 && Number.isFinite(length) && length > 0 ? length : null;
+      if (!streamError && expected !== null && have < expected) {
+        streamError = new Error(`the connection closed at ${have} of ${expected} byte(s)`);
+      }
+      lastError = streamError;
       if (!streamError) return;
       if (attempt > retries) break;
       await sleep(400 * attempt);

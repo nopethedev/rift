@@ -20,7 +20,7 @@ import { importDownload } from "@/server/library/importer";
 import { getMovie, getTv } from "@/server/tmdb";
 import { ffmpegHeaderBlock } from "./media";
 import { titleFromTmdb, type TmdbTitleData } from "./titles";
-import { listStates, listUnfinished, readState, removeState, stateFileFor, type TransferState } from "./resume";
+import { listStates, readState, redactedHeaders, removeState, stateFileFor, type TransferState } from "./resume";
 import { cleanHlsTemp, downloadHls } from "./hls";
 import { resolveHostUrl, type ResolveResult } from "./resolve";
 import { adapterForSourceName, mapSourceServers, type SourceServerView } from "./hosts";
@@ -309,9 +309,6 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
   if (free !== null && free < MIN_FREE_BYTES) {
     throw new WebdlError(`Not enough free disk space (${formatBytes(free)} free).`, 507, "storage");
   }
-  await mkdir(dir, { recursive: true });
-  await mkdir(tempDirFor(s.downloadDir), { recursive: true });
-
   // One job per page URL: starting the same page again returns the queued or running job.
   const already = await db.download.findFirst({
     where: { magnet: `${PAGE_PREFIX}${stream.pageUrl}`, status: { in: ["queued", "downloading", "metadata"] } },
@@ -327,9 +324,13 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
     };
   }
 
-  const infoHash = WEB_HASH_PREFIX + createHash("sha1").update(stream.url).digest("hex").slice(0, 40);
+  await mkdir(dir, { recursive: true });
+  await mkdir(tempDirFor(s.downloadDir), { recursive: true });
+
+  // A fresh nonce per start: the same URL resolved twice must never overwrite the row of a finished download and its
+  // history. The page check above already stops a second copy of a job that is still running.
+  const infoHash = WEB_HASH_PREFIX + createHash("sha1").update(`${stream.url}:${randomUUID()}`).digest("hex").slice(0, 40);
   const files = JSON.stringify([{ index: 0, path: `${baseName}.mkv`, size: 0, progress: 0 }]);
-  const existing = await db.download.findUnique({ where: { infoHash } });
   const data = {
     name: baseName,
     // Not a magnet: for host rows this column keeps the page URL so a resume can open it again (`webdl:<url>`).
@@ -349,9 +350,7 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
     completedAt: null,
     importedAt: null,
   };
-  const row = existing
-    ? await db.download.update({ where: { id: existing.id }, data })
-    : await db.download.create({ data: { ...data, infoHash, createdBy: input.createdBy ?? null } });
+  const row = await db.download.create({ data: { ...data, infoHash, createdBy: input.createdBy ?? null } });
 
   const temp = tempFileFor(s.downloadDir, row.id);
   await rm(temp, { force: true }).catch(() => {});
@@ -461,12 +460,14 @@ function runHlsJob(input: TransferJobInput): void {
       );
       for (const note of result.notes) console.log(`[webdl] ${name}: ${note}`);
       if (job.stopping) return;
+      // The row describes the file on disk: a remuxed MKV is smaller than the joined MPEG-TS.
+      const size = (await stat(final)).size;
       await persist({
         status: "completed",
         progress: 1,
-        size: BigInt(result.bytes),
-        downloaded: BigInt(result.bytes),
-        files: JSON.stringify([{ index: 0, path: path.basename(final), size: result.bytes, progress: 1 }]),
+        size: BigInt(size),
+        downloaded: BigInt(size),
+        files: JSON.stringify([{ index: 0, path: path.basename(final), size, progress: 1 }]),
         completedAt: new Date(),
         error: null,
       });
@@ -525,7 +526,9 @@ function runTransfer(input: TransferJobInput): void {
         if (!(e instanceof WebdlError) || e.code !== "expired-url" || !stream.pageUrl || job.stopping) throw e;
         console.log(`[webdl] ${name}: the stored media link expired (${errMsg(e)}) - resolving ${stream.pageUrl} once more`);
         const fresh = (await resolveHostUrl(stream.pageUrl)).stream;
-        const latest = (await readState(stateFileFor(temp))) ?? input.resume;
+        const stored = (await readState(stateFileFor(temp))) ?? input.resume;
+        // Keep the segment offsets, but hand over the fresh signed URL: the state's own URL is the expired one.
+        const latest = stored ? { ...stored, url: fresh.url, headers: redactedHeaders(fresh.headers) } : undefined;
         result = await attempt(fresh.url, fresh.headers, latest);
       }
       for (const req of result.requests) {

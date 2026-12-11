@@ -82,6 +82,9 @@ async function readSize(stream: ResolvedStream): Promise<{ size: number; content
   const total = /\/(\d+)$/.exec(res.headers.get("content-range") ?? "");
   const size = total ? Number(total[1]) : Number(res.headers.get("content-length") ?? 0);
   await res.body?.cancel().catch(() => {});
+  if (!res.ok && res.status !== 206) {
+    throw new HttpError(502, `The host answered HTTP ${res.status} for the media file, so its size is not known.`);
+  }
   return { size: Number.isFinite(size) ? size : 0, contentType };
 }
 
