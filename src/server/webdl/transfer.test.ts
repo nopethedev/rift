@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rm, writeFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { downloadFile } from "./transfer";
+import { downloadFile, resolveConnections } from "./transfer";
 
 const MB = 1024 * 1024;
 let dir = "";
@@ -77,6 +77,7 @@ describe("downloadFile", () => {
       temp,
       final,
       probe: false,
+      connections: 1,
       fetchImpl,
       onProgress: (p) => progress.push(p.bytes),
     });
@@ -111,7 +112,7 @@ describe("downloadFile", () => {
 
     const temp = path.join(dir, "movie.part");
     const final = path.join(dir, "movie.mkv");
-    const result = await downloadFile({ url, headers: {}, temp, final, probe: false, fetchImpl });
+    const result = await downloadFile({ url, headers: {}, temp, final, probe: false, connections: 1, fetchImpl });
 
     expect(calls).toEqual([{ range: undefined }, { range: "bytes=15-" }]);
     expect(result.bytes).toBe(40);
@@ -133,7 +134,7 @@ describe("downloadFile", () => {
     const temp = path.join(dir, "movie.part");
     const final = path.join(dir, "movie.mkv");
 
-    await expect(downloadFile({ url: "https://cdn.test/v.mp4", headers: {}, temp, final, probe: false, retries: 1, fetchImpl })).rejects.toThrow(
+    await expect(downloadFile({ url: "https://cdn.test/v.mp4", headers: {}, temp, final, probe: false, connections: 1, retries: 1, fetchImpl })).rejects.toThrow(
       /stopped at 20 of 100 byte\(s\) after 2 request\(s\)/,
     );
     expect(await exists(temp)).toBe(false);
@@ -144,7 +145,7 @@ describe("downloadFile", () => {
     const fetchImpl = vi.fn(async () => wholeBody(bytes(10), 200, { "content-length": "50" })) as unknown as typeof fetch;
     const temp = path.join(dir, "movie.part");
     await expect(
-      downloadFile({ url: "https://cdn.test/v.mp4", headers: {}, temp, final: path.join(dir, "m.mkv"), probe: false, retries: 0, fetchImpl }),
+      downloadFile({ url: "https://cdn.test/v.mp4", headers: {}, temp, final: path.join(dir, "m.mkv"), probe: false, connections: 1, retries: 0, fetchImpl }),
     ).rejects.toThrow(/stopped at 10 of 50 byte\(s\)/);
     expect(await exists(temp)).toBe(false);
   });
@@ -169,7 +170,7 @@ describe("downloadFile", () => {
 
     const temp = path.join(dir, "movie.part");
     await expect(
-      downloadFile({ url: "https://cdn.test/v.mp4", headers: {}, temp, final: path.join(dir, "m.mkv"), probe: false, retries: 2, fetchImpl, signal: abort.signal }),
+      downloadFile({ url: "https://cdn.test/v.mp4", headers: {}, temp, final: path.join(dir, "m.mkv"), probe: false, connections: 1, retries: 2, fetchImpl, signal: abort.signal }),
     ).rejects.toThrow(/cancelled/i);
     expect(await exists(temp)).toBe(false);
   });
@@ -178,7 +179,7 @@ describe("downloadFile", () => {
     const fetchImpl = vi.fn(async () => wholeBody(bytes(5 * MB))) as unknown as typeof fetch;
     const temp = path.join(dir, "big.part");
     await expect(
-      downloadFile({ url: "https://cdn.test/big.mp4", headers: {}, temp, final: path.join(dir, "big.mkv"), probe: false, limitBytes: 2 * MB, fetchImpl }),
+      downloadFile({ url: "https://cdn.test/big.mp4", headers: {}, temp, final: path.join(dir, "big.mkv"), probe: false, connections: 1, limitBytes: 2 * MB, fetchImpl }),
     ).rejects.toThrow(/larger than the 2 MB cap/);
     expect(await exists(temp)).toBe(false);
   });
@@ -190,8 +191,151 @@ describe("downloadFile", () => {
       throw new Error("connection refused");
     }) as unknown as typeof fetch;
     await expect(
-      downloadFile({ url: "https://cdn.test/v.mp4", headers: {}, temp: path.join(dir, "movie.part"), final, probe: false, retries: 0, fetchImpl }),
+      downloadFile({ url: "https://cdn.test/v.mp4", headers: {}, temp: path.join(dir, "movie.part"), final, probe: false, connections: 1, retries: 0, fetchImpl }),
     ).rejects.toThrow(/connection refused|download failed/);
     expect(await readFile(final, "utf8")).toBe("old copy");
+  });
+});
+
+/** A fake CDN that answers Range requests from a full buffer. */
+function rangedServer(full: Buffer, onRange?: (range: string) => Response | null) {
+  const calls: { range?: string }[] = [];
+  const fetchImpl = mockFetch(async (_url, init) => {
+    const range = (init?.headers as Record<string, string>)?.Range;
+    calls.push({ range });
+    if (range && onRange) {
+      const custom = onRange(range);
+      if (custom) return custom;
+    }
+    if (!range) return wholeBody(full);
+    const m = /^bytes=(\d+)-(\d+)$/.exec(range);
+    if (!m) return wholeBody(full);
+    const start = Number(m[1]);
+    const end = Number(m[2]);
+    const slice = full.subarray(start, end + 1);
+    return wholeBody(slice, 206, { "content-range": `bytes ${start}-${end}/${full.length}` });
+  });
+  return { fetchImpl, calls };
+}
+
+describe("downloadFile, parallel segments", () => {
+  it("splits into ranged segments, runs them together and merges them in order", async () => {
+    const full = Buffer.from(Array.from({ length: 40 }, (_, i) => i));
+    const { fetchImpl, calls } = rangedServer(full);
+    const temp = path.join(dir, "movie.part");
+    const final = path.join(dir, "movie.mkv");
+    const progress: number[] = [];
+
+    const result = await downloadFile({
+      url: "https://cdn.test/v.mp4",
+      headers: { Referer: "https://streamtape.com/e/x" },
+      temp,
+      final,
+      probe: false,
+      connections: 4,
+      fetchImpl,
+      onProgress: (p) => progress.push(p.bytes),
+    });
+
+    expect(result.connections).toBe(4);
+    expect(result.bytes).toBe(40);
+    expect(result.total).toBe(40);
+    const ranges = calls.map((c) => c.range).filter(Boolean);
+    expect(ranges).toContain("bytes=0-0"); // the probe that learns the total
+    expect(ranges).toEqual(expect.arrayContaining(["bytes=0-9", "bytes=10-19", "bytes=20-29", "bytes=30-39"]));
+    const saved = await readFile(final);
+    expect(saved.equals(full)).toBe(true);
+    expect(await exists(temp)).toBe(false);
+    for (let i = 0; i < 4; i++) expect(await exists(`${temp}.part.${i}`)).toBe(false);
+    expect(progress.at(-1)).toBe(40);
+  });
+
+  it("resumes one dropped segment from its own offset", async () => {
+    const full = Buffer.from(Array.from({ length: 40 }, (_, i) => i + 100));
+    let dropped = false;
+    const { fetchImpl, calls } = rangedServer(full, (range) => {
+      if (range !== "bytes=10-19" || dropped) return null;
+      dropped = true;
+      // Send 4 of the 10 bytes, then break the connection.
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(full.subarray(10, 14)));
+          setTimeout(() => controller.error(new Error("socket hang up")), 5);
+        },
+      });
+      return new Response(stream, { status: 206, headers: { "content-range": "bytes 10-19/40" } });
+    });
+
+    const temp = path.join(dir, "movie.part");
+    const final = path.join(dir, "movie.mkv");
+    const result = await downloadFile({
+      url: "https://cdn.test/v.mp4",
+      headers: {},
+      temp,
+      final,
+      probe: false,
+      connections: 4,
+      retries: 2,
+      fetchImpl,
+    });
+
+    expect(calls.map((c) => c.range)).toContain("bytes=14-19");
+    expect(result.bytes).toBe(40);
+    expect((await readFile(final)).equals(full)).toBe(true);
+  });
+
+  it("falls back to one connection when the server ignores Range", async () => {
+    const full = bytes(30, 5);
+    const { fetchImpl, calls } = rangedServer(full, (range) => (range ? wholeBody(full) : null));
+    const temp = path.join(dir, "movie.part");
+    const final = path.join(dir, "movie.mkv");
+
+    const result = await downloadFile({ url: "https://cdn.test/v.mp4", headers: {}, temp, final, probe: false, connections: 8, fetchImpl });
+
+    expect(result.connections).toBe(1);
+    expect(result.notes.join(" ")).toMatch(/single connection/);
+    expect(calls.filter((c) => c.range).length).toBe(1); // only the probe asked with a range
+    expect((await readFile(final)).equals(full)).toBe(true);
+  });
+
+  it("cancels the other segments and cleans every temp file when one fails", async () => {
+    const full = bytes(40, 3);
+    const { fetchImpl } = rangedServer(full, (range) => {
+      if (range.startsWith("bytes=30-")) return new Response("nope", { status: 500 });
+      return null;
+    });
+    const temp = path.join(dir, "movie.part");
+    const final = path.join(dir, "movie.mkv");
+
+    await expect(
+      downloadFile({ url: "https://cdn.test/v.mp4", headers: {}, temp, final, probe: false, connections: 4, retries: 0, fetchImpl }),
+    ).rejects.toThrow(/Segment 3 got HTTP 500/);
+
+    expect(await exists(temp)).toBe(false);
+    expect(await exists(final)).toBe(false);
+    for (let i = 0; i < 4; i++) expect(await exists(`${temp}.part.${i}`)).toBe(false);
+  });
+
+  it("clamps the connection count to 1..16", async () => {
+    expect(resolveConnections(99)).toBe(16);
+    expect(resolveConnections(0)).toBe(1);
+    expect(resolveConnections(-4)).toBe(1);
+    expect(resolveConnections(3)).toBe(3);
+    delete process.env.WEB_DL_CONNECTIONS;
+    expect(resolveConnections()).toBe(8);
+
+    const full = bytes(64, 1);
+    const { fetchImpl } = rangedServer(full);
+    const result = await downloadFile({
+      url: "https://cdn.test/v.mp4",
+      headers: {},
+      temp: path.join(dir, "clamp.part"),
+      final: path.join(dir, "clamp.mkv"),
+      probe: false,
+      connections: 99,
+      fetchImpl,
+    });
+    expect(result.connections).toBe(16);
+    expect(result.bytes).toBe(64);
   });
 });

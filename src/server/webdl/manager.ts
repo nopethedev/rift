@@ -349,8 +349,10 @@ function runTransfer(input: TransferJobInput): void {
       }
       console.log(
         `[webdl] ${name}: ${result.bytes} byte(s)${result.total === null ? "" : ` of ${result.total}`}, ` +
-          `${result.requests.length} request(s), probe ${result.probe ? `${result.probe.source}/${result.probe.container}${result.probe.codec ? `/${result.probe.codec}` : ""}` : "off"}`,
+          `${result.requests.length} request(s) on ${result.connections} connection(s), ` +
+          `probe ${result.probe ? `${result.probe.source}/${result.probe.container}${result.probe.codec ? `/${result.probe.codec}` : ""}` : "off"}`,
       );
+      for (const note of result.notes) console.log(`[webdl] ${name}: ${note}`);
       if (job.stopping) return;
       await persist({
         status: "completed",
