@@ -1,0 +1,86 @@
+/**
+ * Source provider interface: "give me the host pages for this title id".
+ *
+ * The host adapters (Voe, Streamtape, ...) know how to get a stream out of one page. A source provider knows where those
+ * pages are listed for a movie or an episode, so the operator does not have to find a URL by hand. PrimeSrc is the first
+ * one; another source only has to implement this interface.
+ *
+ * Every provider returns plain data and takes an injectable fetch, so tests run offline.
+ */
+import { WebdlError } from "../types";
+
+export interface SourceQuery {
+  type: "movie" | "tv";
+  /** `tt0110357` style. Either this or `tmdbId` is required. */
+  imdbId?: string;
+  tmdbId?: number;
+  season?: number;
+  episode?: number;
+}
+
+export interface SourceServer {
+  /** Display name the source uses, e.g. "Voe", "Filemoon", "Streamplay". */
+  name: string;
+  /** Opaque key for the link step. */
+  key: string;
+  quality?: string | null;
+  fileName?: string | null;
+  fileSize?: string | null;
+}
+
+export interface SourceLink {
+  /** The host page, e.g. `https://voe.sx/e/t3isw0ddjm9v`. */
+  link: string;
+  /** Host the source reports, e.g. `voe.sx`. */
+  host?: string | null;
+  hostId?: number | null;
+}
+
+export interface JsonResponse {
+  status: number;
+  body: string;
+  contentType?: string;
+}
+
+/** One GET, body as text. The default is the Camoufox session; tests inject a map. */
+export type JsonFetch = (url: string) => Promise<JsonResponse>;
+
+export interface SourceProvider {
+  id: string;
+  label: string;
+  /** Base URL from `WEB_DL_SOURCE_URL` (read at call time, never baked in). */
+  baseUrl(): string;
+  lookup(query: SourceQuery, opts?: { fetchJson?: JsonFetch }): Promise<SourceServer[]>;
+  link(key: string, opts?: { fetchJson?: JsonFetch }): Promise<SourceLink>;
+}
+
+/**
+ * Is this a Cloudflare / DDoS-Guard challenge page instead of the JSON we asked for?
+ * The source sits behind Cloudflare, so an uncleared session gets `403`, `cf-mitigated: challenge` and a
+ * `<title>Just a moment...</title>` page. It must never reach `JSON.parse`.
+ */
+export function isChallengeBody(body: string, status = 0): boolean {
+  const head = body.slice(0, 8000);
+  if (!head.trim()) return false;
+  if (/cf-mitigated\s*:\s*challenge/i.test(head)) return true;
+  if (/<title>\s*(?:just a moment|attention required|ddos-guard|access denied)/i.test(head)) return true;
+  if (status === 403 && /<html|<!doctype html/i.test(head)) return true;
+  // Any HTML where JSON was expected is a challenge or a login wall, not data.
+  return /^\s*(?:<!--[\s\S]{0,200}?-->\s*)?<!?[a-z]/i.test(head) && /<\/?html/i.test(head);
+}
+
+/** Parse a provider response, with one clear error for a challenge and one for anything else. */
+export function parseProviderJson<T>(res: JsonResponse, what: string): T {
+  if (isChallengeBody(res.body, res.status)) {
+    throw new WebdlError(
+      `${what}: the source answered with a challenge page (HTTP ${res.status}), not JSON. The browser session did not pass Cloudflare.`,
+      502,
+      "source-challenge",
+    );
+  }
+  try {
+    return JSON.parse(res.body) as T;
+  } catch {
+    throw new WebdlError(`${what}: the source did not return JSON (HTTP ${res.status}).`, 502, "source-bad-json");
+  }
+}

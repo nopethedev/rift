@@ -18,6 +18,9 @@ import { safePathSegment } from "@/server/torrents/metainfo";
 import { importDownload } from "@/server/library/importer";
 import { ffmpegHeaderBlock } from "./media";
 import { resolveHostUrl, type ResolveResult } from "./resolve";
+import { adapterForSourceName, mapSourceServers, type SourceServerView } from "./hosts";
+import { primesrcProvider } from "./sources";
+import type { SourceQuery } from "./sources/types";
 import { WebdlError, type ResolvedStream } from "./types";
 
 export const WEB_HASH_PREFIX = "web:";
@@ -99,6 +102,52 @@ export async function resolveForAdmin(rawUrl: string): Promise<HostResolutionVie
   // drop expired entries
   for (const [k, v] of state.resolutions) if (Date.now() - v.at > RESOLUTION_TTL) state.resolutions.delete(k);
   return view(id, r);
+}
+
+export interface FromIdInput extends SourceQuery {
+  /** Adapter id or a server name from the source ("voe", "Filemoon"). When set, the server is resolved straight away. */
+  host?: string;
+}
+
+export interface FromIdResult {
+  source: string;
+  /** Every server the source listed, with the adapter that would handle it (null = unsupported). */
+  servers: SourceServerView[];
+  /** Names the source listed that no adapter handles. The rest is still usable. */
+  skipped: { name: string; key: string }[];
+  /** Present when `host` was given and that server resolved. */
+  resolution?: HostResolutionView;
+}
+
+const normalise = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+/**
+ * Look a title up by id (TMDb or IMDb) instead of a pasted URL: ask the source for its servers, then, when the operator
+ * picked a host, turn that server's key into the host page and resolve it with the normal engine. The page-URL path stays
+ * as it is; this only finds the page.
+ */
+export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> {
+  const servers = await primesrcProvider.lookup(input);
+  const views = mapSourceServers(servers);
+  const skipped = views.filter((v) => !v.adapter).map((v) => ({ name: v.name, key: v.key }));
+  const result: FromIdResult = { source: primesrcProvider.id, servers: views, skipped };
+  if (!input.host) return result;
+
+  const hostInput = input.host;
+  const wanted = normalise(hostInput);
+  const choice = views.find((v) => v.adapter && (v.adapter === wanted || normalise(v.name) === wanted || normalise(v.name).includes(wanted)));
+  if (!choice) {
+    const names = views.map((v) => v.name).join(", ") || "none";
+    throw new WebdlError(`The source has no server for "${hostInput}". It listed: ${names}.`, 404, "source-no-host");
+  }
+
+  const link = await primesrcProvider.link(choice.key);
+  const r = await resolveHostUrl(link.link);
+  const id = randomUUID();
+  state.resolutions.set(id, { at: Date.now(), stream: r.stream, title: r.capture.title });
+  for (const [k, v] of state.resolutions) if (Date.now() - v.at > RESOLUTION_TTL) state.resolutions.delete(k);
+  result.resolution = view(id, r);
+  return result;
 }
 
 export interface StartHostInput {

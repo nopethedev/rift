@@ -1,0 +1,101 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { primesrcProvider, primesrcLinkUrl, primesrcSearchUrl } from "./primesrc";
+import { isChallengeBody } from "./types";
+import { CHALLENGE_HTML, MOVIE_LINK, MOVIE_SEARCH, SOURCE_BASE, TV_LINK, TV_SEARCH, fakeJsonFetch, ok } from "./fixtures";
+import { mapSourceServers, adapterForSourceName } from "../hosts";
+
+const movieSearchUrl = `${SOURCE_BASE}/s?imdb=tt0110357&type=movie`;
+const movieLinkUrl = `${SOURCE_BASE}/l?key=_ot5l`;
+const tvSearchUrl = `${SOURCE_BASE}/s?tmdb=32726&type=tv&season=1&episode=1`;
+const tvLinkUrl = `${SOURCE_BASE}/l?key=wKBWM`;
+
+describe("PrimeSrc provider", () => {
+  const previous = process.env.WEB_DL_SOURCE_URL;
+  beforeEach(() => {
+    process.env.WEB_DL_SOURCE_URL = SOURCE_BASE;
+  });
+  afterEach(() => {
+    if (previous === undefined) delete process.env.WEB_DL_SOURCE_URL;
+    else process.env.WEB_DL_SOURCE_URL = previous;
+  });
+
+  it("looks a movie up by IMDb id and reads the servers", async () => {
+    const fetchJson = fakeJsonFetch({ [movieSearchUrl]: ok(MOVIE_SEARCH), [movieLinkUrl]: ok(MOVIE_LINK) });
+    const servers = await primesrcProvider.lookup({ type: "movie", imdbId: "tt0110357" }, { fetchJson });
+    expect(servers).toHaveLength(2);
+    expect(servers[0]).toEqual({
+      name: "Voe",
+      key: "_ot5l",
+      quality: null,
+      fileName: "The.Lion.King.1994.BluRay.720p.x264.YIFY.mp4",
+      fileSize: "501.7 MB",
+    });
+    expect(servers[1].name).toBe("Streamtape");
+  });
+
+  it("looks an episode up by TMDb id with season and episode", async () => {
+    const fetchJson = fakeJsonFetch({ [tvSearchUrl]: ok(TV_SEARCH), [tvLinkUrl]: ok(TV_LINK) });
+    const servers = await primesrcProvider.lookup({ type: "tv", tmdbId: 32726, season: 1, episode: 1 }, { fetchJson });
+    // The row without a key is dropped, the rest is kept.
+    expect(servers.map((s) => s.name)).toEqual(["Filemoon", "Streamplay", "Voe"]);
+    expect(servers.every((s) => s.key.length > 0)).toBe(true);
+
+    const link = await primesrcProvider.link("wKBWM", { fetchJson });
+    expect(link).toEqual({ link: "https://filemoon.sx/e/wkbmw1", host: "filemoon.sx", hostId: 51 });
+  });
+
+  it("builds the documented URLs, and only from what it was given", () => {
+    expect(primesrcSearchUrl({ type: "movie", imdbId: "tt0110357" })).toBe(movieSearchUrl);
+    expect(primesrcSearchUrl({ type: "tv", tmdbId: 32726, season: 1, episode: 1 })).toBe(tvSearchUrl);
+    expect(primesrcSearchUrl({ type: "movie", tmdbId: 8587 })).toBe(`${SOURCE_BASE}/s?tmdb=8587&type=movie`);
+    expect(primesrcLinkUrl("_ot5l")).toBe(movieLinkUrl);
+    expect(() => primesrcSearchUrl({ type: "movie" })).toThrow(/TMDb or IMDb id/);
+  });
+
+  it("never parses a Cloudflare challenge page as JSON", async () => {
+    expect(isChallengeBody(CHALLENGE_HTML, 403)).toBe(true);
+    const fetchJson = fakeJsonFetch({
+      [movieSearchUrl]: { status: 403, body: CHALLENGE_HTML, contentType: "text/html" },
+    });
+    const error = (await primesrcProvider.lookup({ type: "movie", imdbId: "tt0110357" }, { fetchJson }).catch((e: unknown) => e)) as Error & { code?: string };
+    expect(error.message).toMatch(/challenge page \(HTTP 403\)/);
+    expect(error.code).toBe("source-challenge");
+  });
+
+  it("reports a non-JSON answer that is not a challenge", async () => {
+    const fetchJson = fakeJsonFetch({ [movieSearchUrl]: { status: 500, body: "upstream exploded" } });
+    const error = (await primesrcProvider.lookup({ type: "movie", imdbId: "tt0110357" }, { fetchJson }).catch((e: unknown) => e)) as Error & { code?: string };
+    expect(error.code).toBe("source-bad-json");
+  });
+
+  it("rejects a link answer without a host page", async () => {
+    const fetchJson = fakeJsonFetch({ [movieLinkUrl]: ok(JSON.stringify({ link: "", host: null })) });
+    await expect(primesrcProvider.link("_ot5l", { fetchJson })).rejects.toMatchObject({ code: "source-no-link" });
+  });
+});
+
+describe("server name → adapter", () => {
+  it("maps the names the source uses to the adapters", () => {
+    expect(adapterForSourceName("Voe")?.id).toBe("voe");
+    expect(adapterForSourceName("VOE")?.id).toBe("voe");
+    expect(adapterForSourceName("Streamtape")?.id).toBe("streamtape");
+    expect(adapterForSourceName("DoodStream")?.id).toBe("dood");
+    expect(adapterForSourceName("Dood")?.id).toBe("dood");
+    expect(adapterForSourceName("Mixdrop")?.id).toBe("mixdrop");
+    expect(adapterForSourceName("Filemoon")?.id).toBe("vidhide");
+    expect(adapterForSourceName("Vidhide")?.id).toBe("vidhide");
+    expect(adapterForSourceName("Streamplay")).toBeNull();
+    expect(adapterForSourceName("")).toBeNull();
+  });
+
+  it("skips an unknown server name without dropping the rest", () => {
+    const views = mapSourceServers([
+      { name: "Filemoon", key: "wKBWM" },
+      { name: "Streamplay", key: "0zCQo" },
+      { name: "Voe", key: "tvVoe1" },
+    ]);
+    expect(views.map((v) => v.adapter)).toEqual(["vidhide", null, "voe"]);
+    expect(views.map((v) => v.supported)).toEqual([true, false, true]);
+    expect(views[2].key).toBe("tvVoe1");
+  });
+});

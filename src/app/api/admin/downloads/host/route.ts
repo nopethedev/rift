@@ -1,12 +1,16 @@
 import { z } from "zod";
 import { route, body } from "@/server/api";
 import { getAdapterViews, engineAvailable } from "@/server/webdl/admin";
-import { resolveForAdmin, startHostDownload } from "@/server/webdl/manager";
+import { fromIdForAdmin, resolveForAdmin, startHostDownload } from "@/server/webdl/manager";
 import { mapWebdlError } from "@/server/webdl/admin";
 
 /**
- * Video-host downloads (Voe / Streamtape / DoodStream). Admin only, like the rest of the downloads API.
- * `resolve` opens the page in Camoufox and returns the stream it found; `start` copies that stream into the library.
+ * Video-host downloads (Voe / Streamtape / DoodStream / Mixdrop / Vidhide). Admin only, like the rest of the downloads API.
+ *
+ * - `resolve` opens a pasted page URL in Camoufox and returns the stream it found.
+ * - `from-id` asks the source (PrimeSrc) for the servers of a movie/episode by id, and resolves the picked host. The
+ *   operator does not need a URL at all.
+ * - `start` copies a resolved stream into the library.
  */
 export const GET = route("admin", async () => ({
   adapters: getAdapterViews(),
@@ -17,16 +21,29 @@ export const POST = route("admin", async ({ req, auth }) => {
   const d = await body(
     req,
     z.object({
-      action: z.enum(["resolve", "start"]),
+      action: z.enum(["resolve", "start", "from-id"]),
       url: z.string().trim().min(8).max(2000).optional(),
       resolutionId: z.string().uuid().optional(),
       name: z.string().trim().max(200).optional(),
       tmdbId: z.number().int().positive().optional(),
+      imdbId: z.string().trim().regex(/^tt\d{5,10}$/).optional(),
       mediaType: z.enum(["movie", "tv"]).optional(),
+      type: z.enum(["movie", "tv"]).optional(),
       season: z.number().int().min(0).max(200).optional(),
+      episode: z.number().int().min(0).max(500).optional(),
+      /** Adapter id or source server name ("voe", "Filemoon"); omit to only list the servers. */
+      host: z.string().trim().max(40).optional(),
     }),
   );
   try {
+    if (d.action === "from-id") {
+      if (!d.tmdbId && !d.imdbId) return { error: "A TMDb or IMDb id is required" };
+      const type = d.type ?? d.mediaType ?? "movie";
+      if (type === "tv" && (d.season === undefined || d.episode === undefined)) {
+        return { error: "An episode needs a season and an episode number" };
+      }
+      return await fromIdForAdmin({ type, tmdbId: d.tmdbId, imdbId: d.imdbId, season: d.season, episode: d.episode, host: d.host });
+    }
     if (d.action === "resolve") {
       if (!d.url) return { error: "A page URL is required" };
       return { resolution: await resolveForAdmin(d.url) };
