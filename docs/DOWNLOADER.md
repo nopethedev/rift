@@ -197,6 +197,41 @@ All settings are environment variables. No secrets are committed.
 | `WEB_DL_FIXTURE` | empty | Replay one saved capture JSON instead of a browser (tests, debugging). |
 | `FFMPEG_PATH` | `ffmpeg` | FFmpeg binary used to copy the stream. |
 
+## Check the setup: `npm run webdl:doctor`
+
+One read-only command says what this machine can do:
+
+```bash
+DATABASE_URL=file:./data/rift.db MEDIA_DIR=./media npm run webdl:doctor
+```
+
+It prints the download folder (and whether it is writable) with the free space, the Camoufox python, the browser build
+and its binary path, every addon manifest it finds, the env vars that matter (`WEB_DL_ENGINE`, `WEB_DL_SOURCE_URL`,
+`WEB_DL_CONNECTIONS` with the used value, `WEB_DL_HEADLESS`, `WEB_DL_PROXY`/per-host proxies, `NOPECHA_KEY`,
+`TMDB_API_KEY`; secrets are shown as `set`, never printed), one line per host adapter with what has actually been proven,
+and then one verdict line: `verdict: READY` or `verdict: NOT READY (…)`. It exits 1 when something essential is missing
+(engine off, no Camoufox python, no browser build, download folder missing or not writable, under 1 GB free, no adapters).
+It starts no browser, makes no network request and changes nothing.
+
+Real output from this box (no `NOPECHA_KEY`, no `TMDB_API_KEY`):
+
+```
+download folder: /workspace/…/data/media/downloads (from settings)
+free space: 25.1 GB
+download folder writable: yes
+free space above 1 GB: yes
+browser binary: /workspace/homes/…/camoufox-bin
+camoufox python: /tmp/cfvenv/bin/python
+addon: NopeCHA: CAPTCHA Solver 0.6.1 at /tmp/noptcha
+env NOPECHA_KEY: not set
+env TMDB_API_KEY: not set
+env WEB_DL_CONNECTIONS: not set (used: 8)
+adapter streamtape (Streamtape): supported, proven (live download to a library file)
+adapter voe (Voe): supported, unresolved (DDoS-Guard + hCaptcha; never passed)
+…
+verdict: READY
+```
+
 ## The adapter interface
 
 An adapter is a pure object. It does no network I/O and starts no browser; tests can call it with saved data.
@@ -417,6 +452,37 @@ file:      …/downloads/streamtape LQYwpG81BwiRGOv/streamtape LQYwpG81BwiRGOv.m
   `status=unmatched` and the warning `TMDB is not configured; the file was imported as unmatched`. The file stays in the
   downloads folder; with a TMDb key the importer matches it and the wizard's title, year and type come from that.
 
+### Durable resume across a restart
+
+`<job>.state.json` sits beside the temp files: the real total, the segment count, the bytes each segment has, the final
+path, the page URL and the captured headers with the cookie value replaced by `[redacted]` (a file on disk never carries a
+session cookie). The segment files are the truth on restart, so a buffer lost in the crash cannot double-write.
+
+On start, `boot.ts` calls `resumeHostDownloads()`, which scans `<downloadDir>/temp` for `running` states, resolves the page
+again to get fresh cookies, and continues each segment from its own offset. A state whose server total no longer matches
+the recorded total restarts that file from zero with one log line (`the server total changed (X -> Y): restarting from
+zero`). A cancelled job leaves a `cancelled` state and is never picked up. Success deletes the segments and the state;
+a failure deletes both too.
+
+**Live crash and restart, 2026-12-11.** A download of the Streamtape file started at 15:27:20 with 8 connections. When it
+reached about 13 % the process was killed with `SIGKILL`, on purpose. The state file held `total 1526089411`, `connections
+8`, `segments [32437717, 26049997, 31456717, 3603917, 32249293, 20970956, 31690187, 31456715]` (sum `209915499`) and
+`"Cookie": "[redacted]"`. A new process called `resumeHostDownloads()` and continued:
+
+```
+[webdl] resuming Begum of Crime (2026) (cmxj53e6j0000s9tkcon22oau) from 209915499 byte(s)
+resume scan started 1 job(s): cmxj53e6j0000s9tkcon22oau
+[webdl] GET … -> 206 (bytes=575952984-763044707), wrote 187091724 byte(s)
+[webdl] GET … -> 206 (bytes=795752753-953805884), wrote 158053132 byte(s)
+[webdl] Begum of Crime (2026): 1526089411 byte(s) of 1526089411, 9 request(s) on 8 connection(s), probe full/mov,mp4,m4a,3gp,3g2,mj2/h264
+imported 1526089411/1526089411 (100.0%)
+MF cmxj5do1d0000… unmatched 1526089411 mov,mp4,m4a,3gp,3g2,mj2/h264 | path=…/downloads/Begum of Crime (2026)/Begum of Crime (2026).mkv
+```
+
+Wall clock 15:27:20.971 → 15:35:20.495 = **479 s** for 1,526,089,411 bytes including the crash and the restart (≈3.2 MB/s
+average). The first segment was already complete, so it made no request; the other seven started at their recorded offsets,
+not at zero. The state file disappeared and the temp folder was empty afterwards.
+
 **One caveat about the job row.** The CLI stopped polling at `completed` and exited, which killed the import that runs
 after it; I ran `importDownload` for that row separately (0.3 s, the row above). The CLI now waits for `imported` or
 `error` instead of exiting at `completed`.
@@ -619,7 +685,8 @@ the same components installed without Docker: Python venv with Camoufox, the GTK
 
 **Now proven live:** the whole last mile — segmented download with the captured headers, exact size check against
 `Content-Length`, ffprobe on a complete file, move into the downloads folder, `MediaFile` row — on the small plain-HTTP
-MP4 and on the 1.42 GiB Streamtape file (whose import I ran separately, see the caveat above).
+MP4 and on the 1.42 GiB Streamtape file (whose import I ran separately, see the caveat above), and again after a real
+`SIGKILL` mid-download where the restart continued from the saved segment offsets.
 
 **Still not proven:** a library *match* with title, year and type, because this box has no TMDb API key (the row is
 `unmatched`); the challenge click on a real Turnstile; Voe and Dood; a resume across a process restart (Range is used
