@@ -748,6 +748,64 @@ inside one job only).
 - The editor's live preview of the stream in the browser is not built; the file is downloaded, then played from the
   library.
 
+## Running it on a real server: the queue and the panel
+
+**`WEB_DL_MAX_JOBS` (default 2).** At most this many host downloads transfer at the same time. A start that finds a free
+slot begins at once; another one gets the row status `queued`, a log line with its place in line
+(`queued as #1 (limit 2)`), and starts in creation order when a slot frees (`starting from the queue`). Each transfer
+holds one resolved stream; the queue lives in the manager and survives a hot reload.
+
+**One job per page URL.** Starting the same page again while its row is `queued`, `downloading` or `metadata` does not
+create a second copy: the existing row is returned and one log line says so. Two different pages are two jobs.
+
+**Boot sweep.** `resumeHostDownloads()` runs the sweep before it resumes anything (`planSweep` in `webdl/queue.ts`):
+
+- a state file whose row is gone is deleted together with its temp file and segments (`removed an orphan state`);
+- a row left in `queued`, `downloading` or `metadata` with no state file and no live transfer becomes `interrupted`
+  (`marked interrupted (no transfer, no state file)`), so the panel can resume or cancel it;
+- a row with a state file is the durable resume: it continues from its segment offsets as before.
+
+**Cancel** (the square button on a queued or running host row) calls `DELETE ?deleteFiles=1`: it stops the transfer or
+leaves the queue, removes the temp file, every `<job>.seg.*`, the state file, and then the row. **Pause** also deletes the
+temp files; **Resume** calls the existing resolve-and-continue path and goes back through the queue.
+
+**The Downloads page** shows, for a host row: the status badge (`queued`, `downloading`, `interrupted`, `imported` or
+`error`), percent from the row, the measured MB/s (`↓`), `web host · no peers` instead of peers/ratio, the error text
+when it failed, and a Cancel button while it is queued or running. Resume appears for `interrupted`, `paused` and `error`.
+
+### The soak that was run here
+
+Three jobs started from one process with `WEB_DL_MAX_JOBS=2`: one real Streamtape page (`LQYwpG81BwiRGOv`, capped at
+25 MB so it ends quickly) and two real public MP4s (`download.samplelib.com/mp4/sample-5s.mp4`, 2,848,208 bytes, and
+`www.w3schools.com/html/mov_bbb.mp4`, 788,493 bytes) opened directly as streams.
+
+- Queue: `Soak Streamtape (capped): starting (1/2 transfer(s) active)`, `Soak sample A: starting (2/2 transfer(s) active)`,
+  `Soak sample B: queued as #1 (limit 2)`, then `cmxj6toc…: starting from the queue (2/2 active)` when a slot freed. Both
+  sample files arrived with 9 requests on 8 connections in about 3 s.
+- Duplicate: starting sample A a second time logged `… is already downloading as "Soak sample A" (cmxj6to8o…)` and returned
+  the same id (`same id: true`).
+- Cancel: a running job cancelled 120 ms after its start left `leftover after cancel: false` and an empty `temp` folder
+  (this first exposed a race: the aborted transfer wrote its state file just after the cleanup, so `cancelHostDownload`
+  now sweeps until nothing is left).
+- Sweep at boot: `[webdl] removed a stale state and its segments: …cmxj6to4i….part` (its row had already failed) and
+  `[webdl] Soak kill streamtape: marked interrupted (no transfer, no state file)`.
+- `SIGKILL` on the app during the Streamtape transfer left a state file claiming 248,573,547 bytes in 8 segments; the boot
+  logged `resuming Soak kill streamtape (cmxj70fda…) from 248573547 byte(s)`. **It then restarted the transfer from byte 0**
+  into `<job>.part` instead of appending to the segment files (a fresh resolve returns a signed URL that does not match the
+  one in the state), so byte-level continuation of an MP4 through a reboot is **not** proven by this run; only the HLS path
+  was proven to continue in an earlier chunk. Cancelling that run removed the 8 segment files, the temp file and the state
+  (`cancelled, temp files and state removed`, folder empty, no `ffmpeg`/Camoufox left in `ps`).
+
+The Streamtape page itself resolves (about 18 s) and serves ranged 206 responses; the 25 MB cap ends it with
+`The file is larger than the 25 MB cap for this run.`, which is the expected cap behaviour, not a failure of the link.
+
+### Tests for the queue and the panel
+
+`queue.test.ts` (11): the default of 2 and the guard against 0, two slots then a FIFO line, slot release to the next in
+line, no duplicate id, promote and remove, the reusable statuses, the boot sweep (mark, keep, orphan), and the panel labels
+and buttons. `cleanup.test.ts` (2): the temp file, all segments and the state file go, another job's files stay, and a
+missing file is not an error.
+
 ## On-demand playback: which source plays (`Stream source`)
 
 Settings → On-demand streaming has a **Stream source** select with exactly three values, stored in the same settings
