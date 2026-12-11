@@ -26,7 +26,7 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
   // Torrent streams: served by /api/ondemand/:id. Web host streams: proxied by /api/ondemand/web/:id. Both keep the
   // session alive with a heartbeat and cannot be transcoded on the server.
   const urls = web
-    ? { info: `/api/ondemand/web/${fileId}/info`, file: `/api/ondemand/web/${fileId}/file`, beat: `/api/ondemand/web/${fileId}` }
+    ? { info: `/api/ondemand/web/${fileId}/info`, file: `/api/ondemand/web/${fileId}/file`, beat: `/api/ondemand/web/${fileId}/beat` }
     : torrent
       ? { info: `/api/ondemand/${fileId}/info`, file: `/api/ondemand/${fileId}/file`, beat: `/api/ondemand/${fileId}` }
       : { info: `/api/media/${fileId}/info`, file: `/api/stream/${fileId}`, beat: "" };
