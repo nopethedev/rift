@@ -212,6 +212,34 @@ WEB_DL_HEADLESS=false npm run webdl:doctor
 before a browser starts and says: "A headed browser needs a display: set DISPLAY (a desktop session or Xvfb) or run with
 WEB_DL_HEADLESS=true." Windows and macOS always have a desktop session, so the check does not apply there.
 
+### Headed mode in the video-host image
+
+The `-webdl` image includes Xvfb, so a headless VPS needs no desktop. Its entrypoint starts the display only when you ask
+for a headed run:
+
+```bash
+docker run -d --name rift \
+  -p 3000:3000 -p 4100:4100 \
+  -v rift-data:/data -v rift-media:/media \
+  -e WEB_DL_HEADLESS=false \
+  ghcr.io/nopethedev/rift-webdl:main
+```
+
+- `WEB_DL_HEADLESS` unset or `true` (the default): the container starts no Xvfb and behaves exactly as before.
+- `WEB_DL_HEADLESS=false`: the entrypoint starts `Xvfb :99` (1280x800), waits for its socket, exports `DISPLAY` and
+then starts the app. `docker logs` shows `headed mode: Xvfb on :99 (1280x800x24)`. Camoufox then opens a real window on
+that display. Xvfb stops with the container (`tini -g` sends the stop signal to both).
+- `XVFB_DISPLAY` (default `:99`) and `XVFB_SCREEN` (default `1280x800x24`) change the display when `:99` clashes.
+- If Xvfb cannot start, the entrypoint says so in `docker logs`, does not set `DISPLAY`, and the admin test page shows
+the usual sentence: "A headed browser needs a display: set DISPLAY (a desktop session or Xvfb) or run with
+WEB_DL_HEADLESS=true." It never falls back to headless without saying so.
+
+**A display does not beat the Cloudflare wall by itself.** This image runs on a datacenter IP. A headed window with a real
+click can still be refused: in a test on this box the source's link page drew the "Verify you are human" box, but the
+widget sat in a closed shadow root, no iframe appeared in the DOM, and a click on the box did nothing. That is the IP
+being flagged, not a missing display. A residential proxy (`WEB_DL_PROXY`) or a solved `cf_clearance` cookie is still the
+way past it.
+
 ## Check the setup: `npm run webdl:doctor`
 
 One read-only command says what this machine can do:

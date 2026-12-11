@@ -26,6 +26,9 @@ RUN apt-get update \
       libnss3 libnspr4 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxcursor1 \
       libxi6 libatk-bridge2.0-0 libatspi2.0-0 libcups2 libdrm2 libxcb1 libpango-1.0-0 \
       libcairo2 libgdk-pixbuf-2.0-0 libglib2.0-0 libfontconfig1 libfreetype6 libdbus-1-3 \
+      # A virtual display for headed mode (WEB_DL_HEADLESS=false) plus the X client libraries Firefox draws with.
+      # No desktop, no window manager: Xvfb only.
+      xvfb libxcb-shm0 libxcb-render0 libxcb-glx0 libxrender1 libxtst6 libxext6 \
       fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/* \
  # yt-dlp (Rift Music on-demand engine A). Extractors age quickly: rebuild/pull to update.
@@ -97,11 +100,16 @@ ENV WHISPER_MODEL_DIR=/opt/whisper-models \
 COPY --from=camoufox /opt/camoufox /opt/camoufox
 COPY --from=camoufox /opt/camoufox-cache /opt/camoufox-cache
 COPY --from=camoufox /opt/camoufox-addons /opt/camoufox-addons
+COPY docker/webdl/entrypoint.sh /usr/local/bin/rift-webdl-entrypoint
 RUN mkdir -p /app/data /media /transcode /music-cache /sink /lavalink-config /opt/whisper-models /whisper-models \
+ # Xvfb writes its socket here; the folder must exist and be writable by the app user.
+ && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix \
+ && chmod 0755 /usr/local/bin/rift-webdl-entrypoint \
  && (node scripts/fetch-whisper-model.mjs Xenova/whisper-tiny /opt/whisper-models || echo "Whisper model not baked in (offline build?): it is downloaded on first use") \
  && chown -R node:node /app /media /transcode /music-cache /sink /lavalink-config /opt/whisper-models /whisper-models /opt/camoufox /opt/camoufox-cache /opt/camoufox-addons
 USER node
 EXPOSE 3000 4100
-ENTRYPOINT ["/usr/bin/tini", "--"]
+# -g: a stop signal goes to the app and to Xvfb; the entrypoint starts Xvfb only when WEB_DL_HEADLESS=false.
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/rift-webdl-entrypoint"]
 # web: `npm start` (applies DB migrations, then next start) | worker: `npm run start:worker`
 CMD ["npm", "start"]
