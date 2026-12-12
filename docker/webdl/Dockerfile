@@ -61,13 +61,17 @@ ENV WHISPER_MODEL_DIR=/opt/whisper-models \
 COPY docker/webdl/entrypoint.sh /usr/local/bin/rift-webdl-entrypoint
 # Only the cheap, code-shaped parts of the runtime belong here. The browser, python packages and system libraries come
 # from the base image and are never copied again.
-RUN mkdir -p /app/data /media /transcode /music-cache /sink /lavalink-config /opt/whisper-models /whisper-models \
+#
+# The `chown` lists the folders the app WRITES, never `/app` itself: a chown over `/app` copies every file of
+# `node_modules` and `.next` into this layer (it measured 506 MB), and that copy is re-pulled on every patch. The code is
+# readable by the app user as it is; only the cache and the data folders need to be writable.
+RUN mkdir -p /app/data /app/.next/cache /media /transcode /music-cache /sink /lavalink-config /opt/whisper-models /whisper-models \
  # Xvfb writes its socket here; the folder must exist and be writable by the app user (the base image makes it, this
  # keeps the image correct even when an older base tag is pinned).
  && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix \
  && chmod 0755 /usr/local/bin/rift-webdl-entrypoint \
  && (node scripts/fetch-whisper-model.mjs Xenova/whisper-tiny /opt/whisper-models || echo "Whisper model not baked in (offline build?): it is downloaded on first use") \
- && chown -R node:node /app /media /transcode /music-cache /sink /lavalink-config /opt/whisper-models /whisper-models
+ && chown -R node:node /app/data /app/.next/cache /media /transcode /music-cache /sink /lavalink-config /opt/whisper-models /whisper-models
 USER node
 EXPOSE 3000 4100
 # -g: a stop signal goes to the app and to Xvfb; the entrypoint starts Xvfb only when WEB_DL_HEADLESS=false.
