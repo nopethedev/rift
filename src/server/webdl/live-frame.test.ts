@@ -1,0 +1,126 @@
+/**
+ * The watch on a host row: live frames while the browser picks the host, and the one sentence a row ends with.
+ *
+ * The owner could not see the browser unless a challenge was stuck, and a challenge failure left him with no place to go.
+ * These tests keep the frames flowing during the resolve, the frame files inside the job's own temp folder, and the row
+ * error pointing at Calibrations.
+ */
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { resolveHostUrl } from "./resolve";
+import { frameFileFor, frameMetaFileFor, rowErrorText, stderrTailOf, tempDirFor } from "./manager";
+import { removeJobTemp } from "./cleanup";
+import { memoryStore } from "./cache";
+import { voeFixture } from "./fixtures";
+import { forgetDomains } from "./domains";
+
+const ROOT = path.join(process.cwd(), "scripts");
+
+/** The server asks for frames on every real resolve, and forwards each one. */
+describe("live frames during a resolve", () => {
+  it("asks the sidecar for frames and hands each one to the row", async () => {
+    forgetDomains();
+    const f = voeFixture();
+    let asked: { frames?: boolean; onFrame?: (frame: { data: string; url: string }) => void } = {};
+    const seen: Array<{ data: string; url: string }> = [];
+    const { stream } = await resolveHostUrl("https://voe.sx/e/fixture1", {
+      store: memoryStore(),
+      frames: true,
+      onFrame: (frame) => seen.push(frame),
+      // The session factory receives the options the engine would run with, so this reads exactly what a real job sends.
+      session: (options) => {
+        asked = options;
+        options.onFrame?.({ data: "FRAME1", url: f.pageUrl });
+        return {
+          result: Promise.resolve({
+            finalUrl: f.pageUrl,
+            title: f.title,
+            html: f.html,
+            requests: f.requests,
+            userAgent: f.userAgent,
+            cookies: f.cookies,
+            challenge: "solved",
+            log: [],
+            json: [],
+          }),
+          click: () => {},
+          stop: () => {},
+        };
+      },
+      fetchImpl: (async () => new Response("#EXTM3U\n", { status: 200 })) as typeof fetch,
+    });
+    expect(asked.frames).toBe(true);
+    expect(typeof asked.onFrame).toBe("function");
+    expect(seen).toEqual([{ data: "FRAME1", url: f.pageUrl }]);
+    expect(stream.host).toBe("voe");
+  });
+
+  it("keeps the frame file with the job and deletes it with the job", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "rift-frame-"));
+    mkdirSync(tempDirFor(dir), { recursive: true });
+    const id = "job-1";
+    const frame = frameFileFor(dir, id);
+    const meta = frameMetaFileFor(dir, id);
+    writeFileSync(frame, Buffer.from("jpeg bytes"));
+    writeFileSync(meta, JSON.stringify({ url: "https://voe.sx/e/x", at: 1 }));
+    // Both live in the temp folder next to `<id>.part`, never in the library.
+    expect(path.dirname(frame)).toBe(tempDirFor(dir));
+    expect(readdirSync(tempDirFor(dir)).sort()).toEqual([`${id}.frame.jpg`, `${id}.frame.json`]);
+    const temp = path.join(tempDirFor(dir), `${id}.part`);
+    writeFileSync(temp, "partial");
+    await removeJobTemp({ temp });
+    expect(readdirSync(tempDirFor(dir))).toEqual([]);
+  });
+});
+
+describe("the row error a challenge leaves", () => {
+  it("ends with the place to fix it, and only for a challenge", () => {
+    const challenge = rowErrorText("challenge: unsolved after 25.0 s: the page stayed behind a Cloudflare challenge.");
+    expect(challenge.endsWith("open Calibrations to fix this host")).toBe(true);
+    // One full stop before the sentence, never two.
+    expect(challenge).not.toContain(".. ");
+    expect(rowErrorText("challenge: unsolved after 25 s — no click came")).toContain("open Calibrations to fix this host");
+    // A plain failure keeps its own words.
+    expect(rowErrorText("Not enough free disk space (120 MB free).")).toBe("Not enough free disk space (120 MB free).");
+    // Already said: never twice.
+    expect(rowErrorText(challenge)).toBe(challenge);
+  });
+
+  it("keeps the last 20 stderr lines for the note", () => {
+    const lines = Array.from({ length: 25 }, (_, i) => `err ${i + 1}`);
+    expect(stderrTailOf({ ending: { stderr: lines } })?.split("\n")).toHaveLength(20);
+    expect(stderrTailOf({ ending: { stderr: [] } })).toBeNull();
+    expect(stderrTailOf(new Error("plain"))).toBeNull();
+  });
+});
+
+/** The sidecar itself: the ring the owner must see, the watch during the source call, and the two start events. */
+describe("the sidecar draws and reports", () => {
+  const py = readFileSync(path.join(ROOT, "camoufox", "capture.py"), "utf8");
+
+  it("draws a red ring of about 18 px radius and 3 px stroke around the pointer", () => {
+    expect(py).toContain("POINTER_RADIUS = 18");
+    expect(py).toContain("POINTER_STROKE = 3");
+    expect(py).toContain("border:${S}px solid #ff2d2d");
+    expect(py).toContain("border-radius:50%");
+    expect(py).toContain("__riftPointerFlash");
+  });
+
+  it("watches the browser at about two frames a second, on the source call too", () => {
+    expect(py).toContain("FRAME_INTERVAL_S = 0.5");
+    // The API mode pumps frames as well: the source page is watched, not only a stuck challenge.
+    const api = py.slice(py.indexOf("async def run_api_main"));
+    expect(api).toContain("pump_frames(page");
+    expect(api).toContain("install_pointer(page)");
+  });
+
+  it("reports its display and the browser start before anything else can fail", () => {
+    expect(py).toContain('"type": "start"');
+    expect(py).toContain('"type": "browser"');
+    expect(py).toContain("emit_start(headless)");
+    // Two places start a browser: the host page and the source call.
+    expect(py.match(/emit_browser_started\(\)/g)?.length).toBe(3);
+  });
+});

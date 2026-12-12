@@ -60,6 +60,131 @@ admin wizard  ──POST (start)──►  ffmpeg -c copy  ──►  <downloadD
 Cookies never go to the browser. `resolve` stores the stream and its headers in a server-side map for 15 minutes under a
 UUID; the wizard gets only the header names.
 
+## The rows say what really happened (2026-12-12)
+
+Every failed row used to say **"the browser exited without a result"**. That sentence hid the cause. It is gone. A failed
+row now carries the real ending: the sidecar exit code and its signal, the stage it reached, the display it had, whether the
+browser process started, and the last 20 lines of the sidecar's stderr. The same sentence goes to `/admin/test`, and the
+stderr tail is also written into the row note, so nothing is dropped.
+
+What the new errors look like (real text from this build):
+
+```
+sidecar exited 137 (SIGKILL — likely out of memory: the container killed it) before stage extraction at https://…
+— display: :99 (headed); the browser started — stderr: Killed
+
+sidecar exited 134 (SIGABRT — the browser crashed (abort)) before stage nav at https://…
+— display: not set (headless); the browser did not start — stderr: …
+
+sidecar exited 1 before stage nav at http://…/ — display: not set (headless); the browser did not start
+— stderr: Traceback (most recent call last): |   File "capture.py", line 82 … | TypeError: not enough arguments for format string
+```
+
+- `137` / `SIGKILL` → named as **out of memory**: the container killed it.
+- `134` / `SIGABRT`, `139` / `SIGSEGV` → named as **a crash**.
+- A negative code (`-9`) and `137` mean the same death; both are named by signal.
+- A sidecar that dies before it reported any stage says `before stage nav`: navigation is always the first step.
+- The display line says `not set (headed)` when a headed browser was asked for and no `DISPLAY` was there.
+
+To see all of it in one block, run the doctor on the server (one command, it prints the display, the browser, memory, disk
+and a real 5 second browser start):
+
+```bash
+WEB_DL_HEADLESS=false docker exec rift npm run webdl:doctor
+```
+
+The image starts Xvfb itself when `WEB_DL_HEADLESS=false`, and its boot line names the display the browser will use
+(`headed mode: Xvfb on :99 (1280x800x24)`).
+
+## The source API is behind Cloudflare too (2026-12-12)
+
+`primesrc.me/api/v1/l?key=…` now answers a challenge page, so the source fetch uses the same cleared session as the host
+pages. An HTML challenge body (Cloudflare, Turnstile, "Just a moment", "Attention Required", a JS-only gate) is never
+parsed as JSON and never reported as "not JSON":
+
+- the owner's saved click for that source host goes down first, inside the browser;
+- a stall can be handed to the owner, exactly like a host page;
+- the API call is retried **once** with the cookies that cleared session exported, for that host only;
+- the cleared JSON answer is cached for the link TTL (`WEB_DL_LINK_TTL_MS`, 5 minutes by default);
+- a challenge page is never cached.
+
+Proven on the fixture host, which now answers `/api/l?key=…` with a Cloudflare-shaped challenge page (403,
+`cf-mitigated: challenge`, `<title>Just a moment...</title>`) until the session clears it:
+
+```
+log: strategy 1: in-page fetch from the page that passed the challenge
+strategy same-context: HTTP 403, 0/1 JSON answer(s); first body: <!doctype html>… <title>Just…
+log: strategy 3: navigate the tab to the API URL
+log: http://127.0.0.1:8899/api/l: the challenge cleared itself; asking again
+strategy navigate: HTTP 200, 1/1 JSON answer(s)
+cookies: fixture_clear=1
+json 200 [{"link":"http://127.0.0.1:8899/v/abZBM","host":"luluvdoo.com","host_id":68}]
+```
+
+![The source API's challenge page in the browser, with the pointer ring on it](images/webdl-source-challenge-frame.jpg)
+
+Run it yourself:
+
+```bash
+WEB_DL_LIVE=1 CAMOUFOX_PYTHON=/opt/camoufox/bin/python \
+  npx vitest run src/server/webdl/sources/source-challenge.live.test.ts
+```
+
+## Watch the browser pick the host (2026-12-12)
+
+Frames no longer wait for a stuck challenge. While a row resolves, the sidecar sends about two small JPEG frames a second
+from the source call and from the host page. The newest one is written over one file in the job's temp folder
+(`<job>.frame.jpg` plus `<job>.frame.json` with the URL), the row shows it with a `live` label and the current URL, and both
+files are deleted with the job (`<job>.frame.` is in the cleanup prefixes).
+
+The pointer is drawn into the frame: a red ring, 18 px radius, 3 px stroke, that follows the mouse and fades a little after
+each move. A click adds a short expanding flash, so the owner can see where the browser clicked. A click forwarded from the
+owner's own frame lands at the same spot and shows the same ring.
+
+![A live frame during a resolve: the host page with the red pointer ring](images/webdl-live-frame-ring.jpg)
+
+## Calibrations: one page, one card, one button (2026-12-12)
+
+- **Calibrations** is in the admin navigation, next to Downloads, always visible (`/admin/calibrations`). It lists every
+  saved click with its host, pattern, purpose, when it was saved, `used N times` and a delete button, plus the line that
+  says how it works: when a challenge stalls, the row gives you a live frame, you tap the spot, you press **Send this
+  click**, and it is saved for that host.
+- A waiting row shows a card that says **Rift needs one click**, with the frame, a tap target, the seconds left, and one
+  **Send this click** button. `/admin/test` shows the same card.
+- `/admin/downloads` links to the list, and a challenge failure ends with `open Calibrations to fix this host`.
+
+## Small pulls: the base image (2026-12-12)
+
+Every small patch used to pull about 3 GB, because the Camoufox browser sat in the same image layer as the code. The image
+is split in two:
+
+- `ghcr.io/nopethedev/rift-webdl-base:<version>` — python, Camoufox and its browser download, ffmpeg, Xvfb, the GTK stack,
+  the NopeCHA addon. Built by `.github/workflows/webdl-base.yml` (manual dispatch, or a push that changes
+  `docker/webdl/base.Dockerfile`), and changed only when a base file or the Camoufox version changes.
+- `ghcr.io/nopethedev/rift-webdl` — `FROM` that base plus the code, the Prisma client and the built app. A normal commit
+  changes only that thin top layer.
+
+The webdl build now runs only when its own files change (`docker/webdl/**`, `src/server/webdl/**`, `scripts/camoufox/**`,
+`scripts/fixtures/**`, `package.json`, `package-lock.json`) or on a manual dispatch, never on every commit.
+
+See the real sizes yourself (the numbers the PR quotes come from exactly these commands):
+
+```bash
+# the whole image and the base it sits on
+docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl:sha-<short>
+docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl-base:1
+
+# a measured pull of each, from the registry
+time docker pull ghcr.io/nopethedev/rift-webdl:sha-<short>
+time docker pull ghcr.io/nopethedev/rift-webdl-base:1
+
+# the layers a patch adds above the base
+docker history --no-trunc ghcr.io/nopethedev/rift-webdl:sha-<short> | head
+```
+
+Pull the base once on the VPS; after that a patch pulls only the top layers. If the base tag is missing, the webdl job
+fails on purpose and says to run the base workflow first.
+
 ## Source provider: a title id instead of a pasted URL
 
 The operator does not have to find a host page. `src/server/webdl/sources/` asks a source provider where the servers are

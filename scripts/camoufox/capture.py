@@ -73,7 +73,110 @@ NOPECHA_WAIT_S = 20.0
 FRAME_MAX_WIDTH = 1280
 FRAME_PAINT_CAP_S = 3.0
 FRAME_PAINT_SETTLE_S = 0.4
-FRAME_INTERVAL_S = 0.3
+# About two frames a second while the browser works: cheap enough to stream during a real resolve.
+FRAME_INTERVAL_S = 0.5
+# The pointer ring the owner sees in every frame: a click must be visible, not invisible automation.
+POINTER_RADIUS = 18
+POINTER_STROKE = 3
+
+POINTER_JS = """
+(() => {
+  if (window.__riftPointer) return;
+  const R = __R__;
+  const S = __S__;
+  let ring = null, flash = null, timer = null;
+  const ensure = () => {
+    if (!document.body) return null;
+    if (!ring) {
+      ring = document.createElement('div');
+      ring.setAttribute('data-rift-pointer', '1');
+      ring.style.cssText = `position:fixed;left:0;top:0;width:${R * 2}px;height:${R * 2}px;border:${S}px solid #ff2d2d;` +
+        'border-radius:50%;pointer-events:none;z-index:2147483647;transform:translate(-50%,-50%);opacity:0;' +
+        'transition:opacity .45s ease-out;box-sizing:border-box';
+      flash = document.createElement('div');
+      flash.setAttribute('data-rift-flash', '1');
+      flash.style.cssText = `position:fixed;left:0;top:0;width:${R * 2}px;height:${R * 2}px;border:${S}px solid #ff2d2d;` +
+        'border-radius:50%;pointer-events:none;z-index:2147483646;transform:translate(-50%,-50%);opacity:0;box-sizing:border-box';
+      document.body.appendChild(flash);
+      document.body.appendChild(ring);
+    }
+    return ring;
+  };
+  const place = (x, y) => {
+    const el = ensure();
+    if (!el) return;
+    el.style.left = x + 'px';
+    el.style.top = y + 'px';
+    flash.style.left = x + 'px';
+    flash.style.top = y + 'px';
+    el.style.opacity = '1';
+    clearTimeout(timer);
+    // A short fade after each move: the ring stays faintly visible, so a still frame still shows the pointer.
+    timer = setTimeout(() => { el.style.opacity = '0.35'; }, 600);
+  };
+  window.__riftPointer = place;
+  window.__riftPointerFlash = () => {
+    const el = ensure();
+    if (!el) return;
+    flash.style.transition = 'none';
+    flash.style.opacity = '0.9';
+    flash.style.transform = 'translate(-50%,-50%) scale(1)';
+    requestAnimationFrame(() => {
+      flash.style.transition = 'opacity .6s ease-out, transform .6s ease-out';
+      flash.style.opacity = '0';
+      flash.style.transform = 'translate(-50%,-50%) scale(2.2)';
+    });
+  };
+  addEventListener('mousemove', (e) => place(e.clientX, e.clientY), true);
+  addEventListener('mousedown', (e) => { place(e.clientX, e.clientY); window.__riftPointerFlash(); }, true);
+  addEventListener('DOMContentLoaded', () => { ensure(); });
+})();
+""".replace("__R__", str(POINTER_RADIUS)).replace("__S__", str(POINTER_STROKE))
+
+
+async def install_pointer(page) -> None:
+    """Draw the ring the owner sees in every frame. Never raises: a page without a body just has no ring yet."""
+    try:
+        await page.add_init_script(POINTER_JS)
+        await page.evaluate(POINTER_JS)
+    except Exception:  # noqa: BLE001 - a missing ring must never stop a capture
+        pass
+
+
+# Where the ring last sat, as a fraction of the frame: every screenshot puts it back there, so a page that navigated
+# (the source API call, a challenge that moved on) still shows the pointer instead of an empty frame.
+POINTER_POS = [0.5, 0.5]
+
+
+async def place_pointer(page, x: float | None = None, y: float | None = None) -> None:
+    """Put the ring at a point (or where it last was), so every frame shows where the pointer is."""
+    try:
+        if x is not None and y is not None:
+            POINTER_POS[0] = max(0.0, min(1.0, x))
+            POINTER_POS[1] = max(0.0, min(1.0, y))
+        width, height = _viewport(page)
+        await page.evaluate(
+            "([x, y]) => { if (window.__riftPointer) window.__riftPointer(x, y); }",
+            [POINTER_POS[0] * width, POINTER_POS[1] * height],
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def emit_start(headless: bool) -> None:
+    """First line of every run: which display the browser will use. The Node side repeats it when the sidecar dies."""
+    emit(
+        {
+            "type": "start",
+            "display": os.environ.get("DISPLAY") or None,
+            "headless": bool(headless),
+        }
+    )
+
+
+def emit_browser_started() -> None:
+    """The browser process is really up: a run that never gets this line died before the browser started."""
+    emit({"type": "browser", "started": True, "display": os.environ.get("DISPLAY") or None})
 
 
 # The one job for this process, and the clicks the admin sends while it runs. A live calibration session keeps stdin open
@@ -582,7 +685,17 @@ async def apply_point(page, point: dict) -> bool:
     if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
         return False
     width, height = _viewport(page)
+    # Move like a person first, so the ring in the next frame sits where the click lands, then flash it.
+    try:
+        await page.mouse.move(x * width, y * height, steps=6)
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no pointer target
+        pass
     await page.mouse.click(x * width, y * height)
+    try:
+        await place_pointer(page, x, y)
+        await page.evaluate("() => { if (window.__riftPointerFlash) window.__riftPointerFlash(); }")
+    except Exception:  # noqa: BLE001
+        pass
     log(f"clicked the saved point ({x:.3f}, {y:.3f}) of the frame")
     return True
 
@@ -709,6 +822,8 @@ async def wait_for_paint(page, cap_s: float = FRAME_PAINT_CAP_S, settle_s: float
 async def grab_frame(page) -> bytes:
     """One JPEG of what the page shows, taken by the browser itself (works under Xvfb and headless), retried once."""
     await wait_for_paint(page)
+    # The ring goes back to where the pointer last was, so a frame taken after a navigation still shows it.
+    await place_pointer(page)
     reason = "no reason given"
     for attempt in (1, 2):
         try:
@@ -785,9 +900,15 @@ def safe_url(page) -> str:
 
 
 async def pump_frames(page, stop: asyncio.Event) -> None:
-    """Emit a JPEG frame about twice a second until `stop` is set. A failed shot is reported once, then retried."""
+    """Emit a JPEG frame about twice a second until `stop` is set or the page closes. A failed shot is reported once."""
     reported = False
     while not stop.is_set():
+        # A closed page means the attempt ended: stop the pump instead of failing forever on a dead page.
+        try:
+            if page.is_closed():
+                return
+        except Exception:  # noqa: BLE001
+            return
         ok = await emit_frame(page)
         if not ok and not reported:
             reported = True
@@ -870,6 +991,8 @@ async def run_attempt(
             emit({"type": "nopecha", "loaded": False, "detail": detail})
 
         page = await context.new_page()
+        emit_browser_started()
+        await install_pointer(page)
         page.on("response", lambda r: asyncio.create_task(handle_response(r)))
 
         stop_frames = asyncio.Event()
@@ -928,6 +1051,7 @@ async def watch_page(
         log(f"stage nav ({url}): {reason}")
         return attempt_failure(page, requests, started, reason, "nav", url)
     log(f"loaded {page.url}")
+    await place_pointer(page)
     # The first picture of the page: the panel shows the site, not an empty box, even while it still loads.
     if frames:
         await emit_frame(page, "open")
@@ -1190,12 +1314,16 @@ async def run_api_main(
                 nopecha = await setup_nopecha(context)
                 emit({"type": "nopecha", **nopecha})
                 page = await context.new_page()
+                emit_browser_started()
+                await install_pointer(page)
+                # The source step is watched too: the owner sees the page the API call really lands on. The pump stops
+                # by itself when this page closes, so a finished attempt leaves no frame task behind.
+                if frames:
+                    asyncio.create_task(pump_frames(page, asyncio.Event()))
                 nav_ms = int(max(5_000, min(60_000, (hard_end - time.monotonic()) * 1000)))
                 await page.goto(origin_url, wait_until="domcontentloaded", timeout=nav_ms)
+                await place_pointer(page)
                 log(f"api session on {page.url}")
-                # The source step gets its own frame: the origin page or the challenge page it shows.
-                if frames:
-                    await emit_frame(page, "source")
                 state, reason, _how, _secs = await solve_challenge(page, rng, time.monotonic() + budget_s)
                 log(f"api session: challenge {state} ({reason or 'no challenge'})")
                 if frames:
@@ -1323,6 +1451,8 @@ async def main() -> int:
 
     rng = random.Random()
     start = time.monotonic()
+    # The first line of the run: which display the browser will use. The Node side repeats it if the sidecar dies.
+    emit_start(headless)
     launch: dict = {"headless": headless, "humanize": humanize, "locale": locale}
     if not headless:
         # A real desktop window, not a fixed viewport: Camoufox then leaves the page at the window size it draws.

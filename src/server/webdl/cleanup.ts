@@ -19,7 +19,8 @@ export async function removeJobTemp(input: TempFilesInput): Promise<TempCleanRes
   const removed: string[] = [];
   const dir = input.tempDir ?? path.dirname(input.temp);
   const job = path.basename(input.temp).replace(/\.part$/, "");
-  const prefixes = [`${job}.seg.`, `${job}.part.`];
+  // `${job}.frame.` is the live frame and its URL note: the watch dies with the job, never left on disk.
+  const prefixes = [`${job}.seg.`, `${job}.part.`, `${job}.frame.`];
   await rm(input.temp, { force: true });
   for (const name of await readdir(dir).catch(() => [] as string[])) {
     if (prefixes.some((p) => name.startsWith(p))) {
@@ -35,7 +36,7 @@ export async function removeJobTemp(input: TempFilesInput): Promise<TempCleanRes
 export async function hasJobFiles(input: TempFilesInput): Promise<boolean> {
   const dir = input.tempDir ?? path.dirname(input.temp);
   const job = path.basename(input.temp).replace(/\.part$/, "");
-  const prefixes = [`${job}.seg.`, `${job}.part.`];
+  const prefixes = [`${job}.seg.`, `${job}.part.`, `${job}.frame.`];
   const names = await readdir(dir).catch(() => [] as string[]);
   return names.some((n) => n === path.basename(input.temp) || n === `${job}.state.json` || prefixes.some((p) => n.startsWith(p)));
 }

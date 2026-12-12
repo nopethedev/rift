@@ -99,22 +99,102 @@ export interface CaptureStage {
 }
 
 /**
- * The one sentence a failed capture gives: `stage extraction (https://…): page had no player and no challenge`. A bare
- * `Camoufox exited with code null` tells the owner nothing, so the stage always leads and the exit detail only follows.
+ * How the sidecar ended. The owner saw "the browser exited without a result" for every row and it hid the cause: the exit
+ * code, the signal, the display, whether a browser ever started, and the last stderr lines now travel together, so one row
+ * says what really happened.
  */
-export function captureFailureText(
-  stage: CaptureStage | null | undefined,
-  fallback: string | null | undefined,
-  url: string,
-  exitCode?: number | null,
-): string {
-  const tail = (fallback ?? "").trim();
-  if (stage) {
-    const extra = exitCode !== null && exitCode !== undefined ? ` (browser exit code ${exitCode})` : "";
-    return `stage ${stage.stage} (${stage.url || url}): ${stage.reason}${extra}`;
-  }
-  if (tail) return `browser exited without a result (${tail}) — url ${url}`;
-  return `browser exited without a result — url ${url}`;
+export interface SidecarEnding {
+  /** The sidecar's exit code, or null when a signal killed it. */
+  code: number | null;
+  /** `SIGKILL`, `SIGABRT`, …, or null when the sidecar exited on its own. */
+  signal: string | null;
+  /** The last 20 lines of the sidecar's stderr, oldest first. */
+  stderr: string[];
+  /** The display the sidecar reported, else the one this process has. */
+  display: string | null;
+  headless: boolean;
+  /** Did the sidecar get as far as starting the browser process? */
+  browserStarted: boolean;
+  /** The stage the capture reached, or null when it died before any stage. */
+  stage: CaptureStageName | null;
+}
+
+/** How many stderr lines a row keeps. Enough to name a real cause, short enough for a row note. */
+export const STDERR_TAIL_LINES = 20;
+
+/** Signal number → name. Node reports a signal death as -9 (SIGKILL) or as 137 (128 + 9); both land here. */
+const SIGNAL_BY_NUMBER: Record<number, string> = {
+  1: "SIGHUP",
+  2: "SIGINT",
+  3: "SIGQUIT",
+  4: "SIGILL",
+  6: "SIGABRT",
+  9: "SIGKILL",
+  11: "SIGSEGV",
+  15: "SIGTERM",
+};
+
+/** What each fatal signal usually means here, in the owner's words. */
+const SIGNAL_REASON: Record<string, string> = {
+  SIGKILL: "likely out of memory: the container killed it",
+  SIGABRT: "the browser crashed (abort)",
+  SIGSEGV: "the browser crashed (segfault)",
+  SIGILL: "the browser crashed (illegal instruction)",
+  SIGTERM: "something stopped the process",
+};
+
+/** The signal name for an exit that a signal ended, in either shape Node reports it (code 137, or -9). */
+export function exitSignal(code: number | null, signal: string | null): string | null {
+  if (signal) return signal;
+  if (code === null) return null;
+  // -9 → signal 9, 137 → signal 9: the same death, two shapes.
+  if (code < 0) return SIGNAL_BY_NUMBER[-code] ?? `signal ${-code}`;
+  if (code > 128) return SIGNAL_BY_NUMBER[code - 128] ?? `signal ${code - 128}`;
+  return null;
+}
+
+/** The last `lines` non-empty stderr lines, oldest first. */
+export function stderrTail(text: string, lines = STDERR_TAIL_LINES): string[] {
+  const all = text
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+  return all.slice(-lines);
+}
+
+/**
+ * The one sentence a failed capture gives. It never says "without a result": it names the exit code, the signal when one
+ * ended the process (137 = out of memory, 134 = a crash), the stage that was reached, the display and whether a browser
+ * started, and it ends with the last 20 stderr lines.
+ *
+ *   sidecar exited 137 (SIGKILL — likely out of memory: the container killed it) before stage extraction at https://…
+ *   — display: :99 (headed); the browser did not start — stderr: line one | line two
+ */
+export function sidecarFailureText(input: { ending: SidecarEnding; url: string; stageReason?: string | null }): string {
+  const { ending } = input;
+  const signal = exitSignal(ending.code, ending.signal);
+  const signalNote = signal ? ` (${signal}${SIGNAL_REASON[signal] ? ` — ${SIGNAL_REASON[signal]}` : ""})` : "";
+  const code = ending.code === null ? "no code" : String(ending.code);
+  const stage = ending.stage ?? "nav";
+  const where = `before stage ${stage} at ${input.url}`;
+  const reason = input.stageReason?.trim() ? `: ${input.stageReason.trim()}` : "";
+  const display = ending.display ? `${ending.display} (${ending.headless ? "headless" : "headed"})` : `not set (${ending.headless ? "headless" : "headed"})`;
+  const browser = ending.browserStarted ? "the browser started" : "the browser did not start";
+  const stderr = ending.stderr.length ? ending.stderr.join(" | ") : "(no stderr)";
+  return `sidecar exited ${code}${signalNote} ${where}${reason} — display: ${display}; ${browser} — stderr: ${stderr}`;
+}
+
+/**
+ * Backwards-compatible alias for the old name: the same sentence, built from an ending. Kept so one failure path exists.
+ */
+export function captureFailureText(ending: SidecarEnding, url: string, stageReason?: string | null): string {
+  return sidecarFailureText({ ending, url, stageReason });
+}
+
+/** The sidecar's own report of the display it will use, and of the moment the browser process is up. */
+interface SidecarStart {
+  display: string | null;
+  headless: boolean;
 }
 
 export interface CaptureResult {
@@ -142,6 +222,8 @@ export interface CaptureResult {
   calibrationUsed?: "challenge" | "extract";
   /** Where the capture died (nav, challenge, extraction), with the URL and a plain reason. Never a bare exit code. */
   stage?: CaptureStage | null;
+  /** How the sidecar ended: exit code, signal, display, browser start, stderr tail. */
+  ending?: SidecarEnding;
 }
 
 const DEFAULT_TIMEOUT = 90_000;
@@ -268,6 +350,21 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
   let stage: CaptureStage | null = null;
   let stderr = "";
   let failure: string | null = null;
+  // The sidecar's own report: which display it uses, and whether the browser process ever came up.
+  let start: SidecarStart | null = null;
+  let browserStarted = false;
+  let exitCode: number | null = null;
+  let exitBySignal: string | null = null;
+  /** The ending, built once the process is gone. Every failure sentence is made from it. */
+  const endingOf = (): SidecarEnding => ({
+    code: exitCode,
+    signal: exitBySignal,
+    stderr: stderrTail(stderr),
+    display: start?.display ?? process.env.DISPLAY ?? null,
+    headless: start?.headless ?? (opts.headless ?? headlessFrom(process.env.WEB_DL_HEADLESS)),
+    browserStarted,
+    stage: stage?.stage ?? null,
+  });
   let calibrationUsed: CaptureResult["calibrationUsed"];
   let frameError: string | null = null;
   const json: CapturedJson[] = [];
@@ -328,6 +425,15 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
           continue;
         }
         switch (ev.type) {
+          case "start":
+            // The sidecar says which display it will use before it does anything else.
+            start = { display: ev.display ? String(ev.display) : null, headless: Boolean(ev.headless) };
+            log.push(`sidecar start: display ${start.display ?? "not set"} (${start.headless ? "headless" : "headed"})`);
+            break;
+          case "browser":
+            browserStarted = Boolean(ev.started);
+            log.push(browserStarted ? "the browser process started" : "the browser process did not start");
+            break;
           case "log":
             log.push(String(ev.message));
             break;
@@ -457,25 +563,40 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
       }
     });
     child.stderr.on("data", (chunk: Buffer) => {
-      stderr = (stderr + chunk.toString("utf8")).slice(-4000);
+      // Keep a long tail: the last 20 lines are what names a real cause (an import error, a missing library, OOM noise).
+      stderr = (stderr + chunk.toString("utf8")).slice(-20_000);
     });
-    child.once("close", (code) => {
+    child.once("close", (code, signal) => {
       clearTimeout(killTimer);
       opts.signal?.removeEventListener("abort", onAbort);
-      if (code !== 0 && !requests.length && !html && !json.length) {
-        const tail = stderr.trim().split("\n").slice(-4).join(" | ");
-        // The stage leads the sentence; the exit code is a suffix, never the whole reason.
-        return reject(new WebdlError(captureFailureText(stage, failure ?? tail, opts.pageUrl, code), 502, "engine-failed"));
+      exitCode = code;
+      exitBySignal = signal ?? null;
+      if ((code !== 0 || signal) && !requests.length && !html && !json.length) {
+        const ending = endingOf();
+        const reason = failure ?? stage?.reason ?? null;
+        const error = new WebdlError(sidecarFailureText({ ending, url: opts.pageUrl, stageReason: reason }), 502, "engine-failed");
+        // The row note keeps the same tail, so a long stderr is never dropped on the floor.
+        (error as WebdlError & { ending?: SidecarEnding }).ending = ending;
+        return reject(error);
       }
       resolve();
     });
   });
 
   if (!html && !requests.length && !json.length) {
-    throw new WebdlError(captureFailureText(stage, failure ?? "empty capture", opts.pageUrl), 502, "empty-capture");
+    const ending = endingOf();
+    // The stage is written inside the event handler, so read it through a wider type here (TypeScript narrows it to null).
+    const reached = stage as unknown as CaptureStage | null;
+    const error = new WebdlError(
+      sidecarFailureText({ ending, url: opts.pageUrl, stageReason: failure ?? reached?.reason ?? "the sidecar sent nothing" }),
+      502,
+      "empty-capture",
+    );
+    (error as WebdlError & { ending?: SidecarEnding }).ending = ending;
+    throw error;
   }
 
-  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed, frameError, stage };
+  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed, frameError, stage, ending: endingOf() };
   })();
   return { result, send: (line) => send(line), stop: () => stop() };
 }

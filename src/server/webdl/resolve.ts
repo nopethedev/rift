@@ -44,6 +44,13 @@ export interface ResolveOptions {
   handoffMs?: number;
   /** The handoff changed phase. */
   onHandoff?: (event: HandoffEvent) => void;
+  /**
+   * Watch the browser while it works: about two small JPEG frames a second, from the source call to the host page. A real
+   * row writes the newest one over one file, so the owner sees the browser pick the host, not only a stuck challenge.
+   */
+  frames?: boolean;
+  onFrame?: (frame: { data: string; url: string }) => void;
+  onFrameError?: (reason: string) => void;
 }
 
 export interface ResolveResult {
@@ -156,6 +163,10 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
       userAgent: clearance?.userAgent,
       handoffMs: opts.handoffMs ?? 0,
       onHandoff: opts.onHandoff,
+      // The row is watched while the browser picks the host, not only once a challenge is stuck.
+      frames: opts.frames ?? false,
+      onFrame: opts.onFrame,
+      onFrameError: opts.onFrameError,
       ...extra,
     };
     const session = opts.session?.(options);

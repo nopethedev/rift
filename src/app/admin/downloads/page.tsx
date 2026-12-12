@@ -1,6 +1,7 @@
 "use client";
 import { useRef, useState } from "react";
-import { ChevronDown, FileDown, Link2, Pause, Play, Plus, RefreshCw, Square, Trash2, Upload } from "lucide-react";
+import Link from "next/link";
+import { ChevronDown, Crosshair, FileDown, Link2, Pause, Play, Plus, RefreshCw, Square, Trash2, Upload } from "lucide-react";
 import { usePoll } from "@/lib/use-poll";
 import { fmtBytes, tmdbImg } from "@/lib/types";
 import { Badge, Button, Card, Input, Skeleton, api } from "@/components/ui";
@@ -36,8 +37,22 @@ export default function DownloadsPage() {
   const totals = data?.downloads.reduce((a, d) => ({ down: a.down + d.downloadSpeed, up: a.up + d.uploadSpeed }), { down: 0, up: 0 });
   return (
     <>
-      <PageHeader title="Downloads" subtitle={totals ? `↓ ${fmtSpeed(totals.down)}  ↑ ${fmtSpeed(totals.up)}` : "WebTorrent download manager"} actions={<Button onClick={() => setAdding(true)}><Plus className="size-4" /> Add torrent</Button>} />
-      <p className="-mt-3 mb-5 text-xs text-muted">Only add content you own or are licensed to download. Nothing is ever downloaded automatically.</p>
+      <PageHeader
+        title="Downloads"
+        subtitle={totals ? `↓ ${fmtSpeed(totals.down)}  ↑ ${fmtSpeed(totals.up)}` : "WebTorrent download manager"}
+        actions={
+          <>
+            <Link
+              href="/admin/calibrations"
+              className="inline-flex items-center justify-center gap-2 rounded-lg border border-white/10 bg-white/10 px-4 py-2.5 text-sm font-semibold text-white transition select-none hover:bg-white/20"
+            >
+              <Crosshair className="size-4" /> Calibrations
+            </Link>
+            <Button onClick={() => setAdding(true)}><Plus className="size-4" /> Add torrent</Button>
+          </>
+        }
+      />
+      <p className="-mt-3 mb-5 text-xs text-muted">Only add content you own or are licensed to download. Nothing is ever downloaded automatically. A host that asks for a click is fixed from <Link href="/admin/calibrations" className="text-violet-300 hover:underline">Calibrations</Link>.</p>
       <ErrorNote msg={err} />
       <div className="mt-3 space-y-3">
         {loading && <Skeleton className="h-28" />}
@@ -110,6 +125,7 @@ function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => P
         {d.host ? <span>web host · no peers</span> : <><span>↑ {fmtSpeed(d.uploadSpeed)}</span><span>{d.peers} peers</span><span>ratio {d.ratio.toFixed(2)}</span></>}
       </div>
       {d.note && <p className="text-xs text-muted">{d.note}</p>}
+      {d.host ? <LiveFrame id={d.id} active={active} /> : null}
       {d.handoff && d.handoff.state === "waiting" ? <HandoffPanel d={d} handoff={d.handoff} act={act} /> : null}
       {d.handoff && d.handoff.state !== "waiting" && d.handoff.note ? (
         <p className="text-xs text-muted">{d.handoff.note}</p>
@@ -128,6 +144,32 @@ function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => P
       )}
       </div>
     </Card>
+  );
+}
+
+/**
+ * The page as the browser shows it while it works out the stream (a host row only, while the row is active). The server
+ * keeps one small JPEG per job in the temp folder and deletes it with the job, so this costs a request and no storage.
+ */
+function LiveFrame({ id, active }: { id: string; active: boolean }) {
+  const { data } = usePoll<{ frame: { data: string; url: string; at: number } | null }>(
+    active ? `/api/admin/downloads/${id}/frame` : null,
+    1500,
+  );
+  const frame = active ? data?.frame ?? null : null;
+  if (!frame) return null;
+  return (
+    <div className="space-y-1">
+      <p className="flex min-w-0 items-center gap-2 text-xs text-muted">
+        <Badge tone="accent">live</Badge>
+        <span className="truncate" title={frame.url}>{frame.url}</span>
+      </p>
+      <img
+        alt="The host page in the browser"
+        src={`data:image/jpeg;base64,${frame.data}`}
+        className="max-h-80 w-full rounded-lg border border-line bg-black object-contain"
+      />
+    </div>
   );
 }
 
@@ -158,7 +200,7 @@ function HandoffPanel({ d, handoff, act }: { d: D; handoff: Handoff; act: (fn: (
 
   return (
     <div className="space-y-2 rounded-xl border border-amber-400/40 bg-black/40 p-3">
-      <p className="text-sm font-semibold">Solve by hand</p>
+      <p className="text-sm font-semibold">Rift needs one click</p>
       <p className="break-words text-xs text-muted">
         {handoff.host} · {handoff.pageUrl}
       </p>

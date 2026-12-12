@@ -41,6 +41,12 @@ export default function TestModePage() {
   const [saved, setSaved] = useState<SavedCalibration[]>([]);
   const [selfCheck, setSelfCheck] = useState<SelfCheckView | null>(null);
   const [scBusy, setScBusy] = useState(false);
+  /**
+   * The point the admin tapped on a waiting frame; it goes in only when Send this click is pressed. `left`/`top` are pixels
+   * inside the frame box, so the marker sits on the very spot of a letterboxed picture too.
+   */
+  const [pick, setPick] = useState<{ x: number; y: number; width: number; height: number; left: number; top: number } | null>(null);
+  const [sending, setSending] = useState(false);
   const seq = useRef(0);
   const running = !!run?.running || !!calib?.active;
   // The step that owns the browser right now; after the run, the step that owns the newest kept frame.
@@ -154,24 +160,48 @@ export default function TestModePage() {
     if (calib?.outcome === "saved") void loadSaved();
   }, [calib?.outcome, calib?.saved?.id, loadSaved]);
 
-  // The click on the frame, as a fraction of it: the server sends it into the live browser at the same spot.
-  const clickFrame = async (e: React.MouseEvent<HTMLImageElement>) => {
+  // A tap only places the click; Send this click puts it in the live browser. A wrong tap costs nothing, and the page
+  // stays open, so a second point can be tried while time is left.
+  const pickFrame = (e: React.MouseEvent<HTMLImageElement>) => {
     if (!calib?.active || !calib.waiting) return;
-    const rect = e.currentTarget.getBoundingClientRect();
+    const img = e.currentTarget;
+    const rect = img.getBoundingClientRect();
+    const box = img.parentElement?.getBoundingClientRect();
     const { x, y } = framePoint(e.clientX, e.clientY, rect);
+    setPick({
+      x,
+      y,
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+      left: rect.left - (box?.left ?? 0) + x * rect.width,
+      top: rect.top - (box?.top ?? 0) + y * rect.height,
+    });
+  };
+
+  const sendClick = async () => {
+    if (!pick) return;
+    setSending(true);
+    setErr("");
     try {
       const r = await fetch("/api/admin/webdl-test/calibrate", {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ x, y, width: Math.round(rect.width), height: Math.round(rect.height) }),
+        body: JSON.stringify({ x: pick.x, y: pick.y, width: pick.width, height: pick.height }),
       });
       const j = (await r.json()) as Calibration & { error?: string };
       if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
       setCalib(j);
+      setPick(null);
     } catch (e) {
       setErr((e as Error).message);
     }
+    setSending(false);
   };
+
+  // The wait is over: a point picked for it must not sit on the next page.
+  useEffect(() => {
+    if (!calib?.waiting) setPick(null);
+  }, [calib?.waiting]);
 
   const calibrate = async (host: string, url: string, purpose: "challenge" | "extract") => {
     setErr("");
@@ -338,15 +368,22 @@ export default function TestModePage() {
             {calib?.active && calib.frame ? (
               <div
                 title={calib.waiting ? "Click the captcha tick box, or the element that starts the video" : "The browser is working"}
-                className={`flex size-full items-center justify-center ${calib.waiting ? "cursor-crosshair" : "cursor-default"}`}
+                className={`relative flex size-full items-center justify-center ${calib.waiting ? "cursor-crosshair" : "cursor-default"}`}
               >
                 {/* The handler sits on the image, so the fraction is measured on the frame itself, not on its box. */}
                 <img
                   alt="Calibration frame"
                   src={`data:image/jpeg;base64,${calib.frame.data}`}
-                  onClick={clickFrame}
-                  className="max-h-full max-w-full"
+                  onClick={pickFrame}
+                  className="max-h-full max-w-full touch-manipulation select-none"
                 />
+                {pick && (
+                  <span
+                    aria-hidden
+                    style={{ left: pick.left, top: pick.top }}
+                    className="pointer-events-none absolute size-6 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-amber-300 bg-amber-300/30"
+                  />
+                )}
               </div>
             ) : shown?.data ? (
               <img alt="Browser frame" src={`data:image/jpeg;base64,${shown.data}`} className="size-full object-contain" />
@@ -361,8 +398,11 @@ export default function TestModePage() {
               </div>
             )}
           </div>
-          <p className="truncate px-4 py-2 text-xs text-muted" title={calib?.pageUrl ?? shown?.url}>
-            {calib?.active ? `${calib.pageUrl} · ${calib.purpose}` : shown?.url ?? "No page open"}
+          <p className="flex min-w-0 items-center gap-2 px-4 py-2 text-xs text-muted">
+            {running && shown?.data ? <Badge tone="accent">live</Badge> : null}
+            <span className="truncate" title={calib?.pageUrl ?? shown?.url}>
+              {calib?.active ? `${calib.pageUrl} · ${calib.purpose}` : shown?.url ?? "No page open"}
+            </span>
           </p>
           {calib?.active && (
             <div className="border-t border-line px-4 py-3 text-xs text-muted">
@@ -370,6 +410,15 @@ export default function TestModePage() {
                 <Badge tone={calib.waiting ? "accent" : "default"}>{calib.waiting ? "waiting for your click" : calib.outcome ?? "running"}</Badge>
                 {calib.note}
               </p>
+              {calib.waiting && (
+                <div className="mt-2 space-y-2 rounded-lg border border-amber-400/40 bg-black/40 p-3">
+                  <p className="text-sm font-semibold text-white">Rift needs one click</p>
+                  <p className="text-muted">Tap the spot on the frame: the tick box of the challenge, or the element that starts the video. Then press Send this click.</p>
+                  <Button className="w-full" onClick={sendClick} loading={sending} disabled={!pick}>
+                    {pick ? "Send this click" : "Tap the frame where the video should start"}
+                  </Button>
+                </div>
+              )}
               {calib.error && <p className="mt-1 text-red-300">{calib.error}</p>}
               {calib.saved && <p className="mt-1">Saved: {calib.saved.pattern} · {calib.saved.purpose}</p>}
               <Button variant="secondary" className="mt-2" onClick={stopCalibration}><Square className="size-4" /> Stop</Button>

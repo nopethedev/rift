@@ -121,12 +121,47 @@ jobs:
         continue-on-error: true
         run: docker buildx imagetools inspect "${IMAGE}:${{ steps.meta.outputs.version }}"
 
-  # The video-host downloader needs Python + GTK + a Camoufox browser, none of which belong in the app image. This
-  # separate image adds them. amd64 only: the browser fetch is big and an arm64 build would double the CI time.
+  # Which files changed, so the video-host image is rebuilt only when its own files change. A commit that never touches
+  # the downloader must not push a new image, and must not make the owner pull 3 GB for nothing.
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      webdl: ${{ steps.filter.outputs.webdl }}
+    steps:
+      # Full history: the filter compares the pushed commits, so a shallow clone would hide what changed.
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            webdl:
+              - 'docker/webdl/**'
+              - 'src/server/webdl/**'
+              - 'scripts/camoufox/**'
+              - 'scripts/fixtures/**'
+              - 'package.json'
+              - 'package-lock.json'
+              - '.github/workflows/docker.yml'
+              - '.github/workflows/webdl-base.yml'
+
+  # The video-host downloader needs Python + GTK + a Camoufox browser, none of which belong in the app image. The heavy
+  # half of that is the base image (workflow "Video-host base image", docker/webdl/base.Dockerfile). This job adds the
+  # code on top of it, so pulling `rift-webdl:<sha>` after a normal commit fetches only the thin layers above the base.
+  # amd64 only: the browser is big and an arm64 copy would double the CI time.
   webdl:
     name: Build video-host image (amd64)
-    needs: test
-    if: github.event_name != 'pull_request'
+    needs: [test, changes]
+    # A manual run, a release tag, or a change to the downloader's own files.
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') ||
+       needs.changes.outputs.webdl == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -134,16 +169,43 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
-      - name: Image name (lower case) and short sha
+      - name: Image name (lower case), short sha and base version
         run: |
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}-webdl" >> "$GITHUB_ENV"
+          echo "BASE_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}-webdl-base" >> "$GITHUB_ENV"
           echo "SHORT_SHA=sha-$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          # The base the code image starts FROM. Set the repository variable WEB_DL_BASE_VERSION to move it; the default
+          # must match the ARG default in docker/webdl/Dockerfile.
+          echo "BASE_VERSION=${{ vars.WEB_DL_BASE_VERSION || '1' }}" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # The base is normally built once by the "Video-host base image" workflow. The very first run has no base yet, so
+      # this step builds and pushes it once here instead of failing: a green run on this commit still produces both
+      # images, and every later commit adds only the thin layer above the base.
+      - name: Ensure the base image exists (build it once when it is missing)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if docker buildx imagetools inspect "${BASE_IMAGE}:${BASE_VERSION}" >/dev/null 2>&1; then
+            echo "base ${BASE_IMAGE}:${BASE_VERSION} is there: this build adds a thin layer on top of it"
+            exit 0
+          fi
+          echo "base ${BASE_IMAGE}:${BASE_VERSION} is missing: building it once with docker/webdl/base.Dockerfile"
+          docker buildx build \
+            --file docker/webdl/base.Dockerfile \
+            --platform linux/amd64 \
+            --secret id=github_token,env=GITHUB_TOKEN \
+            --provenance=false --sbom=false \
+            --cache-from type=gha,scope=webdl-base \
+            --cache-to type=gha,mode=max,scope=webdl-base \
+            --tag "${BASE_IMAGE}:${BASE_VERSION}" \
+            --tag "${BASE_IMAGE}:latest" \
+            --push \
+            .
       - name: Build and push the video-host image
         uses: docker/build-push-action@v6
         with:
@@ -151,9 +213,8 @@ jobs:
           file: docker/webdl/Dockerfile
           platforms: linux/amd64
           push: true
-          # `camoufox fetch` reads api.github.com; the token lifts its anonymous rate limit (60 requests an hour per IP).
-          secrets: |
-            github_token=${{ secrets.GITHUB_TOKEN }}
+          build-args: |
+            BASE_VERSION=${{ env.BASE_VERSION }}
           provenance: false
           sbom: false
           tags: |
@@ -161,6 +222,19 @@ jobs:
             ${{ env.IMAGE }}:${{ env.SHORT_SHA }}
           cache-from: type=gha,scope=webdl
           cache-to: type=gha,mode=max,scope=webdl
+      # A patch pull must be small: print the real numbers, never a claim.
+      - name: Print the real sizes (informational)
+        continue-on-error: true
+        run: |
+          new="${IMAGE}:${SHORT_SHA}"
+          docker pull "$new"
+          docker image inspect --format 'whole image: {{.Size}} bytes' "$new" || true
+          docker image inspect --format 'base image:  {{.Size}} bytes' "${BASE_IMAGE}:${BASE_VERSION}" || true
+          total=$(docker image inspect --format '{{len .RootFS.Layers}}' "$new")
+          base=$(docker image inspect --format '{{len .RootFS.Layers}}' "${BASE_IMAGE}:${BASE_VERSION}")
+          echo "layers above the base: $((total - base)) (this is what a patch pull fetches)"
+          docker history --no-trunc "$new" | head -n 8 || true
+          echo "the owner's own measurement: time docker pull ${new}"
       - name: Inspect (informational)
         continue-on-error: true
         run: docker buildx imagetools inspect "${IMAGE}:${SHORT_SHA}"

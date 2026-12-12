@@ -12,9 +12,15 @@
  *   4. persist          nothing worked: save the last body and headers to perf/webdl-<timestamp>/ and throw one clear error.
  *
  * The first JSON answer wins. A challenge page is never parsed and never turned into an empty server list.
+ *
+ * The source API sits behind the same Cloudflare wall as the host pages, so it now uses the same cleared session: the
+ * owner's saved click for that host goes down first, a stalled challenge can be handed to him, and one retry with the
+ * cookies that session exported asks again. A cleared answer is kept for the link TTL; a challenge page never is.
  */
-import { capturePage, type CaptureResult } from "../engine";
+import { capturePage, type CaptureResult, type HandoffEvent } from "../engine";
 import { clearanceRejected, getClearance, type Clearance } from "../clearance";
+import { findCalibration, markCalibrationUsed, type SavedCalibration } from "../calibration";
+import { defaultStore, getEntry, keys, putEntry, ttlFor, type CacheStore } from "../cache";
 import { WebdlError, isWebdlError, type FrameSink } from "../types";
 import { fetchWithClearance, persistSourceFailure } from "./http";
 import { describeRequestFailure, proxyForSource } from "./errors";
@@ -28,19 +34,27 @@ export interface SourceJson extends JsonResponse {
   clearance?: boolean;
 }
 
+/** What the browser does for one source API call: the page, the saved click, and an optional hand-off to the owner. */
+export interface SourceCaptureOptions {
+  url: string;
+  origin: string;
+  strategies: string[];
+  cookies?: string;
+  userAgent?: string;
+  timeoutMs?: number;
+  /** Ask the browser for screenshots (admin test mode). */
+  frames?: boolean;
+  onFrame?: (frame: { data: string; url: string }) => void;
+  onFrameError?: (reason: string) => void;
+  /** Pause a stalled challenge for the owner's click (0 = off), and the events it sends. */
+  handoffMs?: number;
+  onHandoff?: (event: HandoffEvent) => void;
+  /** The owner's saved click for this host: the sidecar applies it before its own attempt. */
+  calibration?: { x: number; y: number; purpose: "challenge" };
+}
+
 export interface SessionDeps {
-  capture: (opts: {
-    url: string;
-    origin: string;
-    strategies: string[];
-    cookies?: string;
-    userAgent?: string;
-    timeoutMs?: number;
-    /** Ask the browser for screenshots (admin test mode). */
-    frames?: boolean;
-    onFrame?: (frame: { data: string; url: string }) => void;
-    onFrameError?: (reason: string) => void;
-  }) => Promise<CaptureResult>;
+  capture: (opts: SourceCaptureOptions) => Promise<CaptureResult>;
   http: (url: string, cookies: string, ua: string) => Promise<JsonResponse>;
   persist: (info: { url: string; status: number; body: string; log: string[] }) => Promise<string>;
   /** The challenge budget for the whole link call; defaults to `sourceChallengeBudgetMs()`, tests use a small value. */
@@ -51,6 +65,15 @@ export interface SessionDeps {
   clearance?: () => Promise<Clearance | null>;
   /** Delete the pair after a 401/403; tests inject it. */
   clear?: (status: number, url: string) => Promise<unknown>;
+  /** Where the cleared link answer is kept; tests pass a memory store. */
+  store?: CacheStore;
+  /** Pause a stalled source challenge for the owner's click (0 = off), and the events it sends. */
+  handoffMs?: number;
+  onHandoff?: (event: HandoffEvent) => void;
+  /** The owner's saved click for a source URL (tests inject; the default reads the database). */
+  savedClick?: (url: string) => Promise<SavedCalibration | null>;
+  /** Count a saved click that really ran (tests inject; the default writes the database). */
+  markUsed?: (id: string) => Promise<void>;
 }
 
 interface Session {
@@ -58,6 +81,14 @@ interface Session {
   userAgent: string;
   /** Strategy 2 already worked for this origin: try it first next time, without a browser. */
   plainHttp: boolean;
+  at: number;
+}
+
+/** One cleared link answer, kept for the link TTL. JSON only: a challenge page never reaches this shape. */
+interface CachedSourceAnswer {
+  status: number;
+  body: string;
+  strategy: string;
   at: number;
 }
 
@@ -77,6 +108,27 @@ const describe = (hit: { status: number; body: string } | undefined): string => 
   if (isChallengeBody(body, hit.status)) return `HTTP ${hit.status}, Cloudflare challenge page`;
   return `HTTP ${hit.status}, ${body.slice(0, 60).replace(/\s+/g, " ")}`;
 };
+
+/** The host name of a source URL, or "" when it is not a URL. */
+const hostOf = (url: string): string => {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+};
+
+/**
+ * The owner's saved click for this source host and page, or null. Never throws: the source must still be asked when the
+ * database cannot answer, and a saved click is only a shortcut.
+ */
+async function savedClickFor(url: string): Promise<SavedCalibration | null> {
+  try {
+    return await findCalibration({ host: hostOf(url), url, purpose: "challenge" });
+  } catch {
+    return null;
+  }
+}
 
 /**
  * How long the source API may spend on one challenge before the call says `unsolved` and stops. A challenge that a
@@ -103,6 +155,9 @@ const defaultCapture: SessionDeps["capture"] = (opts) =>
     frames: opts.frames,
     onFrame: opts.onFrame,
     onFrameError: opts.onFrameError,
+    handoffMs: opts.handoffMs,
+    onHandoff: opts.onHandoff,
+    calibration: opts.calibration,
   });
 
 const remember = (origin: string, capture: CaptureResult): void => {
@@ -124,6 +179,10 @@ const dropClearance = (deps: { clear?: SessionDeps["clear"] }, status: number, u
  * checkbox), clear the challenge, then read the answer from the document or ask for it again inside the page.
  * Cookies and UA come back so the caller can reuse them. A saved clearance pair is restored first; a 401/403 answer
  * deletes it and the normal challenge path runs once more without it.
+ *
+ * A challenge page gets the same treatment as a host page: the owner's saved click for this host goes down before the
+ * automatic attempt, a stall can be handed to him, and the call is retried once with the cookies that run exported.
+ * The cleared answer is kept for the link TTL; a challenge page is never kept.
  */
 export async function fetchJsonFromPage(
   url: string,
@@ -133,6 +192,13 @@ export async function fetchJsonFromPage(
     frames?: FrameSink;
     clearance?: SessionDeps["clearance"];
     clear?: SessionDeps["clear"];
+    store?: CacheStore;
+    /** Read and write the TTL cache; a test turns it off to count browser runs. */
+    cache?: boolean;
+    handoffMs?: number;
+    onHandoff?: (event: HandoffEvent) => void;
+    savedClick?: SessionDeps["savedClick"];
+    markUsed?: SessionDeps["markUsed"];
   } = {},
 ): Promise<PageJson> {
   // A challenge page that will not clear must fail fast: the whole run waits on this call.
@@ -140,18 +206,43 @@ export async function fetchJsonFromPage(
   const timeoutMs = budgetMs;
   const capture = deps.capture ?? defaultCapture;
   const origin = new URL(url).origin;
+  const store = deps.store ?? defaultStore();
+  const cacheKey = keys.link(url);
+  const mark = deps.markUsed ?? markCalibrationUsed;
+
+  // A cleared answer kept a short while ago: no browser, no challenge. Only a JSON body is ever stored here.
+  const kept = deps.cache === false ? null : await getEntry<CachedSourceAnswer>(cacheKey, store);
+  if (kept) {
+    console.log(`[webdl] source link cache hit: no browser started`);
+    return {
+      status: kept.value.status,
+      body: kept.value.body,
+      challengeClicked: false,
+      strategy: kept.value.strategy,
+      clearance: false,
+    };
+  }
+
   const preset = await readClearance(deps);
+  // The owner's saved click is looked up before the clock starts: finding it costs a database read, not browser time.
+  const saved = await (deps.savedClick ?? savedClickFor)(url);
   const started = Date.now();
   const left = () => Math.max(1_000, budgetMs - (Date.now() - started));
+  const calibration = saved ? { x: saved.x, y: saved.y, purpose: "challenge" as const } : null;
+  // The cleared session this host already gave us: reuse it, so the second API call starts past the challenge.
+  const known = sessions.get(origin);
 
-  const run = (pair: Clearance | null) =>
+  const run = (pair: Clearance | null, session?: { cookies?: string; userAgent?: string }) =>
     capture({
       url,
       origin,
       strategies: ["same-context", "navigate"],
       timeoutMs: left(),
-      cookies: pair?.cookie,
-      userAgent: pair?.userAgent,
+      cookies: session?.cookies ?? known?.cookies ?? pair?.cookie,
+      userAgent: session?.userAgent ?? known?.userAgent ?? pair?.userAgent,
+      handoffMs: deps.handoffMs ?? 0,
+      onHandoff: deps.onHandoff,
+      calibration: calibration ?? undefined,
       frames: !!deps.frames,
       onFrame: deps.frames?.onFrame,
       onFrameError: deps.frames?.onFrameError,
@@ -189,10 +280,25 @@ export async function fetchJsonFromPage(
     return null;
   };
 
+  /** A real answer: keep the host's cleared cookies, count the saved click, and store the JSON for the TTL. */
+  const accept = async (answer: PageJson, cap: CaptureResult): Promise<PageJson> => {
+    remember(origin, cap);
+    if (cap.calibrationUsed && saved) await mark(saved.id).catch(() => {});
+    if (deps.cache !== false && !isChallengeBody(answer.body, answer.status)) {
+      await putEntry<CachedSourceAnswer>(
+        cacheKey,
+        { status: answer.status, body: answer.body, strategy: answer.strategy ?? "page", at: Date.now() },
+        ttlFor("link"),
+        store,
+      );
+    }
+    return answer;
+  };
+
   let cap = await run(preset);
   let used = !!preset;
   let answer = read(cap, used);
-  if (answer) return answer;
+  if (answer) return await accept(answer, cap);
 
   // The pair was sent and Cloudflare refused it: delete it, log one line, and run the normal path without it.
   if (preset && budgetMs - (Date.now() - started) > 3_000) {
@@ -202,8 +308,16 @@ export async function fetchJsonFromPage(
       used = false;
       cap = await run(null);
       answer = read(cap, used);
-      if (answer) return answer;
+      if (answer) return await accept(answer, cap);
     }
+  }
+
+  // The page is still a challenge. That browser exported a session for this host: ask once more with it, and only it.
+  const sessionCookies = cap.cookies.trim();
+  if (sessionCookies && budgetMs - (Date.now() - started) > 3_000) {
+    cap = await run(null, { cookies: sessionCookies, userAgent: cap.userAgent });
+    answer = read(cap, used);
+    if (answer) return await accept(answer, cap);
   }
 
   const click = cap.challengeClicked ? "the checkbox was clicked once and the page did not move on" : "no checkbox could be clicked";
@@ -235,6 +349,14 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   const log: string[] = [];
   if (preset) log.push(`saved clearance: ${preset.source === "env" ? "WEB_DL_CLEARANCE" : "Settings"}`);
 
+  // The owner's saved click for this host: the same shortcut the host pages use. The sidecar applies it first.
+  const saved = await (deps.savedClick ?? savedClickFor)(url);
+  const calibration = saved ? { x: saved.x, y: saved.y, purpose: "challenge" as const } : undefined;
+  const mark = deps.markUsed ?? markCalibrationUsed;
+  const keepCleared = async (cap: CaptureResult): Promise<void> => {
+    if (cap.calibrationUsed && saved) await mark(saved.id).catch(() => {});
+  };
+
   // A previous call on this origin proved that the plain request works: do not start a browser again. (Not when a proxy
   // is set: that cached answer came from a direct request this deployment may not allow.)
   if (known?.plainHttp && seedCookie && !proxyForSource(url)) {
@@ -248,9 +370,11 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
 
   // 1. the browser context that just passed the challenge (seeded with the saved pair when there is one)
   const sink = { frames: !!deps.frames, onFrame: deps.frames?.onFrame, onFrameError: deps.frames?.onFrameError };
-  const one = await d.capture({ url, origin, strategies: ["same-context"], cookies: seedCookie, userAgent: seedUa, timeoutMs: left(), ...sink });
+  const shared = { handoffMs: deps.handoffMs ?? 0, onHandoff: deps.onHandoff, calibration };
+  const one = await d.capture({ url, origin, strategies: ["same-context"], cookies: seedCookie, userAgent: seedUa, timeoutMs: left(), ...sink, ...shared });
   log.push(...one.log.slice(-6));
   remember(origin, one);
+  await keepCleared(one);
   const hit1 = one.json[0];
   const reason1 = describe(hit1);
   if (!challenged(hit1)) {
@@ -298,7 +422,7 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   // 3. navigate the tab to the URL — only while budget is left: a blocked source must not hold the run twice.
   let three: CaptureResult | null = null;
   if (budget - (Date.now() - startedAt) >= 2_000) {
-    three = await d.capture({ url, origin, strategies: ["navigate"], cookies: session.cookies, timeoutMs: left(), ...sink });
+    three = await d.capture({ url, origin, strategies: ["navigate"], cookies: session.cookies, timeoutMs: left(), ...sink, ...shared });
   } else {
     log.push("strategy 3 (navigate) skipped: the challenge budget ran out");
   }
@@ -314,6 +438,7 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   }
   log.push(...three.log.slice(-6));
   remember(origin, three);
+  await keepCleared(three);
   const hit3 = three.json[0];
   const reason3 = describe(hit3);
   if (!challenged(hit3)) {

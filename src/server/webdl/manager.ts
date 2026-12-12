@@ -10,7 +10,7 @@ import "server-only";
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import type { Readable } from "node:stream";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, rename, rm, stat } from "node:fs/promises";
+import { mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { db } from "@/server/db";
 import { getSettings } from "@/server/settings";
@@ -114,6 +114,40 @@ const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 /** Temp files live under the download folder, so a failed job never leaves bytes in the library. */
 export const tempDirFor = (downloadDir: string) => path.join(downloadDir, "temp");
 export const tempFileFor = (downloadDir: string, id: string) => path.join(tempDirFor(downloadDir), `${id}.part`);
+/**
+ * The newest live frame of a job, overwritten in place: one small JPEG, never a folder of them. It sits with the job's
+ * temp files, so the existing cleanup deletes it with the job and nothing is left behind.
+ */
+export const frameFileFor = (downloadDir: string, id: string) => path.join(tempDirFor(downloadDir), `${id}.frame.jpg`);
+export const frameMetaFileFor = (downloadDir: string, id: string) => path.join(tempDirFor(downloadDir), `${id}.frame.json`);
+
+/**
+ * The failure a row shows. A challenge failure ends with the one thing the owner can do about it: open Calibrations.
+ * Every other failure keeps its own words.
+ */
+export function rowErrorText(message: string): string {
+  const text = message.trim();
+  if (/open Calibrations/i.test(text)) return text;
+  const challenge = /challenge|turnstile|no click came|just a moment|attention required|captcha/i.test(text);
+  return challenge ? `${text.replace(/\.$/, "")}. open Calibrations to fix this host` : text;
+}
+
+/** The stderr tail a sidecar failure carries, for the row note. Null when the failure has none. */
+export function stderrTailOf(e: unknown): string | null {
+  const ending = (e as { ending?: { stderr?: string[] } } | null)?.ending;
+  const lines = (ending?.stderr ?? []).filter((l) => l.trim());
+  return lines.length ? lines.slice(-20).join("\n") : null;
+}
+
+/**
+ * Write the newest live frame of a job over the one file it owns, plus the URL it shows. A frame is small (a JPEG taken by
+ * the browser itself), so the admin poll reads two tiny files and nothing piles up.
+ */
+async function writeLiveFrame(downloadDir: string, id: string, frame: { data: string; url: string }): Promise<void> {
+  await mkdir(tempDirFor(downloadDir), { recursive: true });
+  await writeFile(frameFileFor(downloadDir, id), Buffer.from(frame.data, "base64"));
+  await writeFile(frameMetaFileFor(downloadDir, id), JSON.stringify({ url: frame.url, at: Date.now() }));
+}
 
 export interface HostResolutionView {
   resolutionId: string;
@@ -487,6 +521,10 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
           allowLocalHosts: input.allowLocalHosts,
           handoffMs: handoffSeconds() * 1000,
           session: (options) => (ctx.live = startCaptureSession(options)),
+          // Watch the browser while it picks the host: one small frame file, overwritten, deleted with the job.
+          frames: true,
+          onFrame: (frame) => void writeLiveFrame(s.downloadDir, jobId, frame).catch(() => {}),
+          onFrameError: (why) => console.log(`[webdl] ${jobId}: frame capture failed: ${why}`),
           onHandoff: (e) => {
             if (e.phase === "waiting") {
               ctx.purpose = e.purpose ?? "challenge";
@@ -556,18 +594,26 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
         await finish();
       } catch (e) {
         // The row says what really stopped it: the stage the browser named, or the challenge that timed out.
-        const reason = ctx.timedOut
-          ? handoffNotes.noClick(handoffSeconds())
-          : e instanceof Error
-            ? e.message
-            : String(e);
+        // A challenge failure ends with the one thing the owner can do: open Calibrations. The real ending stays in front.
+        const reason = rowErrorText(
+          ctx.timedOut
+            ? handoffNotes.noClick(handoffSeconds())
+            : e instanceof Error
+              ? e.message
+              : String(e),
+        );
+        // A long stderr tail goes into the note, so nothing the sidecar said is dropped.
+        const tail = ctx.timedOut ? null : stderrTailOf(e);
         await db.download
-          .update({ where: { id: jobId }, data: { status: "error", error: reason } })
+          .update({ where: { id: jobId }, data: { status: "error", error: reason, ...(tail ? { note: tail } : {}) } })
           .catch(() => {});
         console.log(`[webdl] handoff row ${jobId} failed: ${reason}`);
       } finally {
         ctx.handle?.close();
         ctx.live?.stop();
+        // The row ended: the watch stops with it, and its two small files go.
+        await rm(frameFileFor(s.downloadDir, jobId), { force: true }).catch(() => {});
+        await rm(frameMetaFileFor(s.downloadDir, jobId), { force: true }).catch(() => {});
       }
     })();
     return {

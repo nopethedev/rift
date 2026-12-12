@@ -140,6 +140,24 @@ setTimeout(function(){
 </script></body></html>`;
 }
 
+/**
+ * `/api/l?key=<id>` without the `fixture_clear` cookie: a Cloudflare-shaped challenge page, not JSON. It has the real
+ * marks (`Just a moment...`, `cf-mitigated: challenge`, a JS-only gate) and clears itself after about 900 ms by setting
+ * the cookie and reloading, exactly like a managed challenge. With the cookie it answers the link JSON.
+ */
+function sourceChallengePage(apiPath, origin) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Just a moment...</title>
+<style>${STAGE_CSS}</style></head><body>
+<div id="stage"><div id="checking">Checking your browser before accessing ${escapeHtml(origin)}</div></div>
+<script>
+setTimeout(function(){
+  document.cookie = 'fixture_clear=1; path=/';
+  location.replace('${apiPath}');
+}, 900);
+</script>
+</body></html>`;
+}
+
 /** `/blocked/<id>`: the challenge text never goes away and no player ever appears. */
 function blockedPage(id) {
   return `<!doctype html><html><head><meta charset="utf-8"><title>Fixture blocked ${escapeHtml(id)}</title>
@@ -189,9 +207,39 @@ export async function startFixtureHost(opts = {}) {
     // `/file/<id>` and `/file/<id>.mp4` are the same file: the pages ask for the .mp4 name a real host would use.
     const id = (segments[1] ?? "abc").replace(/\.mp4$/i, "");
 
+    // The source site's own landing page: the browser opens it first, the way it opens primesrc.me.
+    if (!kind) {
+      const body = Buffer.from(
+        '<!doctype html><html><head><meta charset="utf-8"><title>Fixture source</title></head><body><h1>Fixture source</h1></body></html>',
+        "utf8",
+      );
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": body.length });
+      return res.end(body);
+    }
+
     if (kind === "api" && segments[1] === "source") {
       const imdb = url.searchParams.get("imdb") ?? "tt0000000";
       const body = JSON.stringify({ servers: [{ name: "Fixture", key: imdb, quality: "720p" }] });
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      return res.end(body);
+    }
+
+    // The source link call behind a challenge: a challenge page until the session clears it, then the link JSON.
+    if (kind === "api" && segments[1] === "l") {
+      const origin = `http://${req.headers.host ?? "127.0.0.1"}`;
+      if (!/(?:^|;\s*)fixture_clear=1/.test(req.headers.cookie ?? "")) {
+        const apiPath = `${req.url ?? "/api/l"}`;
+        const body = Buffer.from(sourceChallengePage(apiPath, origin), "utf8");
+        res.writeHead(403, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Length": body.length,
+          "cf-mitigated": "challenge",
+          "Cache-Control": "no-store",
+        });
+        return res.end(body);
+      }
+      const key = (url.searchParams.get("key") ?? "abZBM").replace(/[^a-z0-9_-]/gi, "") || "abZBM";
+      const body = JSON.stringify([{ link: `${origin}/v/${key}`, host: "luluvdoo.com", host_id: 68 }]);
       res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
       return res.end(body);
     }
@@ -254,6 +302,8 @@ export async function startFixtureHost(opts = {}) {
     fileUrl: (id = "abc") => `${origin}/file/${encodeURIComponent(id)}.mp4`,
     blockedUrl: (id = "abc") => `${origin}/blocked/${encodeURIComponent(id)}`,
     sourceUrl: (imdb = "tt0000000") => `${origin}/api/source?imdb=${encodeURIComponent(imdb)}`,
+    /** The link call behind a challenge: HTML until the session clears it, then the link JSON. */
+    linkUrl: (key = "abZBM") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     close: () =>
       new Promise((resolve) => {
         server.closeAllConnections?.();
@@ -270,4 +320,5 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   console.log(`  blocked ${host.blockedUrl("abc")}`);
   console.log(`  file    ${host.fileUrl("abc")} (${host.fileBytes} bytes, sha256 ${host.sha256})`);
   console.log(`  source  ${host.sourceUrl("tt0000000")}`);
+  console.log(`  link    ${host.linkUrl("abZBM")}  (a challenge page until the session clears it)`);
 }

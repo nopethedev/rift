@@ -9,6 +9,18 @@
  */
 import { WebdlError } from "../types";
 import type { ChallengeInfo } from "../types";
+import type { HandoffEvent } from "../engine";
+
+/**
+ * The hand-off the source API shares with the host pages: pause a stalled challenge for the owner's click. A provider
+ * passes these straight to its capture; a test or a CLI that cannot be clicked leaves them out and the budget bounds it.
+ */
+export interface ChallengeHandoff {
+  /** Pause a stalled source challenge and wait this long for the owner's click (0 = off). */
+  handoffMs?: number;
+  /** The hand-off changed phase: waiting (with the frame), clicked, cleared, rejected or timeout. */
+  onHandoff?: (event: HandoffEvent) => void;
+}
 
 export interface SourceQuery {
   type: "movie" | "tv";
@@ -79,11 +91,19 @@ export interface SourceProvider {
   baseUrl(): string;
   lookup(
     query: SourceQuery,
-    opts?: { fetchJson?: JsonFetch; store?: import("../cache").CacheStore; frames?: import("../types").FrameSink },
+    opts?: {
+      fetchJson?: JsonFetch;
+      store?: import("../cache").CacheStore;
+      frames?: import("../types").FrameSink;
+    } & ChallengeHandoff,
   ): Promise<SourceServer[]>;
   link(
     key: string,
-    opts?: { fetchJson?: JsonFetch; page?: PageJsonFetch; frames?: import("../types").FrameSink },
+    opts?: {
+      fetchJson?: JsonFetch;
+      page?: PageJsonFetch;
+      frames?: import("../types").FrameSink;
+    } & ChallengeHandoff,
   ): Promise<SourceLink>;
 }
 
@@ -124,8 +144,8 @@ export function parseProviderJson<T>(res: JsonResponse, what: string): T {
   const snippet = bodySnippet(res.body);
   if (isChallengeBody(res.body, res.status)) {
     throw new WebdlError(
-      `${what}: the source answered with a challenge page (HTTP ${res.status}), not JSON. The browser session did not pass Cloudflare. ` +
-        `It answered ${type}: ${snippet || "(empty body)"}`,
+      `${what}: the source answered with a challenge page (HTTP ${res.status}) instead of the data we asked for. ` +
+        `The browser session did not pass Cloudflare. It answered ${type}: ${snippet || "(empty body)"}`,
       502,
       "source-challenge",
     );
