@@ -96,6 +96,21 @@ const sizeOf = async (file: string): Promise<number> => {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Stop a write stream and wait until its file handle is closed. A `destroy()` on its own returns before the asynchronous
+ * `open()` finished, so the file can be created again after the caller removed it.
+ */
+const closeWriteStream = (out: ReturnType<typeof createWriteStream>): Promise<void> =>
+  new Promise<void>((resolve) => {
+    if (out.closed) return resolve();
+    // `close` comes after the file handle is closed (or after a failed open): only then is the path stable again.
+    out.once("close", () => resolve());
+    out.once("error", () => resolve());
+    out.destroy();
+    // A stream that never emits close must not hang a failed download.
+    setTimeout(resolve, 5000).unref?.();
+  });
+
 const segmentFile = (temp: string, index: number) => `${temp}.part.${index}`;
 
 /** Remove the temp file and every segment left beside it. */
@@ -391,7 +406,9 @@ export async function downloadFile(opts: TransferOptions): Promise<TransferResul
             }
           } catch (e) {
             if (e instanceof WebdlError) {
-              out.destroy();
+              // Wait for the stream to close: `createWriteStream` opens the file asynchronously, and a destroy that does
+              // not wait can open (and so re-create) the temp file after the cleanup removed it.
+              await closeWriteStream(out);
               await reader.cancel().catch(() => {});
               throw e;
             }
@@ -572,7 +589,7 @@ async function runSegment(input: SegmentInput): Promise<void> {
         }
       } catch (e) {
         if (e instanceof WebdlError) {
-          out.destroy();
+          await closeWriteStream(out);
           await reader.cancel().catch(() => {});
           throw e;
         }
