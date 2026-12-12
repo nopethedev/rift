@@ -84,6 +84,7 @@ CHALLENGE_SELECTORS = [
     "input[name='cf-turnstile-response']",
     "[class*='ddos-guard' i]",
 ]
+CHALLENGE_TITLE_MARKS = ("just a moment", "attention required", "ddos-guard", "access denied")
 CHALLENGE_TEXT = [
     "verify you are human",
     "checking your browser",
@@ -471,7 +472,7 @@ async def challenge_present(page) -> bool:
     # "Enable JavaScript and cookies to continue". Check the title before the DOM.
     try:
         title = (await page.title()).lower()
-        if any(mark in title for mark in ("just a moment", "attention required", "ddos-guard", "access denied")):
+        if any(mark in title for mark in CHALLENGE_TITLE_MARKS):
             return True
     except Exception:
         pass
@@ -508,27 +509,67 @@ async def captcha_vendor(page) -> str:
     return ""
 
 
-async def human_idle(page, rng: random.Random) -> None:
-    """Small, human-looking movements: no two runs look the same, nothing rapid or robotic."""
+# The owner's words for the browser: put the pointer in a random spot, be impatient, move around, click the box several
+# times, move again, then wait. Nothing here may repeat a fixed spot, a fixed distance or a fixed pause.
+_last_pause = 0.0
+CLICKS_PER_ROUND = (2, 2)
+MAX_CLICK_ROUNDS = 3
+ROUND_GAP_S = (0.8, 2.0)
+# How long the pointer moves about and watches the page after one round of clicks, before the next round.
+ROUND_WATCH_S = 2.0
+
+
+async def vary(rng: random.Random, low: float, high: float) -> float:
+    """Sleep a random time inside a range, and never the same time twice in a row."""
+    global _last_pause
+    value = rng.uniform(low, high)
+    for _ in range(4):
+        if abs(value - _last_pause) > 0.04:
+            break
+        value = rng.uniform(low, high)
+    else:
+        value = min(high, value + 0.06) if value < high else max(low, value - 0.06)
+    _last_pause = value
+    await asyncio.sleep(value)
+    return value
+
+
+async def human_fidget(page, rng: random.Random, moves: int | None = None) -> None:
+    """Impatient movement: a hop to a random spot, then a few short moves with a little jitter and uneven pauses."""
     try:
-        width = page.viewport_size["width"] if page.viewport_size else 1280
-        height = page.viewport_size["height"] if page.viewport_size else 720
-        for _ in range(rng.randint(1, 2)):
-            await page.mouse.move(rng.randint(20, width - 20), rng.randint(20, height - 20), steps=rng.randint(8, 25))
-            await asyncio.sleep(rng.uniform(0.15, 0.5))
-        if rng.random() < 0.4:
-            await page.mouse.wheel(0, rng.randint(120, 420))
-    except Exception:
+        width, height = _viewport(page)
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no viewport
+        return
+    try:
+        x, y = rng.uniform(30, width - 30), rng.uniform(30, height - 30)
+        await page.mouse.move(x, y, steps=rng.randint(4, 9))
+        await vary(rng, 0.04, 0.24)
+        # Camoufox's own humanizer already softens every move, so a few short moves are enough here: more of them would
+        # eat the click budget without making the pointer look any more human.
+        for _ in range(moves if moves is not None else rng.randint(1, 3)):
+            # Short, uneven steps: an impatient hand, never a straight line at one speed.
+            x = min(width - 15, max(15, x + rng.choice((-1, 1)) * rng.uniform(12, 90)))
+            y = min(height - 15, max(15, y + rng.choice((-1, 1)) * rng.uniform(8, 60)))
+            await page.mouse.move(x, y, steps=rng.randint(2, 7))
+            await vary(rng, 0.03, 0.18)
+        if rng.random() < 0.25:
+            await page.mouse.wheel(0, rng.choice((-1, 1)) * rng.randint(50, 280))
+            await vary(rng, 0.1, 0.35)
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no pointer target
         pass
+
+
+async def human_idle(page, rng: random.Random) -> None:
+    """The old name for the same thing: random spots, short impatient moves, pauses that vary."""
+    await human_fidget(page, rng)
 
 
 async def move_to(page, x: float, y: float, rng: random.Random) -> None:
     """Move the pointer in small steps, with a little jitter at the end: a jump to the pixel looks scripted."""
-    for _ in range(rng.randint(1, 2)):
-        await page.mouse.move(x + rng.uniform(-40, 40), y + rng.uniform(-40, 40), steps=rng.randint(4, 10))
-        await asyncio.sleep(rng.uniform(0.05, 0.2))
-    await page.mouse.move(x, y, steps=rng.randint(12, 28))
-    await asyncio.sleep(rng.uniform(0.1, 0.3))
+    await page.mouse.move(x + rng.uniform(-40, 40), y + rng.uniform(-40, 40), steps=rng.randint(3, 8))
+    await vary(rng, 0.05, 0.18)
+    await page.mouse.move(x, y, steps=rng.randint(8, 18))
+    await vary(rng, 0.08, 0.22)
 
 
 def challenge_note(kind: str) -> str:
@@ -559,96 +600,107 @@ async def challenge_kind(page) -> str:
     return "self"
 
 
-async def click_challenge(page, rng: random.Random) -> tuple[bool, str]:
-    """Wait for the turnstile, click it like a person. Returns (clicked, reason for the log)."""
-    # The challenge frame often appears a few seconds after the page: poll instead of clicking into the void.
-    deadline = time.monotonic() + TURNSTILE_POLL_S
-    frame = None
-    while time.monotonic() < deadline:
-        try:
-            box = page.locator(TURNSTILE_FRAME).first
-            if await box.count() > 0 and await box.is_visible():
-                frame = await box.content_frame()
-                if frame is not None:
-                    break
-        except Exception:
-            pass
-        await asyncio.sleep(0.4)
-
-    if frame is not None:
-        try:
-            target = frame.locator("input[type='checkbox'], label").first
-            if await target.count() > 0:
-                bounds = await box.bounding_box()
-                if bounds:
-                    await move_to(page, bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2, rng)
-                await human_idle(page, rng)
-                await target.click(timeout=8000)
-                return True, "clicked the Turnstile checkbox inside the challenge frame"
-        except Exception as e:  # noqa: BLE001 - a missing element is normal
-            return False, f"turnstile frame present but the click failed: {type(e).__name__}: {e}"
-
-    # Cloudflare's challenge page mounts Turnstile into `#cf-chl-widget-…`: the checkbox sits at its left edge.
+async def widget_point(page) -> tuple[float, float] | None:
+    """Where a person would click: the tick box itself, or the left edge of the Turnstile frame it sits in."""
     try:
-        widget = page.locator("[id^='cf-chl-widget-']").first
-        if await widget.count() > 0 and await widget.is_visible():
-            bounds = await widget.bounding_box()
-            if bounds and bounds["width"] > 60:
-                # The idle movement goes FIRST: it moves the pointer, so a click after it would land elsewhere.
-                await human_idle(page, rng)
-                await move_to(page, bounds["x"] + 30, bounds["y"] + bounds["height"] / 2, rng)
-                await page.mouse.down()
-                await asyncio.sleep(rng.uniform(0.07, 0.18))
-                await page.mouse.up()
-                return True, "clicked the checkbox inside the Turnstile widget"
-    except Exception:
-        pass
-
-    # Other Cloudflare pages draw the checkbox inline, with no iframe: click left of its label.
-    for click in ("input[type='checkbox']",):
-        try:
-            box = page.locator(click).first
+        for selector, fx, fy in (
+            ("input[type='checkbox']", 0.5, 0.5),
+            ("[role='checkbox']", 0.5, 0.5),
+            (TURNSTILE_FRAME, 0.06, 0.5),
+            ("[id^='cf-chl-widget-']", 0.06, 0.5),
+        ):
+            box = page.locator(selector).first
             if await box.count() > 0 and await box.is_visible():
                 bounds = await box.bounding_box()
-                if bounds:
-                    await human_idle(page, rng)
-                    await move_to(page, bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2, rng)
-                    await page.mouse.down()
-                    await asyncio.sleep(rng.uniform(0.06, 0.16))
-                    await page.mouse.up()
-                    return True, "clicked the inline Turnstile checkbox"
-        except Exception:
-            pass
+                if bounds and bounds["width"] >= 10 and bounds["height"] >= 10:
+                    return bounds["x"] + max(10.0, bounds["width"] * fx), bounds["y"] + bounds["height"] * fy
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no DOM
+        pass
     try:
         label = page.get_by_text("Verify you are human", exact=False).first
         if await label.count() > 0 and await label.is_visible():
             bounds = await label.bounding_box()
             if bounds:
-                await human_idle(page, rng)
-                await move_to(page, bounds["x"] - 26, bounds["y"] + bounds["height"] / 2, rng)
-                await page.mouse.down()
-                await asyncio.sleep(rng.uniform(0.06, 0.16))
-                await page.mouse.up()
-                return True, "clicked left of the inline Turnstile label"
-    except Exception:
+                return bounds["x"] - 26, bounds["y"] + bounds["height"] / 2
+    except Exception:  # noqa: BLE001
         pass
-
-    # No frame: click the centre of the challenge stage, where the widget usually is.
     try:
         stage = page.locator("#challenge-stage, #cf-challenge-running").first
         if await stage.count() > 0:
             bounds = await stage.bounding_box()
             if bounds:
-                await human_idle(page, rng)
-                await move_to(page, bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2, rng)
-                await page.mouse.down()
-                await asyncio.sleep(rng.uniform(0.05, 0.14))
-                await page.mouse.up()
-                return True, "clicked the centre of the challenge stage (no turnstile frame found)"
-    except Exception as e:  # noqa: BLE001
-        return False, f"challenge stage click failed: {type(e).__name__}: {e}"
+                return bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2
+    except Exception:  # noqa: BLE001
+        pass
+    return None
 
-    return False, f"no turnstile frame appeared in {int(TURNSTILE_POLL_S)} s and no challenge stage was visible"
+
+async def press_widget(page, rng: random.Random, until: float) -> tuple[int, str]:
+    """One round of impatient clicking: move about, click the measured tick box a few times, move about again.
+
+    The click always lands on the point measured a moment before it. The random movement happens before the aim, never
+    between the aim and the click, so a real click is never carried away from the box. The gaps between the clicks are
+    human: never a double click, never the same gap twice.
+    """
+    await human_fidget(page, rng)
+    point = await widget_point(page)
+    if point is None:
+        return 0, "no tick box could be measured on the page"
+    clicks = 0
+    for _ in range(rng.randint(*CLICKS_PER_ROUND)):
+        if time.monotonic() >= until:
+            break
+        # A small jitter around the measured point, then the click: the pointer never wanders away from it.
+        x = point[0] + rng.uniform(-2.0, 2.0)
+        y = point[1] + rng.uniform(-2.0, 2.0)
+        try:
+            await move_to(page, x, y, rng)
+            await page.mouse.click(x, y)
+        except Exception:  # noqa: BLE001 - the page navigated on the last click: there is no box left to press
+            break
+        clicks += 1
+        # The page can clear on this click: stop pressing a box that is gone, and let the round end early. This check is
+        # the cheap one (the tick box), so several clicks still fit in the click budget.
+        if await widget_point(page) is None:
+            break
+        await vary(rng, 0.28, 0.9)
+        # Between two clicks the hand moves away and comes back: an impatient person, not a double click.
+        if rng.random() < 0.5:
+            await human_fidget(page, rng, moves=1)
+    return clicks, f"the browser's humanizer clicked the tick box {clicks} time(s)"
+
+
+async def challenge_gone(page) -> bool:
+    """The cheap check used between clicks: the title, the widget and the challenge stage are gone.
+
+    `challenge_present` reads the page text too, which costs seconds on a heavy page: a watch loop that uses it eats a
+    whole click budget before the next round. The title, the tick box and the stage are enough after a click has landed.
+    """
+    try:
+        title = (await page.title()).lower()
+    except Exception:  # noqa: BLE001 - a closed page has no title
+        return True
+    if any(mark in title for mark in CHALLENGE_TITLE_MARKS):
+        return False
+    if await widget_point(page) is not None:
+        return False
+    try:
+        if await page.locator("#challenge-stage, #cf-challenge-running").count() > 0:
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
+async def watch_cleared(page, rng: random.Random, seconds: float) -> bool:
+    """Watch the page after a click, moving the pointer about while it waits. True when the challenge is gone."""
+    end = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < end:
+        if await challenge_gone(page):
+            return True
+        await human_fidget(page, rng, moves=1)
+        await vary(rng, 0.25, 0.9)
+    return await challenge_gone(page)
 
 
 async def click_texts(page, labels: list[str]) -> None:
@@ -686,6 +738,9 @@ async def solve_challenge(
     reason = ""
     kind = "self"
     note = ""
+    # What the humanizer really did: the row says how many clicks and rounds it took.
+    clicks = 0
+    rounds = 0
     if click_ms is None:
         click_end = deadline
     else:
@@ -698,7 +753,18 @@ async def solve_challenge(
     def finish(how: str) -> tuple[str, str, str, float]:
         took = seconds()
         log(f"challenge {how} in {took} s" + (f" ({reason})" if reason and how != "none" else ""))
-        emit({"type": "challenge", "state": state, "how": how, "seconds": took, "kind": kind, "note": note})
+        emit(
+            {
+                "type": "challenge",
+                "state": state,
+                "how": how,
+                "seconds": took,
+                "kind": kind,
+                "note": note,
+                "clicks": clicks,
+                "rounds": rounds,
+            }
+        )
         return state, reason, how, took
 
     if not await challenge_present(page):
@@ -737,19 +803,23 @@ async def solve_challenge(
     #    never clicked into the void, it is watched up to the whole deadline with a picture every few seconds.
     last_shot = 0.0
     while time.monotonic() < deadline:
-        if not await challenge_present(page):
+        # A tick box is watched with the cheap check: reading the page text costs seconds on a heavy page, and those
+        # seconds are the click budget. Everything else keeps the full check.
+        cleared_now = await challenge_gone(page) if kind == "widget" else not await challenge_present(page)
+        if cleared_now:
             state = "solved"
             log(f"challenge passed ({reason or 'no click was needed'})")
             break
         state = "unsolved"
-        kind_now = await challenge_kind(page)
-        if kind_now != kind:
-            # The page changed kind (a tick box appeared, or went away again): say it, in plain words.
-            kind = kind_now
-            note = challenge_note(kind)
-            reason = note
-            log(f"challenge page: {note}")
-            emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": seconds()})
+        if kind != "widget":
+            # A spinner-only page can turn into one with a tick box while we watch it.
+            kind_now = await challenge_kind(page)
+            if kind_now != kind:
+                kind = kind_now
+                note = challenge_note(kind)
+                reason = note
+                log(f"challenge page: {note}")
+                emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": seconds()})
 
         if kind == "image":
             # An image grid needs NopeCHA or a person: say it once, then stop clicking into the void.
@@ -775,20 +845,29 @@ async def solve_challenge(
 
         if kind == "widget":
             now = time.monotonic()
-            if now >= click_end:
-                reason = f"a tick box was on the page for {int(now - started)} s and no click cleared it"
+            # A round is several clicks with human gaps, then a move around and a watch. A second round follows while
+            # budget is left, so one click that does not clear the page is not the end. It never spins forever: the
+            # click budget and the capture deadline both stop it.
+            if rounds >= MAX_CLICK_ROUNDS or now >= click_end:
+                reason = (
+                    f"the tick box stayed for {int(now - started)} s and {clicks} click(s) in {rounds} round(s) did not clear it"
+                    if clicks
+                    else f"a tick box was on the page for {int(now - started)} s and no click could be placed"
+                )
                 log(reason)
                 break
-            vendor = await captcha_vendor(page)
-            clicked_now, why = await click_challenge(page, rng)
-            clicked = clicked or clicked_now
+            rounds += 1
+            made, why = await press_widget(page, rng, min(click_end, deadline))
+            clicks += made
+            clicked = clicked or made > 0
             reason = why
-            log(f"challenge present ({vendor or 'unknown vendor'}); {why}")
-            if clicked_now and await wait_challenge_cleared(page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))):
+            log(f"challenge round {rounds}/{MAX_CLICK_ROUNDS}: {why}")
+            if await watch_cleared(page, rng, min(ROUND_WATCH_S, max(0.0, deadline - time.monotonic()))):
                 state = "solved"
-                log("challenge cleared after the click")
+                log(f"challenge cleared after round {rounds} ({clicks} click(s))")
                 break
-            await asyncio.sleep(rng.uniform(1.0, 2.0))
+            # Not cleared: the hand moved about during the watch; wait a random while, then click again next round.
+            await vary(rng, *ROUND_GAP_S)
             continue
 
         # No widget: this page only resolves itself. Keep the panel fresh and keep watching; do not click.
@@ -1408,20 +1487,17 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
             )
         else:
             state, reason = "unsolved", ""
-            # The owner already proved where the tick box is: his saved click goes first, and this job never waits.
-            if JOB.get("calibration"):
-                state, reason, _how, _secs = await solve_challenge(page, rng, deadline, click_ms)
-                log(f"{short}: challenge {state} with the saved click ({reason or 'no click needed'})")
-            # A real job with a tick box: the owner gets the waiting card, and his click goes into THIS page. A page that
-            # only shows a spinner gets no card — there is nothing to click — so the wait runs to the whole budget.
+            # The browser's humanizer tries first: a saved click if the owner left one, then several clicks of its own
+            # with human gaps, a move around, a watch, and a second round while budget is left. The owner's click in the
+            # live frame is the fallback, not the first thing a job asks for. A spinner-only page gets no card at all:
+            # there is nothing to click, so the wait runs to the whole budget.
+            log(f"{short} answered with a challenge (HTTP {status}): the browser's humanizer takes it")
+            state, reason, _how, _secs = await solve_challenge(page, rng, deadline, click_ms)
+            log(f"{short}: challenge {state} ({reason or 'no click needed'})")
             if state == "unsolved" and kind == "widget" and JOB.get("handoffMs") and not JOB.get("calibrate"):
-                log(f"{short} answered with a challenge (HTTP {status}): asking the owner for one click")
+                log(f"{short}: the browser could not clear it; asking the owner for one click")
                 await handoff(page, [], rng, "unsolved")
                 state = "solved" if not await challenge_present(page) else "unsolved"
-            if state == "unsolved":
-                log(f"{short} answered with a challenge (HTTP {status}); clicking it and asking again")
-                state, reason, _how, _secs = await solve_challenge(page, rng, deadline, click_ms)
-                log(f"{short}: challenge {state} ({reason or 'no click needed'})")
         # The endpoint is asked again, never the root the challenge bounced us to.
         if page.url.rstrip("/") != target.rstrip("/"):
             log(f"{short}: back to the endpoint, not {mask_url(page.url)}")
@@ -1505,9 +1581,18 @@ async def run_api_main(
                 if cookies:
                     await context.add_cookies(cookies)
                     log(f"restored {len(cookies)} cookie(s) from the saved clearance")
-                # The addon has to be in the browser before the challenge page is opened, or it never sees the widget.
-                nopecha = await setup_nopecha(context)
-                emit({"type": "nopecha", **nopecha})
+                # NopeCHA is for the other captchas (hCaptcha, reCAPTCHA on the video hosts). The Cloudflare challenge on
+                # this endpoint is passed by the browser's humanizer, so the addon is not in this browser at all, and the
+                # row says so in plain words instead of blaming a missing addon.
+                emit(
+                    {
+                        "type": "nopecha",
+                        "loaded": False,
+                        "skipped": True,
+                        "detail": "the cloudflare challenge here is handled by the browser's humanizer",
+                    }
+                )
+                log("nopecha: not used on the source endpoint (the humanizer passes the cloudflare challenge)")
                 page = await context.new_page()
                 emit_browser_started()
                 await install_pointer(page)
@@ -1643,6 +1728,11 @@ async def main() -> int:
     if job.get("calibrate"):
         attempts = 1
     frames = bool(job.get("frames", False))
+    # The source endpoint asks for JSON. Its Cloudflare challenge is passed by Camoufox's own humanizer, never by NopeCHA,
+    # so the addon stays out of that browser and the humanizer is forced on for it.
+    json_urls = [str(u) for u in (job.get("jsonUrls") or []) if u]
+    if json_urls:
+        humanize = True
 
     try:
         from camoufox.async_api import AsyncCamoufox  # noqa: F401 - checked here for the error message below
@@ -1670,7 +1760,10 @@ async def main() -> int:
         # A real desktop window, not a fixed viewport: Camoufox then leaves the page at the window size it draws.
         launch["window"] = (1280, 800)
         log("headed window 1280x800")
-    addons = addon_dirs()
+    log(f"camoufox humanizer: {'on' if humanize else 'off'}" + (" (the source cloudflare challenge is passed by it)" if json_urls else ""))
+    # NopeCHA is for the other captchas (hCaptcha, reCAPTCHA, a Turnstile widget on a video host). The source endpoint's
+    # Cloudflare challenge is the humanizer's job, so the addon is never loaded for that call.
+    addons = [] if json_urls else addon_dirs()
     if addons:
         launch["addons"] = addons
         log(f"addons: {', '.join(addons)}")
@@ -1680,7 +1773,6 @@ async def main() -> int:
         launch["proxy"] = {"server": proxy}
         log("using the configured proxy")
 
-    json_urls = [str(u) for u in (job.get("jsonUrls") or []) if u]
     if json_urls:
         strategies = [str(s) for s in (job.get("strategies") or ["same-context"]) if s]
         return await run_api_main(

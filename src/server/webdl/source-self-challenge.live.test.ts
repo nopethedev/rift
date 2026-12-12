@@ -101,8 +101,8 @@ describe.skipIf(!LIVE)("a spinner-only interstitial and a tick box, on the sourc
     const row = await db.download.findUnique({ where: { id: job.id } });
     console.log(`[live] spinner row after the page cleared: ${row?.note}`);
     expect(row?.note ?? "").toContain(`${SELF_NOTE} — cleared after`);
-    // The addon is never silent: the row names what is missing, in plain words.
-    expect(row?.note ?? "").toMatch(/nopecha: not loaded \(/);
+    // NopeCHA is for the other captchas: on this endpoint the humanizer has the job, and the row says so.
+    expect(row?.note ?? "").toContain("nopecha: not used here (the cloudflare challenge here is handled by the browser's humanizer)");
     expect(handoffFor(job.id)).toBeNull();
     await cancelHostDownload(job.id, { deleteFiles: true }).catch(() => {});
   }, 400_000);
@@ -126,8 +126,26 @@ describe.skipIf(!LIVE)("a spinner-only interstitial and a tick box, on the sourc
     expect(["metadata", "downloading", "queued", "completed", "imported"]).toContain(moved?.status ?? "");
     const row = await db.download.findUnique({ where: { id: job.id } });
     console.log(`[live] tick box row: ${row?.note}`);
-    expect(row?.note ?? "").toContain(`${WIDGET_NOTE} — clicked it, cleared after`);
+    expect(row?.note ?? "").toContain(`${WIDGET_NOTE} — the browser's humanizer clicked it`);
     await deleteCalibration(saved.id);
+    await cancelHostDownload(job.id, { deleteFiles: true }).catch(() => {});
+  }, 400_000);
+
+  it("keeps clicking, and a second round clears a page that ignored the first one", async () => {
+    forgetSourceSessions();
+    const job = await startHostDownload({ source: { key: "round2" }, allowLocalHosts: true, name: "two round challenge" });
+    const moved = await until(
+      "row reaches the host page",
+      () => db.download.findUnique({ where: { id: job.id } }),
+      (r) => r?.magnet === `webdl:${host.origin}/v/round2` || r?.status === "downloading" || r?.status === "imported",
+      240_000,
+    );
+    expect(["metadata", "downloading", "queued", "completed", "imported"]).toContain(moved?.status ?? "");
+    const row = await db.download.findUnique({ where: { id: job.id } });
+    console.log(`[live] two-round row: ${row?.note}`);
+    // The first round's clicks did nothing on this page; the humanizer moved around, waited, and clicked again.
+    expect(row?.note ?? "").toContain(`${WIDGET_NOTE} — the browser's humanizer clicked it`);
+    expect(row?.note ?? "").toMatch(/in 2 round\(s\), cleared after/);
     await cancelHostDownload(job.id, { deleteFiles: true }).catch(() => {});
   }, 400_000);
 });

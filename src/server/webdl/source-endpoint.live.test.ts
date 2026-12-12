@@ -1,25 +1,22 @@
 /**
  * A source endpoint that answers `302` to the site root, where a click-only challenge waits.
  *
- * The owner's frame showed `primesrc.me/` while the request was `/api/v1/l?key=…`. The fixture proves the fix with a real
- * headed browser: the endpoint sends the browser to the root, the root's challenge clears only on a click, and the row
- * asks the ENDPOINT again (never the root) and carries on to the host page. The row and the frame label show the endpoint
- * with the key masked.
+ * The owner's frame once showed `primesrc.me/` while the request was `/api/v1/l?key=…`. The fixture proves the fix with a
+ * real headed browser: the endpoint sends the browser to the root, the root's challenge clears only on a click in its tick
+ * box, the browser's humanizer clicks it, and the row asks the ENDPOINT again (never the root) and carries on to the host
+ * page. The row note shows the endpoint with the key masked.
  *
  * Opt-in only: `WEB_DL_LIVE=1 CAMOUFOX_PYTHON=… npx vitest run src/server/webdl/source-endpoint.live.test.ts`.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db } from "@/server/db";
-import { handoffFor } from "./handoff";
 import { cancelHostDownload, startHostDownload } from "./manager";
 import { deleteCalibration } from "./calibration";
 import { registerTestAdapter } from "./hosts";
 import { forgetSourceSessions } from "./sources/session";
-import { FIXTURE_ID, fixtureAdapter } from "./hosts/fixture";
+import { fixtureAdapter } from "./hosts/fixture";
 
 const LIVE = process.env.WEB_DL_LIVE === "1";
-/** The tick box of the root challenge, as a fraction of the 1280x720 frame. */
-const TICK = { x: 614 / 1280, y: 344 / 720, width: 1280, height: 720 };
 
 interface Host {
   origin: string;
@@ -68,21 +65,16 @@ describe.skipIf(!LIVE)("a source endpoint that redirects to the root", () => {
     const job = await startHostDownload({ source: { key: "redir1" }, allowLocalHosts: true, name: "redirected endpoint" });
     expect(job.status).toBe("metadata");
 
-    // 1. The row waits on the root's challenge, and both labels show the ENDPOINT, with the key masked.
-    const waiting = await until("row waits", () => handoffFor(job.id), (v) => v?.state === "waiting");
-    if (!waiting) throw new Error("the row never opened the waiting card");
-    expect(waiting.pageUrl).toContain("/api/l?key=***");
-    expect(waiting.pageUrl).not.toMatch(/\/$/);
-    expect(waiting.pageUrl).not.toContain("redir1");
-    expect(waiting.frame?.url).toContain("/api/l?key=***");
-    expect((waiting.frame?.data ?? "").length).toBeGreaterThan(1000);
+    // 1. The row says which page it met, in plain words, while it works on it.
+    const naming = await until(
+      "row names the challenge",
+      () => db.download.findUnique({ where: { id: job.id } }),
+      (r) => (r?.note ?? "").includes("challenge: "),
+      45_000,
+    );
+    console.log(`[live] redirected endpoint row while working: ${naming?.note}`);
 
-    // 2. The owner's click clears the root challenge; the row asks the endpoint again.
-    const { clickHandoff } = await import("./handoff");
-    clickHandoff(job.id, TICK);
-    await until("handoff cleared", () => handoffFor(job.id), (v) => v?.state === "cleared", 120_000);
-
-    // 3. The endpoint answered JSON, so the job moved to the host page the list names.
+    // 2. The humanizer clicked the root's tick box, the endpoint answered JSON, and the job moved to the host page.
     const moved = await until(
       "row reaches the host page",
       () => db.download.findUnique({ where: { id: job.id } }),
@@ -91,9 +83,11 @@ describe.skipIf(!LIVE)("a source endpoint that redirects to the root", () => {
     );
     expect(["metadata", "downloading", "queued", "completed", "imported"]).toContain(moved?.status ?? "");
 
-    // 4. The row note names the endpoint it really fetched, masked, so no browser is needed to see it.
+    // 3. The row note names the endpoint it really fetched, masked, so no browser is needed to see it.
     const noted = await db.download.findUnique({ where: { id: job.id } });
+    console.log(`[live] redirected endpoint row: ${noted?.note}`);
     expect(noted?.note ?? "").toContain(`source endpoint ${host.origin}/api/l?key=***`);
+    expect(noted?.note ?? "").not.toContain("redir1");
 
     const saved = await db.calibration.findFirst({ where: { host: "127.0.0.1", purpose: "challenge" } });
     if (saved) await deleteCalibration(saved.id);

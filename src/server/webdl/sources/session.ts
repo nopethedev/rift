@@ -386,6 +386,11 @@ export async function fetchJsonFromPage(
   const click = cap.challengeClicked
     ? "a tick box was clicked and the page did not move on"
     : "no tick box was on the page";
+  // How many clicks and rounds the humanizer really spent, so a failed row can be compared with the next try.
+  const tried =
+    info?.clicks && info.clicks > 0
+      ? ` — the browser's humanizer clicked ${info.clicks} time(s) in ${info.rounds ?? 1} round(s)`
+      : "";
   const withPair = preset ? " (the saved clearance was used)" : "";
   // A page that only shows a spinner cannot be clicked by anyone: the likely reason is the container's address, and the
   // owner can act on that with his own proxy. Said as a hint, never as a cause we did not see.
@@ -406,7 +411,7 @@ export async function fetchJsonFromPage(
     : { status: cap.bodyText ? 200 : 0, contentType: "text/html", body: cap.bodyText ?? "" };
   throw new WebdlError(
     `challenge: unsolved after ${seconds} s — ` +
-      sourceFailureText({ kind: "challenge", url, ...facts, cause: `${kindNote ?? click}${withPair}`, hint }),
+      sourceFailureText({ kind: "challenge", url, ...facts, cause: `${kindNote ?? click}${tried}${withPair}`, hint }),
     502,
     "source-challenge",
   );

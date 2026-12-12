@@ -124,6 +124,9 @@ export interface ChallengeInfo {
   kind?: ChallengeKind;
   /** The same in plain words, as the sidecar logged it: `waiting for cloudflare to clear itself (no checkbox on the page)`. */
   note?: string;
+  /** How many clicks the browser's humanizer placed on the tick box, and in how many rounds. */
+  clicks?: number;
+  rounds?: number;
 }
 
 /** The plain sentence for each kind of challenge page. Null for an unknown kind: the page said nothing about itself. */
@@ -148,13 +151,18 @@ export const CHALLENGE_IP_HINT =
   "hint: the container's IP address is likely flagged by cloudflare — send the browser through your own proxy with WEB_DL_PROXY, or run the downloader on your home box";
 
 /**
- * The NopeCHA line for a row: `nopecha: loaded` or `nopecha: not loaded (<why>)`. Null when the browser did not report it,
- * so a capture that never started says nothing rather than a wrong thing.
+ * The NopeCHA line for a row: `nopecha: loaded`, `nopecha: not used here (<why the humanizer has the job>)` or
+ * `nopecha: not loaded (<why>)`. Null when the browser did not report it, so a capture that never started says nothing
+ * rather than a wrong thing.
  */
-export function nopechaLine(state: { loaded?: boolean; detail?: string } | null | undefined): string | null {
+export function nopechaLine(
+  state: { loaded?: boolean; skipped?: boolean; detail?: string } | null | undefined,
+): string | null {
   if (!state || typeof state.loaded !== "boolean") return null;
-  if (state.loaded) return "nopecha: loaded";
   const why = (state.detail ?? "").trim().replace(/^not loaded\s*/i, "").replace(/^\(|\)$/g, "").trim();
+  // The source endpoint's Cloudflare challenge belongs to the browser's humanizer: this is not a fault.
+  if (state.skipped) return `nopecha: not used here (${why || "the browser's humanizer has this challenge"})`;
+  if (state.loaded) return "nopecha: loaded";
   return `nopecha: not loaded (${why || "the addon is not in the browser"})`;
 }
 
@@ -183,9 +191,22 @@ export function challengeSentence(info: ChallengeInfo | null | undefined): strin
   // A page the sidecar classified speaks in the words it logged: "waiting for cloudflare to clear itself (no checkbox on
   // the page)" or "a tick box is on the page". That is what the owner needs to tell the two cases apart.
   if (info.note) {
-    if (info.how === "unsolved") return `challenge: unsolved after ${took} — ${info.note}`;
-    const done = info.how === "click" ? "clicked it, cleared after" : "cleared after";
-    return `challenge: ${info.note} — ${done} ${took}`;
+    if (info.how === "unsolved") {
+      const tried =
+        info.clicks && info.clicks > 0
+          ? ` — the browser's humanizer clicked ${info.clicks} time(s) in ${info.rounds ?? 1} round(s)`
+          : "";
+      return `challenge: unsolved after ${took} — ${info.note}${tried}`;
+    }
+    if (info.how === "click") {
+      // The click case names the humanizer, so a row never suggests NopeCHA solved a Cloudflare challenge.
+      const how =
+        info.clicks && info.clicks > 0
+          ? `the browser's humanizer clicked it ${info.clicks} time(s) in ${info.rounds ?? 1} round(s), cleared after`
+          : "the browser's humanizer clicked it, cleared after";
+      return `challenge: ${info.note} — ${how} ${took}`;
+    }
+    return `challenge: ${info.note} — cleared after ${took}`;
   }
   switch (info.how) {
     case "itself":

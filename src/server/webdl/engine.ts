@@ -235,8 +235,8 @@ export interface CaptureResult {
   log: string[];
   /** API mode only: the bodies of the requested URLs. */
   json: CapturedJson[];
-  /** NopeCHA addon state: was it in the browser, and did it take the key. */
-  nopecha?: { loaded: boolean; keySet: string; detail?: string };
+  /** NopeCHA addon state: was it in the browser, and did it take the key. `skipped` = the humanizer has this page. */
+  nopecha?: { loaded: boolean; keySet: string; detail?: string; skipped?: boolean };
   /** Why the last screenshot failed (null = the shots worked or none were asked for). */
   frameError?: string | null;
   /** A saved click really ran in this capture, and what it was for. */
@@ -486,6 +486,8 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
                 seconds: Number(ev.seconds ?? 0),
                 ...(challengeKind ? { kind: challengeKind } : {}),
                 ...(challengeNote ? { note: challengeNote } : {}),
+                ...(Number(ev.clicks ?? 0) > 0 ? { clicks: Number(ev.clicks) } : {}),
+                ...(Number(ev.rounds ?? 0) > 0 ? { rounds: Number(ev.rounds) } : {}),
               };
               log.push(`challenge: ${challengeInfo.how} in ${challengeInfo.seconds} s`);
             } else {
@@ -593,6 +595,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
               loaded: Boolean(ev.loaded),
               keySet: String(ev.keySet ?? "skipped"),
               detail: ev.detail ? String(ev.detail) : undefined,
+              ...(ev.skipped ? { skipped: true } : {}),
             };
             // The sidecar already logs both lines; this keeps the state on the result for the caller.
             break;

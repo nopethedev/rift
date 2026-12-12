@@ -33,7 +33,7 @@ describe.skipIf(!LIVE)("the /admin/test self check", () => {
     const self = view.results.find((r) => r.id === "self-challenge");
     const click = view.results.find((r) => r.id === "click-challenge");
     expect(self?.detail).toContain("challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after");
-    expect(click?.detail).toContain("challenge: a tick box is on the page — clicked it, cleared after");
+    expect(click?.detail).toContain("challenge: a tick box is on the page — the browser's humanizer clicked it");
     expect(view.results.filter((r) => !r.ok).map((r) => r.name)).toEqual([]);
   }, 900_000);
 });

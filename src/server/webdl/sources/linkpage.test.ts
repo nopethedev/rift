@@ -114,7 +114,30 @@ describe("the challenge sentence a row shows", () => {
     ).toBe("challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 8.4 s");
     expect(
       challengeSentence({ state: "solved", how: "click", seconds: 3.2, kind: "widget", note: "a tick box is on the page" }),
-    ).toBe("challenge: a tick box is on the page — clicked it, cleared after 3.2 s");
+    ).toBe("challenge: a tick box is on the page — the browser's humanizer clicked it, cleared after 3.2 s");
+    // Several clicks in two rounds: the row says how much work the humanizer did.
+    expect(
+      challengeSentence({
+        state: "solved",
+        how: "click",
+        seconds: 12.4,
+        kind: "widget",
+        note: "a tick box is on the page",
+        clicks: 5,
+        rounds: 2,
+      }),
+    ).toBe("challenge: a tick box is on the page — the browser's humanizer clicked it 5 time(s) in 2 round(s), cleared after 12.4 s");
+    expect(
+      challengeSentence({
+        state: "unsolved",
+        how: "unsolved",
+        seconds: 25.0,
+        kind: "widget",
+        note: "a tick box is on the page",
+        clicks: 6,
+        rounds: 3,
+      }),
+    ).toBe("challenge: unsolved after 25.0 s — a tick box is on the page — the browser's humanizer clicked 6 time(s) in 3 round(s)");
     expect(
       challengeSentence({ state: "unsolved", how: "unsolved", seconds: 90.0, kind: "self", note: "waiting for cloudflare to clear itself (no checkbox on the page)" }),
     ).toBe("challenge: unsolved after 90.0 s — waiting for cloudflare to clear itself (no checkbox on the page)");
@@ -128,6 +151,10 @@ describe("the challenge sentence a row shows", () => {
     expect(nopechaLine({ loaded: false, detail: "not loaded (no manifest.json in /opt/camoufox-addons/noptcha)" })).toBe(
       "nopecha: not loaded (no manifest.json in /opt/camoufox-addons/noptcha)",
     );
+    // The source endpoint's Cloudflare challenge belongs to the humanizer: the line says "not used", not "missing".
+    expect(
+      nopechaLine({ loaded: false, skipped: true, detail: "the cloudflare challenge here is handled by the browser's humanizer" }),
+    ).toBe("nopecha: not used here (the cloudflare challenge here is handled by the browser's humanizer)");
     expect(nopechaLine(null)).toBeNull();
   });
 });

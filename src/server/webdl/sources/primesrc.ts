@@ -140,7 +140,7 @@ export const primesrcProvider: SourceProvider = {
       clearance?: boolean;
       calibrationUsed?: boolean;
       challenge?: import("../types").ChallengeInfo;
-      nopecha?: { loaded: boolean; keySet?: string; detail?: string };
+      nopecha?: { loaded: boolean; keySet?: string; detail?: string; skipped?: boolean };
     } = opts.page
       ? await opts.page(url)
       : opts.fetchJson

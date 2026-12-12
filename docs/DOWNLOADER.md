@@ -328,7 +328,7 @@ names the case in plain words, waits the right amount of time for it, and puts t
 
 | What the page shows | What the browser does | What the row says |
 | --- | --- | --- |
-| A tick box: a Turnstile frame, a checkbox, or `role=checkbox` | clicks it, waits for the page to clear, then asks the endpoint again | `challenge: a tick box is on the page — clicked it, cleared after 3.2 s` |
+| A tick box: a Turnstile frame, a checkbox, or `role=checkbox` | clicks it several times, waits for the page to clear, then asks the endpoint again | `challenge: a tick box is on the page — the browser's humanizer clicked it, cleared after 3.0 s` |
 | Only a spinner: no checkbox, no frame, nothing to click | watches the page in 1 s steps and takes a screenshot every 4 s; never clicks | `challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 41.6 s` |
 
 The case is logged as soon as the challenge page appears (`challenge page: waiting for cloudflare to clear itself (no
@@ -395,6 +395,84 @@ The tests for this: `src/server/webdl/source-self-challenge.live.test.ts` (both 
 One fix the proof found: the automatic click moved the pointer and then let the human movement take it away again, so the
 click landed where the pointer was, not on the tick box. The idle movement now runs **before** the move to the box. A tick
 box that a person could always click is now clicked by the browser too.
+
+## The humanizer passes Cloudflare; NopeCHA is for the other captchas (2026-12-12)
+
+The owner's words: *"nopecha for other captcha, humanizer for cf one"*. The split is now written into the code, not just
+into a comment:
+
+| Where | Who solves it |
+| --- | --- |
+| The Cloudflare challenge on the source endpoint (`primesrc.me`, tick box or spinner) | Camoufox's own humanizer: `humanize=True` is forced in API mode, and the sidecar emits no NopeCHA addon at all |
+| hCaptcha, reCAPTCHA, Turnstile widgets on a video host page | the NopeCHA addon, as before, and only with `NOPECHA_KEY` set |
+
+When the Cloudflare case is handled, the browser reports the addon as skipped and the row repeats it:
+
+```
+nopecha: not used here (the cloudflare challenge here is handled by the browser's humanizer)
+```
+
+The run log says it too: `camoufox humanizer: on (the source cloudflare challenge is passed by it)` and
+`nopecha: not used on the source endpoint (the humanizer passes the cloudflare challenge)`.
+
+### The behaviour, in the Python sidecar
+
+Nothing here is a fixed step list. Every distance and every pause is drawn from a range, and a pause never repeats the
+last one (`vary()` re-rolls until it differs):
+
+1. The pointer sits at a random spot in the viewport, then moves in short impatient hops — small uneven steps, small
+   jitter, pauses from 0.03 s to a quarter of a second, occasionally a small wheel nudge.
+2. On the tick box: the pointer moves to the measured point (a few pixels of jitter around it), and the click happens
+   **on that point** — no movement between aim and click, so the click cannot slide off the box.
+3. A round presses the box **twice**, with a human gap (0.28–0.9 s) and often a short move away and back between the two
+   clicks: an impatient person, not a double click.
+4. After the round the pointer moves about while the page is watched for 2 s. If the page cleared, the round ends.
+5. If it did not: a random wait of 0.8–2 s, then another round, up to 3 rounds. The whole thing is capped by the click
+   budget the row already had (`WEB_DL_SOURCE_CHALLENGE_MS`, 25 s): it never spins forever.
+6. At the end of the cap the row is handed to the owner's click card, exactly as before. A saved click still comes first.
+
+The cheap watch between clicks reads the title, the tick box and the challenge stage, not the whole page text: reading the
+text cost several seconds per check on this box, and those seconds are the click budget. That fix is what lets a second
+round happen inside the 25 s cap at all.
+
+### The rows, measured on the fixture host
+
+`/api/l?key=gate2` clears on the first click, `/api/l?key=round2` ignores the first two clicks and clears on the third — so
+it needs the second round. Both run headed under Xvfb, `WEB_DL_LIVE=1`:
+
+```
+tick box row (one round):
+  challenge: a tick box is on the page — the browser's humanizer clicked it, cleared after 3.0 s ·
+  nopecha: not used here (the cloudflare challenge here is handled by the browser's humanizer)
+
+two-round row:
+  challenge: a tick box is on the page — the browser's humanizer clicked it 3 time(s) in 2 round(s), cleared after 54.3 s ·
+  nopecha: not used here (the cloudflare challenge here is handled by the browser's humanizer)
+
+spinner row (nothing to click, unchanged):
+  challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 8.2 s ·
+  nopecha: not used here (the cloudflare challenge here is handled by the browser's humanizer)
+```
+
+The run log of the two-round row, in order:
+
+```
+challenge page: a tick box is on the page
+challenge round 1/3: the browser's humanizer clicked the tick box 2 time(s)
+challenge round 2/3: the browser's humanizer clicked the tick box 1 time(s)
+challenge cleared after round 2 (3 click(s))
+```
+
+### The pointer is in the frames
+
+The red ring is unchanged: it is a DOM element that follows every `mousemove` and flashes on `mousedown`, and each frame is
+the browser's own screenshot, so the ring is painted into the picture. `scripts/camoufox/test_frames.py` now proves it:
+two frames taken at two pointer spots must differ, and the ring must not be at one spot twice or invisible.
+
+```
+FRAMES OK: a slow page gives JPEG bytes, a gone page gives a reason, the ring moves in the frames
+```
+
 
 ## Small pulls: the base image (2026-12-12)
 

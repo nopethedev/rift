@@ -146,11 +146,28 @@ setTimeout(function(){
  * the cookie and reloading, exactly like a managed challenge. With the cookie it answers the link JSON.
  */
 function sourceChallengePage(apiPath, origin, gate) {
-  // `gate=1` clears ONLY on a click in the tick box: the owner's forwarded click is the only way through. `self` is the
-  // other Cloudflare page: a spinner and nothing to click, which clears itself after about 8 s.
+  // `gate=1` clears ONLY on a click in the tick box. `self` is the other Cloudflare page: a spinner and nothing to
+  // click, which clears itself after about 8 s. `rounds` ignores the first clicks: only the third click clears it. A round
+  // presses the box twice, so a browser that clicks once, or only one round, stays stuck.
   const selfOnly = gate === "self";
+  const twoRounds = gate === "rounds";
   const clear =
-    gate === "1" ? "hot.addEventListener('click', clearIt);" : selfOnly ? "setTimeout(clearIt, 8000);" : "setTimeout(clearIt, 900);";
+    gate === "1"
+      ? "hot.addEventListener('click', clearIt);"
+      : selfOnly
+        ? "setTimeout(clearIt, 8000);"
+        : twoRounds
+          ? ""
+          : "setTimeout(clearIt, 900);";
+  const rounds = twoRounds
+    ? `
+var presses = 0, note = document.getElementById('note');
+hot.addEventListener('click', function () {
+  presses += 1;
+  if (presses >= 3) { clearIt(); return; }
+  if (note) note.textContent = 'Still verifying... (' + presses + ' click(s))';
+});`
+    : "";
   const widget = selfOnly
     ? `<div id="checking" style="align-items:center;justify-content:center;flex-direction:column;gap:18px">
     <div id="ring" style="width:44px;height:44px;border:3px solid #555;border-top-color:#e6e6ee;border-radius:50%"></div>
@@ -160,7 +177,8 @@ function sourceChallengePage(apiPath, origin, gate) {
   </div>`
     : `<div id="checking" style="align-items:flex-start;justify-content:flex-start"></div>
   <div id="tick" role="checkbox" aria-label="Verify you are human"></div>
-  <div id="ticklabel">Verify you are human</div>`;
+  <div id="ticklabel">Verify you are human</div>
+  <div id="note" style="position:absolute;left:600px;top:390px;font-size:13px;color:#888"></div>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Just a moment...</title>
 <style>${STAGE_CSS}
 #tick{position:absolute;left:600px;top:330px;width:28px;height:28px;border:2px solid #555;border-radius:4px;background:#17171f;cursor:pointer}
@@ -175,7 +193,7 @@ function clearIt() {
   document.cookie = 'fixture_clear=1; path=/';
   location.replace('${apiPath}');
 }
-${clear}
+${clear}${rounds}
 </script>
 </body></html>`;
 }
@@ -292,8 +310,15 @@ export async function startFixtureHost(opts = {}) {
         const apiPath = `${req.url ?? "/api/l"}`;
         // `gate=1`, or a key that starts with "gate": the challenge clears only on a click (the row waited for it).
         // A key that starts with "self": a spinner-only interstitial with no widget, which clears itself after 8 s.
+        // A key that starts with "round": the first round of clicks does nothing, and a later round clears it.
         const gate =
-          url.searchParams.get("gate") === "1" || /^gate/i.test(key) ? "1" : /^self/i.test(key) ? "self" : "";
+          url.searchParams.get("gate") === "1" || /^gate/i.test(key)
+            ? "1"
+            : /^self/i.test(key)
+              ? "self"
+              : /^round/i.test(key)
+                ? "rounds"
+                : "";
         const body = Buffer.from(sourceChallengePage(apiPath, origin, gate), "utf8");
         res.writeHead(403, {
           "Content-Type": "text/html; charset=utf-8",
@@ -373,6 +398,8 @@ export async function startFixtureHost(opts = {}) {
     gatedLinkUrl: (key = "abZBM") => `${origin}/api/l?gate=1&key=${encodeURIComponent(key)}`,
     /** The link call behind a spinner-only interstitial: no widget at all, and it clears itself after about 8 s. */
     selfLinkUrl: (key = "self1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
+    /** The link call whose first round of clicks does nothing: only a later round (8 s on) clears it. */
+    twoRoundLinkUrl: (key = "round2") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     /** The link call that 302s to the site root, where a click-only challenge waits: the redirected-endpoint case. */
     redirectedLinkUrl: (key = "redir1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     close: () =>
