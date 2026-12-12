@@ -20,7 +20,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { HttpError } from "@/server/api";
 import { db } from "@/server/db";
-import { camoufoxPython, capturePage, engineStatus } from "./engine";
+import { camoufoxPython, capturePage, engineStatus, nopechaStatus } from "./engine";
 import { resolveHostUrl } from "./resolve";
 import { downloadFile } from "./transfer";
 import { startHostDownload } from "./manager";
@@ -39,6 +39,8 @@ export interface SelfCheckEnv {
   browser: string;
   /** The first line of `ffmpeg -version`, or "not found". */
   ffmpeg: string;
+  /** Is the NopeCHA addon in the browser profile: "loaded from <path>" or "not loaded (<why>)". */
+  nopecha: string;
   /** Short git sha of the code in this image, or "unknown". */
   commit: string;
   /** The image tag the person deployed, when it was passed in as a variable, or "unknown". */
@@ -155,6 +157,11 @@ export async function detectEnvironment(): Promise<SelfCheckEnv> {
     display: process.env.DISPLAY || null,
     browser,
     ffmpeg,
+    nopecha: (() => {
+      // Never required: the capture works without it, the owner just sees whether the addon is in the browser.
+      const st = nopechaStatus();
+      return st.loaded ? `loaded · ${st.detail}` : `not loaded · ${st.detail}`;
+    })(),
     commit,
     image:
       process.env.IMAGE_TAG ||

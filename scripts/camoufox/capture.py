@@ -98,6 +98,11 @@ def now_ms(start: float) -> int:
 # ------------------------------------------------------------ NopeCHA (CAPTCHA solver addon)
 
 ADDON_DEFAULT = "/opt/camoufox-addons/noptcha"
+
+
+def nopecha_path() -> str:
+    """Where the unpacked NopeCHA addon folder is: NOPECHA_EXT_PATH, else the image default."""
+    return (os.environ.get("NOPECHA_EXT_PATH") or ADDON_DEFAULT).strip()
 # Signed id of "NopeCHA: CAPTCHA Solver" 0.6.1 on addons.mozilla.org.
 NOPECHA_ID = "{2f67aecb-5dac-4f76-9378-0ac4f2bedc9c}"
 NOPECHA_POPUP = "assets/1pmjta.html"
@@ -113,8 +118,13 @@ def addon_dirs() -> list[str]:
     raw = (os.environ.get("CAMOUFOX_ADDONS") or "").strip()
     if raw.lower() in ("none", "off", "0"):
         return []
-    wanted = [part.strip() for part in re.split(r"[:,]", raw) if part.strip()] if raw else [ADDON_DEFAULT]
+    wanted = [part.strip() for part in re.split(r"[:,]", raw) if part.strip()] if raw else [nopecha_path()]
     found = []
+    key = (os.environ.get("NOPECHA_KEY") or "").strip()
+    if not key:
+        # The addon solves nothing without its key: leave it out instead of loading a dead extension.
+        wanted = [w for w in wanted if "nopecha" not in w.lower() and "noptcha" not in w.lower()]
+        log("nopecha: not loaded (no NOPECHA_KEY)")
     for path in wanted:
         if os.path.isfile(os.path.join(path, "manifest.json")):
             found.append(path)
@@ -604,6 +614,75 @@ async def live_click(page, deadline: float, purpose: str) -> bool:
     return True
 
 
+async def handoff(page, requests: list[dict], rng: random.Random, state: str) -> str:
+    """Pause a REAL job on the frame, apply the owner's click, and see whether that clears the page.
+
+    The same browser page stays open: after a click that works, the media request and the HTML come from this page, so the
+    row carries on where it stopped instead of starting again. Returns the challenge state after the handoff. Never raises.
+    """
+    total = max(0.0, float(JOB.get("handoffMs") or 0) / 1000.0)
+    if total <= 0:
+        return state
+    purpose = "challenge" if state == "unsolved" else "extract"
+    began = time.monotonic()
+    end = began + total
+
+    def left() -> int:
+        return max(0, int(round(end - time.monotonic())))
+
+    shot = None
+    try:
+        shot = base64.b64encode(await grab_frame(page)).decode("ascii")
+    except Exception as e:  # noqa: BLE001 - a failed shot is reported, never a silent blank
+        emit({"type": "frame-error", "error": str(e) or "unknown reason", "url": safe_url(page), "step": "handoff"})
+    emit(
+        {
+            "type": "handoff",
+            "phase": "waiting",
+            "url": safe_url(page),
+            "purpose": purpose,
+            "secondsLeft": left(),
+            "challenge": state,
+            "frame": shot,
+        }
+    )
+    log(f"handoff: the page needs a click: waiting up to {int(total)} s ({purpose})")
+
+    while time.monotonic() < end:
+        cmd = await wait_click(min(1.0, max(0.0, end - time.monotonic())))
+        if not cmd:
+            continue
+        if not await apply_point(page, cmd):
+            emit({"type": "handoff", "phase": "rejected", "url": safe_url(page), "purpose": purpose,
+                  "reason": "the point is outside the frame", "secondsLeft": left()})
+            continue
+        emit({"type": "handoff", "phase": "clicked", "url": safe_url(page), "purpose": purpose, "secondsLeft": left()})
+        # Give the page its time: the challenge script runs, then the player asks for the file.
+        attempt_end = min(end, time.monotonic() + 12.0)
+        while time.monotonic() < attempt_end and not requests:
+            await asyncio.sleep(0.5)
+        if requests:
+            state = "solved"
+            took = round(time.monotonic() - began, 1)
+            emit({"type": "handoff", "phase": "cleared", "url": safe_url(page), "purpose": purpose,
+                  "seconds": took, "secondsLeft": left()})
+            log(f"handoff: cleared by hand after {took} s; the same page goes on")
+            return state
+        cleared = not await challenge_present(page)
+        reason = (
+            "the page cleared but the player asked for no file"
+            if cleared
+            else "the page did not clear after that click"
+        )
+        emit({"type": "handoff", "phase": "rejected", "url": safe_url(page), "purpose": purpose,
+              "reason": reason, "secondsLeft": left()})
+        log(f"handoff: {reason}: waiting for another click")
+
+    emit({"type": "handoff", "phase": "timeout", "url": safe_url(page), "purpose": purpose, "secondsLeft": 0})
+    log("handoff: no click came in time")
+    return state
+
+
 async def extra_media_wait(page, requests: list[dict], seconds: float, rng: random.Random) -> None:
     """Listen a little longer for the media request a click is expected to trigger."""
     end = time.monotonic() + max(0.0, seconds)
@@ -657,6 +736,45 @@ async def emit_frame(page, step: str = "") -> bool:
         return False
     emit({"type": "frame", "data": base64.b64encode(shot).decode("ascii"), "url": safe_url(page), "step": step})
     return True
+
+
+# A page that never fires `load` is normal for a challenge: watch for a positive sign instead of waiting for an event.
+CONTENT_SIGNAL_MAX_S = 15.0
+CONTENT_SIGNAL_POLL_S = 0.25
+CONTENT_SELECTORS = ("video", "video source", "source[src]", 'a[href*=".mp4"]', 'a[href*="/file/"]')
+
+
+def emit_stage(stage: str, url: str, reason: str) -> None:
+    """One line per failed stage, so a row names nav, challenge or extraction instead of only a killed process."""
+    emit({"type": "stage", "stage": stage, "url": url, "reason": reason})
+
+
+async def content_signal(page) -> str:
+    """`player`, `link`, `challenge` or `''`: the first positive sign the page is worth working on."""
+    try:
+        for selector in CONTENT_SELECTORS:
+            if await page.locator(selector).count() > 0:
+                return "player" if selector.startswith("video") else "link"
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no DOM yet
+        pass
+    try:
+        if await challenge_present(page):
+            return "challenge"
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+async def wait_for_content(page, bound_s: float) -> tuple[str, float]:
+    """Poll for a content signal until the bound. Returns (signal, seconds waited); `''` means nothing appeared."""
+    started = time.monotonic()
+    bound = max(1.0, bound_s)
+    while time.monotonic() - started < bound:
+        signal = await content_signal(page)
+        if signal:
+            return signal, round(time.monotonic() - started, 1)
+        await asyncio.sleep(CONTENT_SIGNAL_POLL_S)
+    return "", round(time.monotonic() - started, 1)
 
 
 def safe_url(page) -> str:
@@ -734,12 +852,22 @@ async def run_attempt(
             log(f"restored {len(restored)} cookie(s) from the saved clearance (user agent {'replayed' if user_agent else 'default'})")
         # The NopeCHA addon solves the image challenge a headed browser can meet, but it must hold the key before the
         # challenge page is opened. A failed setup is logged and never stops the capture.
-        if nopecha_configured():
+        addon_ready = os.path.isfile(os.path.join(nopecha_path(), "manifest.json"))
+        if nopecha_configured() and addon_ready:
             try:
                 nopecha = await setup_nopecha(context)
                 emit({"type": "nopecha", **nopecha})
             except Exception as e:  # noqa: BLE001
                 log(f"nopecha setup failed: {type(e).__name__}: {e}")
+                emit({"type": "nopecha", "loaded": False, "detail": f"setup failed: {str(e).splitlines()[0][:160]}"})
+        else:
+            detail = (
+                "NOPECHA_KEY is not set"
+                if not nopecha_configured()
+                else f"no manifest.json in {nopecha_path()}"
+            )
+            log(f"nopecha: not loaded ({detail})")
+            emit({"type": "nopecha", "loaded": False, "detail": detail})
 
         page = await context.new_page()
         page.on("response", lambda r: asyncio.create_task(handle_response(r)))
@@ -750,24 +878,94 @@ async def run_attempt(
             return await watch_page(
                 page, context, url, start, requests, budget_s, settle_ms, click_text, rng, play=frames, frames=frames
             )
+        except Exception as e:  # noqa: BLE001 - a broken page names its stage instead of killing the process
+            reason = f"{type(e).__name__}: {str(e).splitlines()[0][:200]}"
+            emit_stage("extraction", safe_url(page) or url, reason)
+            log(f"stage extraction ({url}): {reason}")
+            return attempt_failure(page, requests, start, reason, "extraction", url)
         finally:
             if frame_task:
                 stop_frames.set()
                 await frame_task
 
 
+def attempt_failure(page, requests: list[dict], start: float, reason: str, stage: str, url: str) -> dict:
+    """A failed attempt with a named stage: same shape as a good one, so the caller never needs a special case."""
+    return {
+        "requests": requests,
+        "finalUrl": safe_url(page) or url,
+        "title": "",
+        "html": "",
+        "challenge": "unknown",
+        "userAgent": "",
+        "cookies": "",
+        "reason": reason,
+        "media": len(requests),
+        "bodyText": "",
+        "challengeClicked": False,
+        "stage": {"stage": stage, "url": url, "reason": reason},
+        "seconds": round(time.monotonic() - start, 1),
+    }
+
+
 async def watch_page(
     page, context, url: str, start: float, requests: list[dict], budget_s: float, settle_ms: int,
     click_text: list[str], rng: random.Random, play: bool = False, frames: bool = False,
 ) -> dict:
-    """Load, solve, listen for media, and return the attempt data (frames are pumped around this call)."""
-    await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+    """Load, solve, listen for media, and return the attempt data (frames are pumped around this call).
+
+    The navigation is bounded by the attempt's own budget and never waits for the `load` event: a challenge page never fires
+    it. Instead the page must show a positive sign (a player, a direct file link, or a challenge widget) within a short
+    bound, and a page with none of those ends the attempt with a named stage.
+    """
+    started = time.monotonic()
+    nav_ms = int(max(3.0, min(60.0, budget_s)) * 1000)
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=nav_ms)
+    except Exception as e:  # noqa: BLE001 - a nav timeout is a reason, not a crash
+        reason = f"navigation failed after {round(time.monotonic() - started, 1)} s: {str(e).splitlines()[0][:200]}"
+        emit_stage("nav", url, reason)
+        log(f"stage nav ({url}): {reason}")
+        return attempt_failure(page, requests, started, reason, "nav", url)
     log(f"loaded {page.url}")
     # The first picture of the page: the panel shows the site, not an empty box, even while it still loads.
     if frames:
         await emit_frame(page, "open")
 
     deadline = time.monotonic() + budget_s
+    # A positive content signal, bounded by the budget: an empty page must not eat the whole attempt.
+    content_budget = min(CONTENT_SIGNAL_MAX_S, max(1.0, deadline - time.monotonic()))
+    signal, waited = await wait_for_content(page, content_budget)
+    if not signal:
+        # A bare page with no player and no challenge can still be one the owner opens with a click. A real job asks him
+        # before it gives up; a capture with no handoff (self check, test mode) keeps the old, fast answer.
+        if JOB.get("handoffMs") and not JOB.get("calibrate"):
+            # A click the owner made on this host before: put it on the same spot of this page, in this browser.
+            saved_point = JOB.get("calibration") or {}
+            if saved_point.get("purpose") in ("challenge", "extract") and await apply_point(page, saved_point):
+                await extra_media_wait(page, requests, (settle_ms / 1000) + 12, rng)
+                if requests:
+                    emit({"type": "calibration", "used": "challenge", "url": page.url})
+                    signal = "saved click"
+                    log("the saved click opened the player: no click needed this time")
+            if signal == "saved click":
+                pass
+            else:
+                emit_stage("extraction", page.url, "page had no player and no challenge: waiting for your click")
+                log(f"stage extraction ({page.url}): no content signal after {waited} s, asking the owner for a click")
+                state = await handoff(page, requests, rng, state)
+            if not requests:
+                reason = "page had no player and no challenge"
+                emit_stage("extraction", page.url, reason)
+                log(f"stage extraction ({page.url}): {reason} after the handoff")
+                return attempt_failure(page, requests, started, reason, "extraction", page.url)
+            signal = "clicked by hand"
+        else:
+            reason = "page had no player and no challenge"
+            emit_stage("extraction", page.url, reason)
+            log(f"stage extraction ({page.url}): {reason} after {waited} s")
+            return attempt_failure(page, requests, started, reason, "extraction", page.url)
+    log(f"content signal: {signal} after {waited} s")
     state, click_reason, _how, _secs = await solve_challenge(page, rng, deadline)
 
     await click_texts(page, click_text)
@@ -801,6 +999,10 @@ async def watch_page(
         elif JOB.get("calibrate") == "extract":
             if await live_click(page, deadline, "extract"):
                 await extra_media_wait(page, requests, (settle_ms / 1000) + 12, rng)
+
+    # A real job that is stuck: pause on this page and let the owner click. The same page goes on afterwards.
+    if not requests and not JOB.get("calibrate"):
+        state = await handoff(page, requests, rng, state)
 
     try:
         html = (await page.content())[:MAX_HTML]
@@ -1195,6 +1397,7 @@ async def main() -> int:
             "userAgent": best["userAgent"],
             "bodyText": best.get("bodyText", ""),
             "challengeClicked": best.get("challengeClicked", False),
+            "stage": best.get("stage"),
         }
     )
     log(f"captured {best['media']} media request(s) in {((time.monotonic() - start)):.1f} s; {'; '.join(reasons)}")

@@ -8,6 +8,7 @@
  * throws a clear "engine unavailable" error.
  */
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { CapturedRequest, ChallengeInfo } from "./types";
@@ -61,6 +62,24 @@ export interface CaptureOptions {
   calibrate?: "challenge" | "extract";
   /** A calibration session changed phase (waiting for a click, clicked, rejected, timed out). */
   onCalibrate?: (event: { phase: string; url: string; purpose?: string; reason?: string }) => void;
+  /**
+   * Pause a real job on the page and wait for the owner's click (0 = off). The page stays open, so after a click that
+   * works the same page gives the media request and the HTML: the job carries on where it stopped.
+   */
+  handoffMs?: number;
+  /** The handoff changed phase: waiting (with the frame), clicked, cleared, rejected or timeout. */
+  onHandoff?: (event: HandoffEvent) => void;
+}
+
+/** One step of a handoff: the owner must click, his click went in, it cleared the page, it did not, or time ran out. */
+export interface HandoffEvent {
+  phase: "waiting" | "clicked" | "cleared" | "rejected" | "timeout";
+  url: string;
+  purpose?: "challenge" | "extract";
+  secondsLeft: number;
+  seconds?: number;
+  reason?: string;
+  frame?: { data: string; url: string };
 }
 
 export interface CapturedJson {
@@ -70,6 +89,32 @@ export interface CapturedJson {
   contentType?: string;
   /** Which API strategy produced it (same-context, navigate). */
   strategy?: string;
+}
+
+export type CaptureStageName = "nav" | "challenge" | "extraction";
+export interface CaptureStage {
+  stage: CaptureStageName;
+  url: string;
+  reason: string;
+}
+
+/**
+ * The one sentence a failed capture gives: `stage extraction (https://…): page had no player and no challenge`. A bare
+ * `Camoufox exited with code null` tells the owner nothing, so the stage always leads and the exit detail only follows.
+ */
+export function captureFailureText(
+  stage: CaptureStage | null | undefined,
+  fallback: string | null | undefined,
+  url: string,
+  exitCode?: number | null,
+): string {
+  const tail = (fallback ?? "").trim();
+  if (stage) {
+    const extra = exitCode !== null && exitCode !== undefined ? ` (browser exit code ${exitCode})` : "";
+    return `stage ${stage.stage} (${stage.url || url}): ${stage.reason}${extra}`;
+  }
+  if (tail) return `browser exited without a result (${tail}) — url ${url}`;
+  return `browser exited without a result — url ${url}`;
 }
 
 export interface CaptureResult {
@@ -95,6 +140,8 @@ export interface CaptureResult {
   frameError?: string | null;
   /** A saved click really ran in this capture, and what it was for. */
   calibrationUsed?: "challenge" | "extract";
+  /** Where the capture died (nav, challenge, extraction), with the URL and a plain reason. Never a bare exit code. */
+  stage?: CaptureStage | null;
 }
 
 const DEFAULT_TIMEOUT = 90_000;
@@ -192,6 +239,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     frames: opts.frames ?? false,
     calibration: opts.calibration ?? null,
     calibrate: opts.calibrate ?? null,
+    handoffMs: opts.handoffMs ?? 0,
     humanize: process.env.WEB_DL_HUMANIZE !== "false",
     locale: process.env.WEB_DL_LOCALE || "en-US",
   };
@@ -217,6 +265,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
   let challengeInfo: ChallengeInfo | undefined;
   let bodyText = "";
   let nopecha: CaptureResult["nopecha"];
+  let stage: CaptureStage | null = null;
   let stderr = "";
   let failure: string | null = null;
   let calibrationUsed: CaptureResult["calibrationUsed"];
@@ -226,7 +275,9 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
   // One attempt can use the whole timeout; every retry needs its own time before this kill switch fires.
   // A capture with a total deadline stops at that deadline (plus a short grace for the sidecar to exit), not once per
   // attempt: a blocked source link must answer in its budget, never a minute later.
-  const budgetMs = opts.deadlineMs ? opts.deadlineMs + 20_000 : timeoutMs * attempts + 30_000;
+  // A handoff keeps the same browser open on purpose: its time counts on top of the capture budget, never instead of it.
+  const handoffBudget = Math.max(0, opts.handoffMs ?? 0);
+  const budgetMs = (opts.deadlineMs ? opts.deadlineMs + 20_000 : timeoutMs * attempts + 30_000) + handoffBudget;
   const onAbort = () => {
     failure = failure ?? "the run was stopped";
     killTree();
@@ -315,6 +366,12 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
             challenge = (ev.challenge as CaptureResult["challenge"]) ?? challenge;
             challengeClicked = Boolean(ev.challengeClicked);
             bodyText = String(ev.bodyText ?? "");
+            {
+              const fromPage = ev.stage as CaptureStage | null | undefined;
+              if (fromPage && (fromPage.stage === "nav" || fromPage.stage === "challenge" || fromPage.stage === "extraction")) {
+                stage = { stage: fromPage.stage, url: String(fromPage.url ?? finalUrl), reason: String(fromPage.reason ?? "") };
+              }
+            }
             break;
           case "cookies":
             cookies = String(ev.value ?? "");
@@ -344,6 +401,21 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
             calibrationUsed = ev.used === "extract" ? "extract" : "challenge";
             log.push(`a saved calibration was applied (${calibrationUsed})`);
             break;
+          case "handoff": {
+            const phase = String(ev.phase ?? "") as HandoffEvent["phase"];
+            const event: HandoffEvent = {
+              phase,
+              url: String(ev.url ?? finalUrl),
+              purpose: ev.purpose === "challenge" || ev.purpose === "extract" ? ev.purpose : undefined,
+              secondsLeft: Number(ev.secondsLeft ?? 0),
+              seconds: ev.seconds === undefined ? undefined : Number(ev.seconds),
+              reason: ev.reason ? String(ev.reason) : undefined,
+              frame: ev.frame ? { data: String(ev.frame), url: String(ev.url ?? finalUrl) } : undefined,
+            };
+            log.push(`handoff: ${phase}${event.reason ? ` (${event.reason})` : ""}`);
+            opts.onHandoff?.(event);
+            break;
+          }
           case "frame":
             if (ev.data) {
               // A working shot clears an older failure: the panel shows the picture, not a stale reason.
@@ -357,6 +429,14 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
               frameError = why;
               log.push(`frame capture failed: ${why}`);
               opts.onFrameError?.(why);
+            }
+            break;
+          }
+          case "stage": {
+            const name = String(ev.stage ?? "");
+            if (name === "nav" || name === "challenge" || name === "extraction") {
+              stage = { stage: name, url: String(ev.url ?? finalUrl), reason: String(ev.reason ?? "") };
+              log.push(`stage ${stage.stage} (${stage.url}): ${stage.reason}`);
             }
             break;
           }
@@ -384,19 +464,18 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
       opts.signal?.removeEventListener("abort", onAbort);
       if (code !== 0 && !requests.length && !html && !json.length) {
         const tail = stderr.trim().split("\n").slice(-4).join(" | ");
-        return reject(
-          new WebdlError(`Camoufox exited with code ${code}: ${failure ?? tail ?? "no output"}`, 502, "engine-failed"),
-        );
+        // The stage leads the sentence; the exit code is a suffix, never the whole reason.
+        return reject(new WebdlError(captureFailureText(stage, failure ?? tail, opts.pageUrl, code), 502, "engine-failed"));
       }
       resolve();
     });
   });
 
   if (!html && !requests.length && !json.length) {
-    throw new WebdlError(`No page content came back (${failure ?? "empty capture"}).`, 502, "empty-capture");
+    throw new WebdlError(captureFailureText(stage, failure ?? "empty capture", opts.pageUrl), 502, "empty-capture");
   }
 
-  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed, frameError };
+  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed, frameError, stage };
   })();
   return { result, send: (line) => send(line), stop: () => stop() };
 }
@@ -420,6 +499,18 @@ async function readFixture(file: string): Promise<CaptureResult> {
 }
 
 /** Is the sidecar installed? (One short Python import check.) */
+/**
+ * Is the NopeCHA addon usable here? No browser needed: the key and the unpacked addon folder are enough. The self-check
+ * environment block prints this, because a missing addon is a common reason an image challenge stays unsolved.
+ */
+export function nopechaStatus(): { loaded: boolean; detail: string } {
+  const path = (process.env.NOPECHA_EXT_PATH || "/opt/camoufox-addons/noptcha").trim();
+  const key = (process.env.NOPECHA_KEY || "").trim();
+  if (!key) return { loaded: false, detail: `not loaded (NOPECHA_KEY is not set) · addon folder ${path}` };
+  if (!existsSync(`${path}/manifest.json`)) return { loaded: false, detail: `not loaded (no manifest.json in ${path})` };
+  return { loaded: true, detail: `loaded from ${path}` };
+}
+
 export async function engineStatus(): Promise<{ available: boolean; detail: string }> {
   if (process.env.WEB_DL_FIXTURE) return { available: true, detail: `fixture mode: ${process.env.WEB_DL_FIXTURE}` };
   if (process.env.WEB_DL_ENGINE === "off") return { available: false, detail: "turned off with WEB_DL_ENGINE=off" };

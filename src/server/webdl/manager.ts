@@ -23,6 +23,9 @@ import { titleFromTmdb, type TmdbTitleData } from "./titles";
 import { listStates, readState, redactedHeaders, removeState, stateFileFor, type TransferState } from "./resume";
 import { cleanHlsTemp, downloadHls } from "./hls";
 import { resolveHostUrl, type ResolveResult } from "./resolve";
+import { startCaptureSession, type CaptureSession } from "./engine";
+import { clickHandoff, handoffSeconds, openHandoff, type HandoffHandle } from "./handoff";
+import { findCalibration, saveCalibration } from "./calibration";
 import { challengeSentence } from "./types";
 import { adapterForSourceName, mapSourceServers, type SourceServerView } from "./hosts";
 import { downloadFile } from "./transfer";
@@ -231,7 +234,33 @@ export interface StartHostInput {
   createdBy?: string;
   /** Cap the download (bytes). The CLI uses this to keep a live run small; the wizard never sets it. */
   limitBytes?: number;
+  /**
+   * TEST ONLY: accept a page on 127.0.0.1/localhost, for the in-repo fixture host. Production callers never set it.
+   */
+  allowLocalHosts?: boolean;
 }
+
+/** Statuses a host row can hold while its job still owns the browser or the queue. */
+export const HOST_ACTIVE_STATUSES = ["queued", "downloading", "metadata", "waiting"] as const;
+
+/**
+ * The plain lines a waiting row shows. One place, so the row, the log and the tests say the same words.
+ * `host` is the page's hostname (what the owner recognises), not the adapter id.
+ */
+export const pageHost = (url: string): string => {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return url;
+  }
+};
+
+export const handoffNotes = {
+  waiting: (host: string, secondsLeft: number) => `waiting for your click · ${host} · ${Math.max(0, Math.round(secondsLeft))} s left`,
+  cleared: (seconds: number) => `cleared by hand after ${Math.max(0, Math.round(seconds))} s`,
+  rejected: (reason?: string) => reason || "the page did not clear after that click",
+  noClick: (seconds: number) => `challenge: unsolved after ${Math.max(0, Math.round(seconds))} s — no click came`,
+};
 
 export interface HostDownloadView {
   id: string;
@@ -304,73 +333,254 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
       saved = { at: Date.now(), stream: fresh, title: input.name };
     }
   }
-  if (!saved && input.url) {
-    const r = await resolveHostUrl(input.url);
-    saved = { at: Date.now(), stream: r.stream, title: r.capture.title, note: resolveNote(r) };
-  }
-  if (!saved) throw new WebdlError("Resolve the link first (the saved resolution expired).", 400, "no-resolution");
-
-  const stream = saved.stream;
-  if (stream.live && stream.kind !== "hls") throw new WebdlError("This is a live stream; live streams are not supported.", 400, "live");
-
   const s = await getSettings();
-  const { base } = await titleFor(input, stream, saved.title);
-  const baseName = safePathSegment(base).slice(0, 120) || `host-${stream.host}`;
-  const dir = path.join(s.downloadDir, baseName);
-  const final = path.join(dir, `${baseName}.mkv`);
-  const free = await freeBytes(s.downloadDir);
-  if (free !== null && free < MIN_FREE_BYTES) {
-    throw new WebdlError(`Not enough free disk space (${formatBytes(free)} free).`, 507, "storage");
+  // A resolve that needs a browser can stop and wait for the owner's click. The row must exist for that, so when the link
+  // is not resolved yet the row is made first (status `metadata`) and finished after the page gives up its file.
+  let earlyId: string | null = null;
+  let earlyInfoHash: string | null = null;
+  const needsResolve = !saved && !!input.url;
+  if (needsResolve) {
+    const pageUrl = input.url!.trim();
+    const already = await db.download.findFirst({
+      where: { magnet: `${PAGE_PREFIX}${pageUrl}`, status: { in: [...HOST_ACTIVE_STATUSES] } },
+    });
+    if (already) {
+      console.log(`[webdl] ${pageUrl} is already ${already.status} as "${already.name}" (${already.id}): returning that job`);
+      return {
+        id: already.id,
+        name: already.name,
+        status: already.status,
+        savePath: already.savePath,
+        tempPath: tempFileFor(s.downloadDir, already.id),
+      };
+    }
+    earlyInfoHash = WEB_HASH_PREFIX + createHash("sha1").update(`${pageUrl}:${randomUUID()}`).digest("hex").slice(0, 40);
+    const row = await db.download.create({
+      data: {
+        name: (input.name ?? "host page").slice(0, 120),
+        magnet: `${PAGE_PREFIX}${pageUrl}`,
+        infoHash: earlyInfoHash,
+        torrentPath: null,
+        status: "metadata",
+        size: BigInt(0),
+        downloaded: BigInt(0),
+        progress: 0,
+        savePath: "",
+        files: JSON.stringify([]),
+        error: null,
+        note: "asking the host page for the file",
+        tmdbId: input.tmdbId ?? null,
+        mediaType: input.mediaType ?? null,
+        season: input.season ?? null,
+        completedAt: null,
+        importedAt: null,
+        createdBy: input.createdBy ?? null,
+      },
+    });
+    earlyId = row.id;
+    await mkdir(tempDirFor(s.downloadDir), { recursive: true });
   }
-  // One job per page URL: starting the same page again returns the queued or running job.
-  const already = await db.download.findFirst({
-    where: { magnet: `${PAGE_PREFIX}${stream.pageUrl}`, status: { in: ["queued", "downloading", "metadata"] } },
-  });
-  if (already) {
-    console.log(`[webdl] ${stream.pageUrl} is already ${already.status} as "${already.name}" (${already.id}): returning that job`);
+
+  /** How the page was passed, when a hand came in: the row says it in place of the plain challenge line. */
+  let handoffNote: string | null = null;
+
+  /** The rest of the job once the stream is known: the title, the folder, the row and the queue. */
+  const finish = async (): Promise<HostDownloadView> => {
+    if (!saved) throw new WebdlError("Resolve the link first (the saved resolution expired).", 400, "no-resolution");
+
+    const stream = saved.stream;
+    if (stream.live && stream.kind !== "hls") throw new WebdlError("This is a live stream; live streams are not supported.", 400, "live");
+
+    const { base } = await titleFor(input, stream, saved.title);
+    const baseName = safePathSegment(base).slice(0, 120) || `host-${stream.host}`;
+    const dir = path.join(s.downloadDir, baseName);
+    const final = path.join(dir, `${baseName}.mkv`);
+    const free = await freeBytes(s.downloadDir);
+    if (free !== null && free < MIN_FREE_BYTES) {
+      throw new WebdlError(`Not enough free disk space (${formatBytes(free)} free).`, 507, "storage");
+    }
+    // One job per page URL: starting the same page again returns the queued or running job.
+    const already = earlyId
+      ? null
+      : await db.download.findFirst({
+          where: { magnet: `${PAGE_PREFIX}${stream.pageUrl}`, status: { in: [...HOST_ACTIVE_STATUSES] } },
+        });
+    if (already) {
+      console.log(`[webdl] ${stream.pageUrl} is already ${already.status} as "${already.name}" (${already.id}): returning that job`);
+      return {
+        id: already.id,
+        name: already.name,
+        status: already.status,
+        savePath: already.savePath,
+        tempPath: tempFileFor(s.downloadDir, already.id),
+      };
+    }
+
+    await mkdir(dir, { recursive: true });
+    await mkdir(tempDirFor(s.downloadDir), { recursive: true });
+
+    // A fresh nonce per start: the same URL resolved twice must never overwrite the row of a finished download and its
+    // history. The page check above already stops a second copy of a job that is still running.
+    const infoHash = WEB_HASH_PREFIX + createHash("sha1").update(`${stream.url}:${randomUUID()}`).digest("hex").slice(0, 40);
+    const files = JSON.stringify([{ index: 0, path: `${baseName}.mkv`, size: 0, progress: 0 }]);
+    const data = {
+      name: baseName,
+      // Not a magnet: for host rows this column keeps the page URL so a resume can open it again (`webdl:<url>`).
+      magnet: `${PAGE_PREFIX}${stream.pageUrl}`,
+      torrentPath: null,
+      status: "queued",
+      size: BigInt(0),
+      downloaded: BigInt(0),
+      progress: 0,
+      savePath: final,
+      selectedFiles: null,
+      files,
+      error: null,
+      note: handoffNote ?? saved.note ?? null,
+      tmdbId: input.tmdbId ?? null,
+      mediaType: input.mediaType ?? null,
+      season: input.season ?? null,
+      completedAt: null,
+      importedAt: null,
+    };
+    const row = earlyId
+      ? await db.download.update({
+          where: { id: earlyId },
+          data: {
+            name: data.name,
+            savePath: data.savePath,
+            files: data.files,
+            status: data.status,
+            size: data.size,
+            downloaded: data.downloaded,
+            progress: 0,
+            note: data.note,
+            error: null,
+          },
+        })
+      : await db.download.create({ data: { ...data, infoHash, createdBy: input.createdBy ?? null } });
+
+    const temp = tempFileFor(s.downloadDir, row.id);
+    await rm(temp, { force: true }).catch(() => {});
+    await removeState(stateFileFor(temp));
+    const started = enqueueJob({ id: row.id, stream, temp, final, name: baseName, limitBytes: input.limitBytes });
+    return { id: row.id, name: baseName, status: started ? "downloading" : "queued", savePath: final, tempPath: temp };
+  };
+
+  if (needsResolve) {
+    const jobId = earlyId!;
+    // One holder for both handles: a callback assigns them, so the `finally` must see the same box.
+    const ctx: {
+      handle: HandoffHandle | null;
+      live: CaptureSession | null;
+      purpose: "challenge" | "extract";
+      timedOut?: boolean;
+    } = { handle: null, live: null, purpose: "challenge" };
+    const note = async (text: string, status?: string) => {
+      await db.download
+        .update({ where: { id: jobId }, data: status ? { note: text, status } : { note: text } })
+        .catch(() => {});
+    };
+    void (async () => {
+      try {
+        const r = await resolveHostUrl(input.url!.trim(), {
+          allowLocalHosts: input.allowLocalHosts,
+          handoffMs: handoffSeconds() * 1000,
+          session: (options) => (ctx.live = startCaptureSession(options)),
+          onHandoff: (e) => {
+            if (e.phase === "waiting") {
+              ctx.purpose = e.purpose ?? "challenge";
+              if (!ctx.handle) {
+                ctx.handle = openHandoff({
+                  jobId,
+                  host: pageHost(e.url),
+                  pageUrl: e.url,
+                  purpose: e.purpose ?? "challenge",
+                  seconds: handoffSeconds(),
+                  sendClick: (p) => ctx.live?.click(p),
+                });
+              }
+              ctx.handle.offer();
+              if (e.frame) ctx.handle.ready(e.frame);
+              void note(handoffNotes.waiting(pageHost(e.url), e.secondsLeft), "waiting");
+              // A click the owner already made on this host and page goes in by itself: the row says the saved click was
+              // used, and he only has to click when that one does not open the page.
+              void (async () => {
+                const host = pageHost(e.url);
+                const saved = await findCalibration({ host, url: e.url, purpose: "challenge" }).catch(() => null);
+                if (!saved) return;
+                const view = ctx.handle?.view();
+                if (!view || view.state !== "waiting") return;
+                try {
+                  clickHandoff(jobId, { x: saved.x, y: saved.y, width: saved.width, height: saved.height });
+                  handoffNote = `used saved calibration for ${saved.domain}`;
+                  await note(handoffNote, "waiting");
+                } catch {
+                  // The saved click did not land: the panel is still there and the owner can click by hand.
+                }
+              })();
+            } else if (e.phase === "clicked") {
+              ctx.handle?.clicked();
+              void note("your click went into the browser: checking the page");
+            } else if (e.phase === "rejected") {
+              ctx.handle?.rejected(handoffNotes.rejected(e.reason));
+              void note(handoffNotes.rejected(e.reason), "waiting");
+            } else if (e.phase === "cleared") {
+              ctx.handle?.cleared(e.seconds ?? 0);
+              handoffNote = handoffNotes.cleared(e.seconds ?? 0);
+              void note(handoffNote);
+            } else if (e.phase === "timeout") {
+              // The browser waited its whole time and nobody clicked: the row fails with that line, nothing hangs.
+              ctx.timedOut = true;
+              ctx.handle?.failed(handoffNotes.noClick(handoffSeconds()));
+              void note(handoffNotes.noClick(handoffSeconds()));
+            }
+          },
+        });
+        saved = { at: Date.now(), stream: r.stream, title: r.capture.title, note: resolveNote(r) };
+        // A click the owner made earlier on this host: the row says so, so he knows the automatic path used it.
+        const usedSaved = r.stream.notes.find((n) => n.includes("used saved calibration"));
+        if (usedSaved) handoffNote = usedSaved;
+        if (ctx.handle) {
+          const point = ctx.handle.lastPoint();
+          if (point) {
+                // The click that worked is the next row's shortcut, kept for the purpose it was made for.
+            // A click on the waiting row is the gate: it is saved as the challenge click for this host and pattern.
+            await saveCalibration({ host: pageHost(r.stream.pageUrl), url: r.stream.pageUrl, purpose: "challenge", point }).catch((err) => {
+              // A click that cleared the page is worth keeping: say why when it cannot be saved, never hide it.
+              console.error(`[webdl] calibration not saved for ${r.stream.host}: ${err instanceof Error ? err.message : String(err)}`);
+            });
+          }
+          const view = ctx.handle.view();
+          if (view.state === "cleared") await note(view.note);
+        }
+        await finish();
+      } catch (e) {
+        // The row says what really stopped it: the stage the browser named, or the challenge that timed out.
+        const reason = ctx.timedOut
+          ? handoffNotes.noClick(handoffSeconds())
+          : e instanceof Error
+            ? e.message
+            : String(e);
+        await db.download
+          .update({ where: { id: jobId }, data: { status: "error", error: reason } })
+          .catch(() => {});
+        console.log(`[webdl] handoff row ${jobId} failed: ${reason}`);
+      } finally {
+        ctx.handle?.close();
+        ctx.live?.stop();
+      }
+    })();
     return {
-      id: already.id,
-      name: already.name,
-      status: already.status,
-      savePath: already.savePath,
-      tempPath: tempFileFor(s.downloadDir, already.id),
+      id: jobId,
+      name: (input.name ?? "host page").slice(0, 120),
+      // The row is real and already visible: the page shows it as `metadata` until the browser answers or asks for a click.
+      status: "metadata",
+      savePath: "",
+      tempPath: tempFileFor(s.downloadDir, jobId),
     };
   }
-
-  await mkdir(dir, { recursive: true });
-  await mkdir(tempDirFor(s.downloadDir), { recursive: true });
-
-  // A fresh nonce per start: the same URL resolved twice must never overwrite the row of a finished download and its
-  // history. The page check above already stops a second copy of a job that is still running.
-  const infoHash = WEB_HASH_PREFIX + createHash("sha1").update(`${stream.url}:${randomUUID()}`).digest("hex").slice(0, 40);
-  const files = JSON.stringify([{ index: 0, path: `${baseName}.mkv`, size: 0, progress: 0 }]);
-  const data = {
-    name: baseName,
-    // Not a magnet: for host rows this column keeps the page URL so a resume can open it again (`webdl:<url>`).
-    magnet: `${PAGE_PREFIX}${stream.pageUrl}`,
-    torrentPath: null,
-    status: "queued",
-    size: BigInt(0),
-    downloaded: BigInt(0),
-    progress: 0,
-    savePath: final,
-    selectedFiles: null,
-    files,
-    error: null,
-    note: saved.note ?? null,
-    tmdbId: input.tmdbId ?? null,
-    mediaType: input.mediaType ?? null,
-    season: input.season ?? null,
-    completedAt: null,
-    importedAt: null,
-  };
-  const row = await db.download.create({ data: { ...data, infoHash, createdBy: input.createdBy ?? null } });
-
-  const temp = tempFileFor(s.downloadDir, row.id);
-  await rm(temp, { force: true }).catch(() => {});
-  await removeState(stateFileFor(temp));
-  const started = enqueueJob({ id: row.id, stream, temp, final, name: baseName, limitBytes: input.limitBytes });
-  return { id: row.id, name: baseName, status: started ? "downloading" : "queued", savePath: final, tempPath: temp };
+  return await finish();
 }
 
 /**
@@ -682,7 +892,7 @@ export async function pauseHostDownload(id: string): Promise<void> {
   }
   const row = await db.download.findUnique({ where: { id } });
   if (!row) throw new WebdlError("Download not found", 404);
-  if (["downloading", "queued", "metadata", "interrupted"].includes(row.status)) {
+  if (["downloading", "queued", "metadata", "waiting", "interrupted"].includes(row.status)) {
     await db.download.update({ where: { id }, data: { status: "paused" } });
   }
 }

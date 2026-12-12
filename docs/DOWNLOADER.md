@@ -352,6 +352,7 @@ Helpers in `src/server/webdl/media.ts`: `classifyUrl`, `classifyByContentType`, 
 | Mixdrop | `mixdrop` | yes (redirected to `mxdrop.click`, "File not found") | no | none | **partially live**: the browser reached the page, but the turnstile there stayed up (unsolved after 78.4 s) and the sample link is dead |
 | Vidhide | `vidhide` | yes (`vidhide.com`, "404 Not Found") | no | none | **partially live**: page loaded with no challenge; the sample link is dead, so no player ran |
 | Dood | `dood` | no (`dood.to` did not answer: navigation timeout after 60 s) | no | none | **never run live**: the host did not answer this machine, and the old sample code is dead |
+| Luluvdoo / Lplaygo | `luluvdo` | `/e/<id>` on `luluvdoo.com` and `lplaygo.com`, one adapter | yes (m3u8 or mp4 from the player request or the markup) | — | **built 2026-12-12**: reached by the owner's source answer; not run live from this machine |
 | Voe | `voe` | yes (`voe.sx`, "404 - Not found") | no | none | **partially live**: page loaded with no challenge; the sample link is dead, so no player ran |
 
 The known good sample is the one Streamtape served: **1,526,089,411 byte** MP4, first bytes
@@ -537,6 +538,56 @@ instead of the 123.4 s one link took before the budget existed.
 ![After the click: the run continues](images/admin-test-calibrated.png)
 
 ![The saved-calibrations table with delete](images/admin-test-calibrations.png)
+
+## A page that never says "loaded"
+
+A challenge page keeps a request open, so the `load` event never fires. Waiting for it used to spend the whole 45 s
+budget: 10 of 12 rows in the owner's real run died with `Camoufox exited with code null`. The sidecar now waits on
+`DOMContentLoaded` and then on a positive content signal (a `video`, a direct file link, or a challenge widget), inside
+the attempt budget. When nothing appears, the reason is `page had no player and no challenge`.
+
+Every failure names the stage it died in and the page: `stage nav (<url>): …`, `stage challenge (<url>): …`,
+`stage extraction (<url>): …`. The row never carries only an exit code.
+
+## The source answer: a bare array
+
+`https://primesrc.me/api/v1/l?key=…` answers with a bare array:
+
+```json
+[{"link":"https://lplaygo.com/e/o786oxjyk46z","host":"luluvdoo.com","host_id":68}]
+```
+
+Rift reads that array, the older `{link, host, host_id}` object and `{servers:[…]}`. The content type is ignored: the body
+decides. When the body is not JSON, the reason says what came back: `the source answered text/html, not JSON: <!doctype html…`
+with the content type and the first 200 characters.
+
+An unknown host says `no adapter for <host>`.
+
+## Pause a job and click it by hand
+
+When a real job's page needs a person, the row does not fail: it goes to `waiting`, shows the live frame, the host, the
+page URL and the time left, and the page stays open in the same browser. The time is `WEB_DL_HANDOFF_SECONDS` (default
+120 s, kept between 30 and 600 s).
+
+![The waiting row: live frame, host, page and time left, one button](images/admin-downloads-handoff-waiting.png)
+
+The owner taps the frame where the page needs a click, then taps **Send this click**. That click goes into the live page.
+When the page opens, the same job goes on from that page and the row says `cleared by hand after N s`:
+
+![Cleared by hand: the same row finishes with the real file](images/admin-downloads-handoff-cleared.png)
+
+The click is saved for that host and page pattern. A later job puts it down by itself and says `used saved calibration for <host>`.
+
+![The next job: the saved click is used, no waiting](images/admin-downloads-handoff-second-job.png)
+
+Nobody clicks in the time left: the row fails with `challenge: unsolved after N s — no click came`, the queue carries on
+and the browser closes. The waiting state lives on the server, so a page reload shows the same row and a fresh frame.
+
+## NopeCHA in the browser profile
+
+The addon loads from `NOPECHA_EXT_PATH` (default `/opt/camoufox-addons/noptcha`) only when `NOPECHA_KEY` is set and the
+folder holds a `manifest.json`. It is never required. The capture sends `nopecha: loaded from <path>` or
+`nopecha: not loaded (<reason>)`, and the self check on `/admin/test` shows the same line in its environment block.
 
 ## End to end
 

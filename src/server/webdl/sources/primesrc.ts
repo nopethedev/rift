@@ -49,6 +49,37 @@ interface RawServer {
 
 const text = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
 
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/** `host_id` comes as a number, sometimes as a numeric string. */
+const num = (v: unknown): number | null =>
+  typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && /^\d+$/.test(v.trim()) ? Number(v.trim()) : null;
+
+export interface LinkPayload {
+  link: string | null;
+  host: string | null;
+  hostId: number | null;
+}
+
+/**
+ * The shapes the link endpoint really answers, newest first:
+ *   [{ "link": "https://lplaygo.com/e/o786oxjyk46z", "host": "luluvdoo.com", "host_id": 68 }]   ← what it sends today
+ *   { "link": "…", "host": "luluvdoo.com", "host_id": 68 }                                   ← the shape the docs show
+ * An empty array gives `link: null`, so the caller says "no link" in plain words. Any other entry is skipped, not fatal:
+ * one bad row must not hide a good one after it.
+ */
+export function parseLinkPayload(data: unknown): LinkPayload {
+  const rows: unknown[] = Array.isArray(data) ? data : [data];
+  for (const row of rows) {
+    if (!isRecord(row)) continue;
+    const inner = isRecord(row.data) ? row.data : row;
+    const link = text(inner.link);
+    if (!link) continue;
+    return { link, host: text(inner.host), hostId: num(inner.host_id) };
+  }
+  return { link: null, host: null, hostId: null };
+}
+
 export const primesrcProvider: SourceProvider = {
   id: "primesrc",
   label: "PrimeSrc",
@@ -67,8 +98,9 @@ export const primesrcProvider: SourceProvider = {
       keep: (servers) => servers.length > 0,
       produce: async () => {
         const res = await fetchJson(url);
-        const data = parseProviderJson<{ servers?: RawServer[] }>(res, `source lookup (${query.type})`);
-        const raw = Array.isArray(data.servers) ? data.servers : [];
+        // `{ servers: [...] }` is what it answers today; a bare array of server rows is accepted too.
+        const data = parseProviderJson<{ servers?: RawServer[] } | RawServer[]>(res, `source lookup (${query.type})`);
+        const raw = Array.isArray(data) ? data : Array.isArray(data?.servers) ? data.servers : [];
         const servers: SourceServer[] = [];
         for (const s of raw) {
           const name = text(s.name);
@@ -103,15 +135,15 @@ export const primesrcProvider: SourceProvider = {
       : opts.fetchJson
         ? await opts.fetchJson(url)
         : await fetchJsonFromPage(url, { frames: opts.frames });
-    const data = parseProviderJson<{ link?: unknown; host?: unknown; host_id?: unknown }>(res, "source link");
-    const link = text(data.link);
+    const payload = parseLinkPayload(parseProviderJson<unknown>(res, "source link"));
+    const link = payload.link;
     if (!link || !/^https?:\/\//i.test(link)) {
       throw new WebdlError("The source returned no host page for that key (dead key or region block).", 502, "source-no-link");
     }
     return {
       link,
-      host: text(data.host),
-      hostId: typeof data.host_id === "number" ? data.host_id : null,
+      host: payload.host,
+      hostId: payload.hostId,
       cookies: res.cookies,
       userAgent: res.userAgent,
       clearance: res.clearance,

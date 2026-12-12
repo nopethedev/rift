@@ -4,6 +4,7 @@ import { getTorrentManager } from "@/server/torrents/manager";
 import { withArt } from "@/server/download-art";
 import { mapTorrentError, readTorrentSource } from "@/server/admin-torrents";
 import { hostDownloadSpeeds, isHostDownload } from "@/server/webdl/manager";
+import { handoffFor } from "@/server/webdl/handoff";
 
 const extra = z.object({
   selectedFiles: z.array(z.number().int().min(0)).max(10000).optional(),
@@ -22,7 +23,7 @@ export const GET = route("admin", async () => {
   return {
     downloads: rows.map((d) =>
       isHostDownload(d.infoHash)
-        ? { ...d, host: true, downloadSpeed: speeds[d.id] ?? 0, uploadSpeed: 0, peers: 0, ratio: 0, eta: null }
+        ? { ...d, host: true, downloadSpeed: speeds[d.id] ?? 0, uploadSpeed: 0, peers: 0, ratio: 0, eta: null, handoff: handoffFor(d.id) }
         : d,
     ),
   };

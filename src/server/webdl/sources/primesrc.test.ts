@@ -72,6 +72,65 @@ describe("PrimeSrc provider", () => {
     const fetchJson = fakeJsonFetch({ [movieLinkUrl]: ok(JSON.stringify({ link: "", host: null })) });
     await expect(primesrcProvider.link("_ot5l", { fetchJson })).rejects.toMatchObject({ code: "source-no-link" });
   });
+
+  it("reads the bare array the real link endpoint sends now", async () => {
+    // The owner's own answer, verbatim.
+    const body = '[{"link":"https://lplaygo.com/e/o786oxjyk46z","host":"luluvdoo.com","host_id":68}]';
+    const fetchJson = fakeJsonFetch({ [movieLinkUrl]: ok(body) });
+    const link = await primesrcProvider.link("_ot5l", { fetchJson });
+    expect(link.link).toBe("https://lplaygo.com/e/o786oxjyk46z");
+    expect(link.host).toBe("luluvdoo.com");
+    expect(link.hostId).toBe(68);
+  });
+
+  it("reads a JSON body even when the content type is not application/json", async () => {
+    const body = '[{"link":"https://lplaygo.com/e/o786oxjyk46z","host":"luluvdoo.com","host_id":68}]';
+    const fetchJson = fakeJsonFetch({ [movieLinkUrl]: { status: 200, body, contentType: "text/plain" } });
+    expect((await primesrcProvider.link("_ot5l", { fetchJson })).link).toBe("https://lplaygo.com/e/o786oxjyk46z");
+
+    const asHtml = fakeJsonFetch({ [movieLinkUrl]: { status: 200, body, contentType: "text/html; charset=utf-8" } });
+    expect((await primesrcProvider.link("_ot5l", { fetchJson: asHtml })).host).toBe("luluvdoo.com");
+  });
+
+  it("uses the first link of a longer array and keeps its host", async () => {
+    const body = JSON.stringify([
+      { link: "https://lplaygo.com/e/first", host: "luluvdoo.com", host_id: 68 },
+      { link: "https://lplaygo.com/e/second", host: "luluvdoo.com", host_id: 68 },
+    ]);
+    const link = await primesrcProvider.link("_ot5l", { fetchJson: fakeJsonFetch({ [movieLinkUrl]: ok(body) }) });
+    expect(link.link).toBe("https://lplaygo.com/e/first");
+  });
+
+  it("says what came back when the answer is not JSON", async () => {
+    const html = "<html><body>maintenance window, try later</body></html>";
+    const fetchJson = fakeJsonFetch({
+      [movieLinkUrl]: { status: 200, body: html, contentType: "text/html; charset=utf-8" },
+    });
+    const error = (await primesrcProvider.link("_ot5l", { fetchJson }).catch((e: unknown) => e)) as Error & { code?: string };
+    expect(error.message).toContain("text/html");
+    expect(error.message).toContain("maintenance window");
+    expect(error.code).toBe("source-challenge");
+
+    const plain = fakeJsonFetch({ [movieLinkUrl]: { status: 502, body: "upstream exploded today" } });
+    const second = (await primesrcProvider.link("_ot5l", { fetchJson: plain }).catch((e: unknown) => e)) as Error & { code?: string };
+    expect(second.message).toContain("no content type");
+    expect(second.message).toContain("upstream exploded today");
+    expect(second.code).toBe("source-bad-json");
+  });
+
+  it("calls an empty array an empty answer, not a crash", async () => {
+    const fetchJson = fakeJsonFetch({ [movieLinkUrl]: ok("[]") });
+    const error = (await primesrcProvider.link("_ot5l", { fetchJson }).catch((e: unknown) => e)) as Error & { code?: string };
+    expect(error.code).toBe("source-no-link");
+    expect(error.message).toMatch(/no host page/);
+  });
+
+  it("reads a bare array of server rows from the search call too", async () => {
+    const body = JSON.stringify([{ name: "Voe", key: "k1", quality: "1080p" }]);
+    const servers = await primesrcProvider.lookup({ type: "movie", imdbId: "tt0110357" }, { fetchJson: fakeJsonFetch({ [movieSearchUrl]: ok(body) }) });
+    expect(servers).toHaveLength(1);
+    expect(servers[0]).toMatchObject({ name: "Voe", key: "k1", quality: "1080p" });
+  });
 });
 
 describe("server name → adapter", () => {

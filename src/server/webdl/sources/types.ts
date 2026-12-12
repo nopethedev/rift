@@ -50,6 +50,7 @@ export type PageJsonFetch = (url: string) => Promise<PageJson>;
 export interface SourceLink {
   /** The host page, e.g. `https://voe.sx/e/t3isw0ddjm9v`. */
   link: string;
+  // The API names the host separately (`host: "luluvdoo.com"`); the adapter is picked by the link's own domain.
   /** Host the source reports, e.g. `voe.sx`. */
   host?: string | null;
   hostId?: number | null;
@@ -101,11 +102,30 @@ export function isChallengeBody(body: string, status = 0): boolean {
   return /^\s*(?:<!--[\s\S]{0,200}?-->\s*)?<!?[a-z]/i.test(head) && /<\/?html/i.test(head);
 }
 
-/** Parse a provider response, with one clear error for a challenge and one for anything else. */
+/**
+ * The first characters of a body, on one line: enough for a person to see what the source really answered. Used in every
+ * "this was not JSON" reason, so the owner never has to open a terminal to find out.
+ */
+export function bodySnippet(body: string, max = 200): string {
+  const flat = body.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+/** `text/html`, `application/json`, or a plain word when the source sent no content type. */
+const contentTypeOf = (res: JsonResponse): string => res.contentType?.split(";")[0]?.trim() || "no content type";
+
+/**
+ * Parse a provider response, with one clear error for a challenge and one for anything else. The content type is not
+ * checked: the body decides. A body that is not JSON reports its content type and the first 200 characters, because the
+ * source can answer HTML, plain text or a partial error page and the owner needs to see which.
+ */
 export function parseProviderJson<T>(res: JsonResponse, what: string): T {
+  const type = contentTypeOf(res);
+  const snippet = bodySnippet(res.body);
   if (isChallengeBody(res.body, res.status)) {
     throw new WebdlError(
-      `${what}: the source answered with a challenge page (HTTP ${res.status}), not JSON. The browser session did not pass Cloudflare.`,
+      `${what}: the source answered with a challenge page (HTTP ${res.status}), not JSON. The browser session did not pass Cloudflare. ` +
+        `It answered ${type}: ${snippet || "(empty body)"}`,
       502,
       "source-challenge",
     );
@@ -113,6 +133,10 @@ export function parseProviderJson<T>(res: JsonResponse, what: string): T {
   try {
     return JSON.parse(res.body) as T;
   } catch {
-    throw new WebdlError(`${what}: the source did not return JSON (HTTP ${res.status}).`, 502, "source-bad-json");
+    throw new WebdlError(
+      `${what}: the source answered ${type}, not JSON: ${snippet || "(empty body)"}`,
+      502,
+      "source-bad-json",
+    );
   }
 }

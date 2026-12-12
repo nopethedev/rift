@@ -3,6 +3,7 @@ import { route, body } from "@/server/api";
 import { getAdapterViews, engineAvailable } from "@/server/webdl/admin";
 import { fromIdForAdmin, resolveForAdmin, startHostDownload } from "@/server/webdl/manager";
 import { mapWebdlError } from "@/server/webdl/admin";
+import { registerFixtureForTests } from "@/server/webdl/hosts";
 
 /**
  * Video-host downloads (Voe / Streamtape / DoodStream / Mixdrop / Vidhide). Admin only, like the rest of the downloads API.
@@ -33,6 +34,11 @@ export const POST = route("admin", async ({ req, auth }) => {
       episode: z.number().int().min(0).max(500).optional(),
       /** Adapter id or source server name ("voe", "Filemoon"); omit to only list the servers. */
       host: z.string().trim().max(40).optional(),
+      /**
+       * TEST ONLY: accept a page on 127.0.0.1/localhost (the repo fixture host). It is ignored unless the server runs
+       * with `WEB_DL_ALLOW_LOCAL_TEST=1`, so a real deployment still refuses a local or private address.
+       */
+      allowLocalHosts: z.boolean().optional(),
     }),
   );
   try {
@@ -49,7 +55,9 @@ export const POST = route("admin", async ({ req, auth }) => {
       return { resolution: await resolveForAdmin(d.url) };
     }
     if (!d.resolutionId && !d.url) return { error: "Resolve the link first" };
-    const download = await startHostDownload({ ...d, createdBy: auth.user.id });
+    const allowLocalHosts = d.allowLocalHosts && process.env.WEB_DL_ALLOW_LOCAL_TEST === "1";
+    if (allowLocalHosts) await registerFixtureForTests();
+    const download = await startHostDownload({ ...d, allowLocalHosts, createdBy: auth.user.id });
     return { download };
   } catch (e) {
     mapWebdlError(e);

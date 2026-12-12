@@ -48,6 +48,18 @@ export const clearTestAdapters = (): void => {
   testAdapters.length = 0;
 };
 
+/**
+ * TEST ONLY: when the server runs with `WEB_DL_ALLOW_LOCAL_TEST=1`, the repo's fixture adapter is registered so a real job
+ * can be proved against 127.0.0.1. The production list is untouched, and without the flag nothing changes.
+ */
+export async function registerFixtureForTests(): Promise<boolean> {
+  if (process.env.WEB_DL_ALLOW_LOCAL_TEST !== "1") return false;
+  const { fixtureAdapter } = await import("./fixture");
+  if (testAdapters.some((a) => a.id === fixtureAdapter.id)) return true;
+  registerTestAdapter(fixtureAdapter);
+  return true;
+}
+
 /** Production adapters first, then the test-only ones. */
 const allAdapters = (): HostAdapter[] => (testAdapters.length ? [...adapters, ...testAdapters] : adapters);
 
@@ -81,6 +93,11 @@ const SOURCE_ALIASES: Record<string, string> = {
   primevidb: "primevid",
   luluvdo: "luluvdo",
   luluvdoo: "luluvdo",
+  luluvdocom: "luluvdo",
+  luluvdoocom: "luluvdo",
+  // The same host family hands out `lplaygo.com/e/<id>` links but names itself `luluvdoo.com` (host_id 68).
+  lplaygo: "luluvdo",
+  lplaygocom: "luluvdo",
   vidmoly: "vidmoly",
   vinovo: "vinovo",
   vidara: "vidara",
@@ -96,8 +113,17 @@ export function adapterForSourceName(name: string): HostAdapter | null {
   if (!s) return null;
   const alias = SOURCE_ALIASES[s];
   if (alias) return allAdapters().find((a) => a.id === alias) ?? null;
+  // A host name from the source can be a bare domain (`luluvdoo.com`): match it against the adapter's domains too.
+  const byDomain = allAdapters().find((a) => a.domains.some((d) => s === slug(d)));
+  if (byDomain) return byDomain;
   return allAdapters().find((a) => s.includes(slug(a.id)) || slug(a.label).includes(s)) ?? null;
 }
+
+/**
+ * The one line for a page or a source host we cannot open: `no adapter for <host>`. Siblings that report a failure should
+ * use this, so the owner reads the same words everywhere.
+ */
+export const noAdapterReason = (host: string): string => `no adapter for ${host}`;
 
 export interface SourceServerView {
   name: string;

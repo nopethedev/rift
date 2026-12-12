@@ -2,10 +2,10 @@
  * One resolution: watch URL -> browser capture -> adapter pick -> (HLS) master + best variant.
  * Pure-ish: the browser is injectable so the pipeline can be exercised with a saved capture.
  */
-import { findAdapter, adapterIds } from "./hosts";
+import { findAdapter, adapterIds, noAdapterReason } from "./hosts";
 import { getClearance } from "./clearance";
 import { calibrationPurposeFor, findCalibration, markCalibrationUsed } from "./calibration";
-import { capturePage, type CaptureResult } from "./engine";
+import { capturePage, type CaptureOptions, type CaptureResult, type CaptureSession, type HandoffEvent } from "./engine";
 import { fetchPlaylist, isLivePlaylist, isMasterPlaylist, isMediaPlaylist, parseMasterPlaylist, playlistDuration } from "./media";
 import { WebdlError, challengeSentence, type HostAdapter, type ResolvedStream } from "./types";
 import {
@@ -35,6 +35,15 @@ export interface ResolveOptions {
    * private address is still refused everywhere a real job runs.
    */
   allowLocalHosts?: boolean;
+  /**
+   * A live capture session instead of a one-shot capture, so a handoff can send the owner's click into the page that is
+   * already open. The caller keeps the handle and feeds `handoffMs`/`onHandoff` through this factory.
+   */
+  session?: (opts: CaptureOptions) => CaptureSession;
+  /** Pause a stuck page and wait for the owner's click (0 = off). */
+  handoffMs?: number;
+  /** The handoff changed phase. */
+  onHandoff?: (event: HandoffEvent) => void;
 }
 
 export interface ResolveResult {
@@ -65,7 +74,7 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
   const url = assertPublicUrl(rawUrl.trim(), local);
   const adapter = findAdapter(url);
   if (!adapter) {
-    throw new WebdlError(`No adapter for ${url.hostname}. Supported hosts: ${adapterIds().join(", ")}.`, 400, "unsupported-host");
+    throw new WebdlError(`${noAdapterReason(url.hostname)} — supported hosts: ${adapterIds().join(", ")}.`, 400, "unsupported-host");
   }
   let pageUrl = assertPublicUrl(adapter.pageUrl(url), local).toString();
   const domainNotes: string[] = [];
@@ -108,17 +117,33 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
 
   // The saved cf_clearance pair (Settings or env) goes into the host page too: it saves the whole challenge round trip.
   const clearance = opts.capture ? null : await getClearance();
-  let capture = opts.capture
+  // A handoff needs a session that stays open: the same page takes the click and then gives the media request.
+  const runCapture = async (extra: Partial<CaptureOptions> = {}): Promise<CaptureResult> => {
+    const options: CaptureOptions = {
+      pageUrl,
+      host: adapter.id,
+      timeoutMs: opts.timeoutMs,
+      clickText: adapter.clickText,
+      settleMs: adapter.settleMs,
+      cookies: clearance?.cookie,
+      userAgent: clearance?.userAgent,
+      handoffMs: opts.handoffMs ?? 0,
+      onHandoff: opts.onHandoff,
+      ...extra,
+    };
+    const session = opts.session?.(options);
+    return session ? session.result : capturePage(options);
+  };
+  // The owner's saved click for this host and page. The sidecar puts it down only where the page needs a click (a
+  // challenge up, or no player and no challenge), so a healthy page ignores it, and a page he cleared by hand opens
+  // straight away on the next row instead of waiting again.
+  const savedClick = opts.capture
+    ? null
+    : (await findCalibration({ host: adapter.id, url: pageUrl, purpose: "challenge" })) ??
+      (await findCalibration({ host: adapter.id, url: pageUrl, purpose: "extract" }));
+  let capture: CaptureResult = opts.capture
     ? await opts.capture(pageUrl, adapter)
-    : await capturePage({
-        pageUrl,
-        host: adapter.id,
-        timeoutMs: opts.timeoutMs,
-        clickText: adapter.clickText,
-        settleMs: adapter.settleMs,
-        cookies: clearance?.cookie,
-        userAgent: clearance?.userAgent,
-      });
+    : await runCapture(savedClick ? { calibration: { x: savedClick.x, y: savedClick.y, purpose: "challenge" } } : {});
 
   const pickOf = (c: CaptureResult) =>
     adapter.pick({
@@ -142,22 +167,18 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
   // challenge stayed up (purpose `challenge`) or the player asked for no video file (purpose `extract`). A saved click is
   // never used when the automatic attempt worked.
   let calibrationNote: string | null = null;
+  // The owner's saved click ran inside the first attempt and opened the page: the row says so.
+  if (capture.calibrationUsed) {
+    calibrationNote = `used saved calibration for ${new URL(pageUrl).hostname}`;
+    if (savedClick) await markCalibrationUsed(savedClick.id).catch(() => {});
+  }
   const calibrationPurpose = calibrationPurposeFor({ found: !!stream, challenge: capture.challenge });
-  if (!opts.capture && calibrationPurpose) {
+  if (!opts.capture && calibrationPurpose && !capture.calibrationUsed) {
     const purpose = calibrationPurpose;
     const saved = await findCalibration({ host: adapter.id, url: pageUrl, purpose });
     if (saved) {
       console.log(`[webdl] ${adapter.label}: automatic attempt failed, using the saved ${purpose} calibration for ${saved.domain}`);
-      const again = await capturePage({
-        pageUrl,
-        host: adapter.id,
-        timeoutMs: opts.timeoutMs,
-        clickText: adapter.clickText,
-        settleMs: adapter.settleMs,
-        cookies: clearance?.cookie,
-        userAgent: clearance?.userAgent,
-        calibration: { x: saved.x, y: saved.y, purpose },
-      });
+      const again = await runCapture({ calibration: { x: saved.x, y: saved.y, purpose } });
       if (again.calibrationUsed) {
         // A real use: the sidecar applied the saved click in a live browser.
         await markCalibrationUsed(saved.id);

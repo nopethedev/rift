@@ -6,6 +6,14 @@ import { fmtBytes, tmdbImg } from "@/lib/types";
 import { Badge, Button, Card, Input, Skeleton, api } from "@/components/ui";
 import { ErrorNote, Modal, PageHeader } from "../parts";
 import { FileSelector, type Preview, defaultSelection, fmtEta, fmtSpeed } from "../torrent-parts";
+import { framePoint } from "../test/frame-text";
+
+/** A host page that waits for the owner's click: the live frame, and where his tap lands on it. */
+interface Handoff {
+  jobId: string; host: string; pageUrl: string; purpose: string; secondsLeft: number;
+  state: "waiting" | "cleared" | "failed" | "timeout"; note: string; seconds: number | null;
+  frame: { data: string; url: string } | null;
+}
 
 interface D {
   id: string; infoHash: string; name: string; status: string; progress: number; size: number; downloaded: number; downloadSpeed: number; uploadSpeed: number;
@@ -13,9 +21,11 @@ interface D {
   files: { index: number; path: string; size: number; selected: boolean; progress: number }[]; art?: string | null;
   /** A video-host download (webdl): no peers, no ratio, its own speed. */
   host?: boolean;
+  /** Set while a host page waits for the owner's click (null otherwise). */
+  handoff?: Handoff | null;
 }
 
-const TONE: Record<string, "green" | "accent" | "amber" | "red" | "default"> = { downloading: "accent", completed: "green", imported: "green", seeding: "green", paused: "amber", error: "red", metadata: "amber", queued: "default", importing: "accent", interrupted: "amber" };
+const TONE: Record<string, "green" | "accent" | "amber" | "red" | "default"> = { downloading: "accent", waiting: "amber", completed: "green", imported: "green", seeding: "green", paused: "amber", error: "red", metadata: "amber", queued: "default", importing: "accent", interrupted: "amber" };
 
 export default function DownloadsPage() {
   const { data, loading, reload } = usePoll<{ downloads: D[] }>("/api/admin/downloads", 2000);
@@ -42,7 +52,7 @@ export default function DownloadsPage() {
 function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => Promise<void> }) {
   const [open, setOpen] = useState(false);
   const [sel, setSel] = useState<Set<number> | null>(null);
-  const active = ["downloading", "metadata", "queued"].includes(d.status);
+  const active = ["downloading", "metadata", "queued", "waiting"].includes(d.status);
   const patch = (body: object) => act(() => api(`/api/admin/downloads/${d.id}`, { method: "PATCH", body }));
   const pct = Math.max(0, Math.min(1, d.progress));
   const art = tmdbImg(d.art, "w780");
@@ -100,6 +110,10 @@ function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => P
         {d.host ? <span>web host · no peers</span> : <><span>↑ {fmtSpeed(d.uploadSpeed)}</span><span>{d.peers} peers</span><span>ratio {d.ratio.toFixed(2)}</span></>}
       </div>
       {d.note && <p className="text-xs text-muted">{d.note}</p>}
+      {d.handoff && d.handoff.state === "waiting" ? <HandoffPanel d={d} handoff={d.handoff} act={act} /> : null}
+      {d.handoff && d.handoff.state !== "waiting" && d.handoff.note ? (
+        <p className="text-xs text-muted">{d.handoff.note}</p>
+      ) : null}
       {d.error && <ErrorNote msg={d.error} />}
       {open && (
         <div className="space-y-2 border-t border-line pt-3">
@@ -114,6 +128,68 @@ function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => P
       )}
       </div>
     </Card>
+  );
+}
+
+/**
+ * The "solve by hand" panel: the live frame at full width, one tap to place the click, one button to send it. It works on a
+ * phone: no hover, no drag, one column. The waiting row lives on the server, so a reload brings this panel back.
+ */
+function HandoffPanel({ d, handoff, act }: { d: D; handoff: Handoff; act: (fn: () => Promise<unknown>) => Promise<void> }) {
+  const [point, setPoint] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const tap = (e: React.MouseEvent<HTMLImageElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const { x, y } = framePoint(e.clientX, e.clientY, rect);
+    setPoint({ x, y, width: Math.round(rect.width), height: Math.round(rect.height) });
+  };
+
+  const send = async () => {
+    if (!point) return;
+    setBusy(true);
+    try {
+      await act(() => api("/api/admin/downloads/handoff", { method: "POST", body: { id: d.id, ...point } }));
+      setPoint(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2 rounded-xl border border-amber-400/40 bg-black/40 p-3">
+      <p className="text-sm font-semibold">Solve by hand</p>
+      <p className="break-words text-xs text-muted">
+        {handoff.host} · {handoff.pageUrl}
+      </p>
+      <p className="text-xs text-amber-200">{handoff.secondsLeft} s left · {handoff.note}</p>
+      {handoff.frame ? (
+        <div className="relative w-full overflow-hidden rounded-lg border border-line bg-black">
+          <img
+            alt="Live host page"
+            src={`data:image/jpeg;base64,${handoff.frame.data}`}
+            onClick={tap}
+            className="block w-full touch-manipulation select-none"
+          />
+          {point && (
+            <span
+              aria-hidden
+              style={{ left: `${point.x * 100}%`, top: `${point.y * 100}%` }}
+              className="pointer-events-none absolute size-6 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-amber-300 bg-amber-300/30"
+            />
+          )}
+        </div>
+      ) : (
+        <p className="text-xs text-muted">The frame is coming…</p>
+      )}
+      <Button className="w-full" onClick={send} loading={busy} disabled={!point}>
+        {point ? "Send this click" : "Tap the frame where the video should start"}
+      </Button>
+      <p className="text-xs text-muted">
+        Tap the tick box of the challenge, or the element that starts the video, then send the click. Rift checks the page
+        and carries on. A click that does not work can be tried again while time is left.
+      </p>
+    </div>
   );
 }
 
