@@ -5,7 +5,7 @@
  * is never written: a non-200, a challenge page, an empty list, an empty or expired link and an error all throw before the
  * store is touched.
  *
- * Lifetimes: source 6 h (`WEB_DL_SOURCE_TTL_MS`), host link 5 min (`WEB_DL_LINK_TTL_MS`), TMDb 7 days
+ * Lifetimes: source 7 days (`WEB_DL_SOURCE_TTL_MS`), host link 5 min (`WEB_DL_LINK_TTL_MS`), TMDb 7 days
  * (`WEB_DL_TMDB_TTL_MS`). Expired rows are deleted on read and by the sweep at boot; above `WEB_DL_CACHE_MAX_ROWS`
  * (default 2000) the oldest rows are deleted too.
  */
@@ -26,7 +26,7 @@ const envInt = (name: string, fallback: number): number => {
 
 export const ttlFor = (kind: WebCacheKind): number =>
   kind === "source"
-    ? envInt("WEB_DL_SOURCE_TTL_MS", 6 * HOUR)
+    ? envInt("WEB_DL_SOURCE_TTL_MS", 7 * DAY)
     : kind === "link"
       ? envInt("WEB_DL_LINK_TTL_MS", 5 * MIN)
       : envInt("WEB_DL_TMDB_TTL_MS", 7 * DAY);

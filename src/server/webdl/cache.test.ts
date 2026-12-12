@@ -50,6 +50,7 @@ const probeFetch = (total: number, status = 206): typeof fetch =>
 
 afterEach(() => {
   delete process.env.WEB_DL_CACHE_MAX_ROWS;
+  delete process.env.WEB_DL_SOURCE_TTL_MS;
 });
 
 describe("source cache", () => {
@@ -79,6 +80,64 @@ describe("source cache", () => {
     }
     expect(logs.some((l) => /source cache hit \(\d+ s\)/.test(l))).toBe(true);
     expect(logs.some((l) => /source cache miss: fetching/.test(l))).toBe(false);
+  });
+
+  it("keeps the list for one week by default, and WEB_DL_SOURCE_TTL_MS sets it", async () => {
+    const day = 24 * 3600_000;
+    expect(ttlFor("source")).toBe(7 * day);
+    expect(ttlFor("link")).toBe(5 * 60_000); // the host link cache stays five minutes
+
+    const store = memoryStore();
+    const before = Date.now();
+    await primesrcProvider.lookup(query, { fetchJson: jsonFetch(), store });
+    const row = (await store.get(keys.source(query, primesrcProvider.baseUrl()))) as CacheRow;
+    expect(row.expiresAt - row.storedAt).toBe(7 * day);
+    expect(row.storedAt).toBeGreaterThanOrEqual(before);
+
+    process.env.WEB_DL_SOURCE_TTL_MS = String(60_000);
+    expect(ttlFor("source")).toBe(60_000);
+  });
+
+  it("a second lookup inside the week makes no source call, one after it does", async () => {
+    const store = memoryStore();
+    const fetchJson = vi.fn(jsonFetch());
+    await primesrcProvider.lookup(query, { fetchJson, store });
+    expect(fetchJson).toHaveBeenCalledTimes(1);
+
+    // Six days later the stored list is still served: no source call at all.
+    const key = keys.source(query, primesrcProvider.baseUrl());
+    const row = (await store.get(key)) as CacheRow;
+    await store.put({ ...row, storedAt: row.storedAt - 6 * 24 * 3600_000 });
+    await primesrcProvider.lookup(query, { fetchJson, store });
+    expect(fetchJson).toHaveBeenCalledTimes(1);
+
+    // Past the seven days the entry is gone and the source is asked again.
+    const expired = (await store.get(key)) as CacheRow;
+    await store.put({ ...expired, expiresAt: Date.now() - 1 });
+    await primesrcProvider.lookup(query, { fetchJson, store });
+    expect(fetchJson).toHaveBeenCalledTimes(2);
+  });
+
+  it("a failed lookup is never cached", async () => {
+    const store = memoryStore();
+    const fetchJson = vi.fn(async () => {
+      throw new Error("the source answered with a challenge page");
+    });
+    await expect(primesrcProvider.lookup(query, { fetchJson, store })).rejects.toThrow(/challenge/);
+    expect(await store.list()).toEqual([]);
+    // The next call asks again instead of serving a stored failure.
+    await expect(primesrcProvider.lookup(query, { fetchJson, store })).rejects.toThrow(/challenge/);
+    expect(fetchJson).toHaveBeenCalledTimes(2);
+  });
+
+  it("an empty list is never cached", async () => {
+    const store = memoryStore();
+    const fetchJson = vi.fn(jsonFetch(JSON.stringify({ servers: [] })));
+    const first = await primesrcProvider.lookup(query, { fetchJson, store });
+    expect(first).toEqual([]);
+    expect(await store.list()).toEqual([]);
+    await primesrcProvider.lookup(query, { fetchJson, store });
+    expect(fetchJson).toHaveBeenCalledTimes(2);
   });
 
   it("an expired entry is not served", async () => {

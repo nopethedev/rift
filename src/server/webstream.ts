@@ -9,7 +9,17 @@ import { HttpError } from "./api";
 import { getSettings } from "./settings";
 import { resolveHostUrl } from "./webdl/resolve";
 import type { ResolvedStream } from "./webdl/types";
-import { cacheRoot, getCache, parseRange, prefetchBytes, serveCacheRange, startCache, stopCache, touchCache } from "./webdl/streamcache";
+import {
+  cacheRoot,
+  getCache,
+  prefetchBytes,
+  retargetCache,
+  serveCacheRange,
+  startCache,
+  stopCache,
+  touchCache,
+} from "./webdl/streamcache";
+import { planPlayback, refusedLink } from "./webdl/playback";
 
 export type WebStreamStatus = "resolving" | "ready" | "error";
 
@@ -41,6 +51,25 @@ interface Session extends WebStreamView {
   ownerId: string;
   stream?: ResolvedStream;
   lastSeen: number;
+  /** When the host link in use was resolved: after five minutes it is resolved again once. */
+  resolvedAt: number;
+  /** The byte after the last one sent to the player (a pause resumes here), or null before the first request. */
+  lastByte: number | null;
+  /** The host refused the current link: resolve it again before the next byte. */
+  stale: boolean;
+  deps: WebStreamDeps;
+}
+
+/** Every outside call is injectable, so the resume rules are tested without a browser, a database or a host. */
+export interface WebStreamDeps {
+  /** Resolve the stored host page to a media URL. Production: `resolveHostUrl` (its 5 minute link cache first). */
+  resolve?: (pageUrl: string) => Promise<{ stream: ResolvedStream }>;
+  /** Read the total size from the host. Production: one ranged byte. */
+  size?: (stream: ResolvedStream) => Promise<{ size: number; contentType: string | null }>;
+  /** Where the byte cache lives. Production: `<downloadDir>/temp/streams`. */
+  cacheRoot?: () => Promise<string>;
+  /** Tests pass a clock. */
+  now?: () => number;
 }
 
 const IDLE_MS = 60_000;
@@ -88,9 +117,12 @@ async function readSize(stream: ResolvedStream): Promise<{ size: number; content
   return { size: Number.isFinite(size) ? size : 0, contentType };
 }
 
+const rootFor = async (session: Session): Promise<string> =>
+  session.deps.cacheRoot ? session.deps.cacheRoot() : cacheRoot((await getSettings()).downloadDir);
+
 async function resolve(session: Session) {
   try {
-    const { stream } = await resolveHostUrl(session.pageUrl);
+    const { stream } = await (session.deps.resolve ?? resolveHostUrl)(session.pageUrl);
     if (stream.kind !== "mp4") {
       throw new HttpError(
         501,
@@ -101,7 +133,8 @@ async function resolve(session: Session) {
     session.stream = stream;
     session.host = stream.host;
     session.contentType = contentTypeFor(stream.kind);
-    const { size, contentType } = await readSize(stream);
+    session.resolvedAt = nowOf(session);
+    const { size, contentType } = await (session.deps.size ?? readSize)(stream);
     session.fileSize = size;
     if (contentType) session.contentType = contentType;
     session.fileName = (() => {
@@ -111,19 +144,20 @@ async function resolve(session: Session) {
         return session.name;
       }
     })();
-    session.status = "ready";
     console.log(`[ondemand] web ${session.id}: ${stream.host} -> ${size} byte(s) (${session.contentType ?? "unknown type"})`);
     if (size > 0) {
-      const settings = await getSettings();
+      // The first bytes are fetched before the player may ask for any: a request that raced the prefetch could overlap
+      // it and send the same bytes twice.
       await startCache({
         id: session.id,
-        root: cacheRoot(settings.downloadDir),
+        root: await rootFor(session),
         url: stream.url,
         headers: stream.headers,
         total: size,
         contentType: session.contentType ?? "video/mp4",
       }).catch((e) => console.log(`[ondemand] web ${session.id}: cache start failed: ${e instanceof Error ? e.message : String(e)}`));
     }
+    session.status = "ready";
   } catch (e) {
     session.status = "error";
     session.error = e instanceof Error ? e.message : String(e);
@@ -131,7 +165,29 @@ async function resolve(session: Session) {
   }
 }
 
-export function startWebStream(input: { pageUrl: string; meta?: WebStreamMeta; ownerId: string }): WebStreamView {
+/** The clock every session uses (tests inject one). */
+const nowOf = (s: Session): number => s.deps.now?.() ?? Date.now();
+
+/**
+ * Resolve the page again, once: the five minute link cache is gone, or the host refused the link. The bytes are the same
+ * file, so the cached ranges stay and only the URL and headers change.
+ */
+async function refreshLink(s: Session): Promise<ResolvedStream> {
+  const { stream } = await (s.deps.resolve ?? resolveHostUrl)(s.pageUrl);
+  s.stream = stream;
+  s.host = stream.host;
+  s.contentType = contentTypeFor(stream.kind);
+  s.resolvedAt = nowOf(s);
+  s.stale = false;
+  retargetCache(s.id, stream.url, stream.headers);
+  console.log(`[ondemand] web ${s.id}: host link resolved again for ${stream.host} (${s.pageUrl})`);
+  return stream;
+}
+
+export function startWebStream(
+  input: { pageUrl: string; meta?: WebStreamMeta; ownerId: string },
+  deps: WebStreamDeps = {},
+): WebStreamView {
   if (!sweeper) {
     sweeper = setInterval(sweep, 15_000);
     sweeper.unref?.();
@@ -155,6 +211,10 @@ export function startWebStream(input: { pageUrl: string; meta?: WebStreamMeta; o
     host: null,
     createdAt: new Date().toISOString(),
     lastSeen: Date.now(),
+    resolvedAt: 0,
+    lastByte: null,
+    stale: false,
+    deps,
     meta: input.meta ?? null,
   };
   sessions.set(id, session);
@@ -189,6 +249,9 @@ export function destroyWebStream(id: string): void {
  * One range for the player. Plain progressive HTTP: 206 with Content-Range and Content-Length for a range, 200 for the
  * whole file. The bytes come from the session cache; a range that is not cached yet is fetched then. The upstream request
  * carries the captured Referer / Origin / Cookie / User-Agent.
+ *
+ * A pause sends no Range header, so it starts at the byte the player stopped at. A seek sends a Range header, so it starts
+ * there. The host link is resolved again only when its five minutes are over or the host refused it.
  */
 export async function openWebStream(id: string, range: string | null): Promise<Response> {
   const s = sessions.get(id);
@@ -197,11 +260,28 @@ export async function openWebStream(id: string, range: string | null): Promise<R
   if (s.status !== "ready" || !s.stream) throw new HttpError(409, s.error ?? "Stream is not ready");
   s.lastSeen = Date.now();
   if (!s.stream || s.fileSize <= 0) throw new HttpError(409, "Stream size is not known");
+
+  const plan = planPlayback({
+    range,
+    total: s.fileSize,
+    state: { lastByte: s.lastByte, resolvedAt: s.resolvedAt, stale: s.stale },
+    chunk: prefetchBytes(),
+    now: nowOf(s),
+  });
+  if (!plan) {
+    throw new HttpError(range ? 416 : 409, range ? "Only a single byte range is supported" : "Stream size is not known");
+  }
+
+  let refreshed = false;
+  if (plan.reResolve) {
+    await refreshLink(s);
+    refreshed = true;
+  }
+
   if (!getCache(id)) {
-    const settings = await getSettings();
     await startCache({
       id,
-      root: cacheRoot(settings.downloadDir),
+      root: await rootFor(s),
       url: s.stream.url,
       headers: s.stream.headers,
       total: s.fileSize,
@@ -210,17 +290,23 @@ export async function openWebStream(id: string, range: string | null): Promise<R
   } else {
     touchCache(id);
   }
-  const asked = parseRange(range, s.fileSize);
-  if (asked === null && range) throw new HttpError(416, "Only a single byte range is supported");
-  const start = asked?.start ?? 0;
-  // The host caps one answer at a few MB, so an open range is answered in one bounded 206 chunk; the player asks for the
-  // next one as it plays. This is plain progressive HTTP, the same thing a CDN does.
-  const chunk = prefetchBytes();
-  const end = asked && !asked.open ? asked.end : Math.min(s.fileSize - 1, start + chunk - 1);
+
   try {
-    const out = await serveCacheRange(id, start, end);
+    let out;
+    try {
+      out = await serveCacheRange(id, plan.start, plan.end);
+    } catch (e) {
+      // The host refused the link itself: resolve it again once, then ask for the same bytes.
+      if (refreshed || !refusedLink(e)) throw e;
+      await refreshLink(s);
+      out = await serveCacheRange(id, plan.start, plan.end);
+    }
+    // The next request without a Range header resumes here, not at byte 0.
+    s.lastByte = plan.end + 1;
+    if (plan.resumed) console.log(`[ondemand] web ${s.id}: pause resumed at byte ${plan.start} (no Range header)`);
     return new Response(out.body, { status: out.status, headers: out.headers });
   } catch (e) {
+    if (refusedLink(e)) s.stale = true;
     const status = (e as { status?: number }).status ?? 502;
     throw new HttpError(status, e instanceof Error ? e.message : String(e));
   }

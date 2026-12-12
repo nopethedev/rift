@@ -185,6 +185,8 @@ All settings are environment variables. No secrets are committed.
 | `CAMOUFOX_SCRIPT` | `scripts/camoufox/capture.py` | Path to the sidecar script. |
 | `WEB_DL_ENGINE` | `on` | `off` disables host downloads even when Camoufox is installed. |
 | `WEB_DL_SOURCE_URL` | `https://primesrc.me/api/v1` | Source API base for `from-id` lookups. |
+| `WEB_DL_SOURCE_TTL_MS` | `604800000` | How long a resolved server list is kept (7 days). A failure, a challenge page and an empty list are never kept. |
+| `WEB_DL_LINK_TTL_MS` | `300000` | How long a resolved host link is kept (5 minutes). |
 | `WEB_DL_HEADLESS` | `true` | `false` opens a real browser window (1280x800) instead of the headless build. Needs an X display on Linux; without one the run stops with one sentence. |
 | `WEB_DL_HUMANIZE` | `true` | Human-like mouse/scroll before the challenge click. |
 | `WEB_DL_TIMEOUT_MS` | `90000` | Budget for one page: load, challenge, first media request. |
@@ -852,10 +854,11 @@ inside one job only).
 
 These are not bugs in the code below; no code change fixes them from this side.
 
-- **A datacenter IP can still be refused by Cloudflare.** A headed window with a real click is not enough when the IP is
-  flagged. The fix is a `cf_clearance` cookie + user agent from your own browser (`WEB_DL_CLEARANCE`,
-  `WEB_DL_CLEARANCE_UA`, or Admin → Settings), or `WEB_DL_PROXY` / `WEB_DL_PROXY_<HOST>` with a residential proxy. The
-  test page says `challenge: unsolved` when the click did not take.
+- **A datacenter IP can still be refused by Cloudflare.** The browser is the main path: headed and humanized, it lets
+  the challenge page run, waits for it to clear, and clicks a checkbox challenge when one is shown. That is not enough
+  when the IP itself is flagged. Then the fix is a residential `WEB_DL_PROXY` / `WEB_DL_PROXY_<HOST>` first, and the
+  optional `cf_clearance` cookie + user agent (`WEB_DL_CLEARANCE`, `WEB_DL_CLEARANCE_UA`, or Admin → Settings) as a
+  fallback. Nothing requires the cookie. The test page says `challenge: unsolved` when the browser did not get through.
 - **`TMDB_API_KEY`** is needed for a real TMDb match (title, year, poster, folder name). Without it a download is named
   from the page title, and the import lands as unmatched.
 - **Host adapters and their proof.** Voe, Streamtape and Dood follow the current yt-dlp extractors and were run by hand
@@ -866,8 +869,8 @@ These are not bugs in the code below; no code change fixes them from this side.
   Cloudflare. When it fails, the server list still comes back and a pasted host page URL still works.
 - **On-demand web playback is MP4 only.** An HLS or DASH source answers 501 and asks you to download it instead. The
   cache is per play session and is deleted when you leave (`WEB_DL_STREAM_IDLE_MS`).
-- **A pause starts again from zero.** Pause deletes the partial file; a restart of the process continues a job, a manual
-  pause does not.
+- **A play pause resumes, a download pause does not.** Playback continues at the byte it stopped at (see below); a pause
+  of a download job still starts again from zero, and a restart of the process continues a job.
 - **No cookie import and no CAPTCHA solver.** A solved session from your normal browser cannot be reused as cookies, and
   an image challenge (hCaptcha, reCAPTCHA) cannot be clicked through.
 - **There is no live preview** in the editor; the file is downloaded, then played from the library.
@@ -975,6 +978,9 @@ second player and no new styling. The player only sees a plain progressive HTTP 
 | `WEB_DL_STREAM_IDLE_MS` (default `600000`, 10 min) | A play session is any `POST /api/ondemand/web/<id>/beat` (the player sends one every 15 s) or any range request. After this long with neither, the sweep deletes the session's files: `stream <id>: idle 600 s: cache deleted (X MB)`. The same sweep runs once at boot for folders a crash left. |
 | Stop / cancel | `DELETE /api/ondemand/web/<id>` deletes the cache at once (`cancelled cache deleted`). |
 | Open ranges | The host caps one answer at about 4 MB, so `Range: bytes=N-` is answered as one bounded `206` chunk (`Content-Range: bytes N-M/total`); the player asks for the next chunk as it plays, like a CDN. |
+| Pause → play | The session remembers the byte after the last one it sent (`src/server/webdl/playback.ts`). A request with no `Range` header — what a paused player sends — continues there, not at byte 0: `[ondemand] web <id>: pause resumed at byte 4194304 (no Range header)`. |
+| Seek | A `Range` header starts at the byte it asks for; only the bytes the cache does not have are fetched. |
+| Host link expiry | The link lives five minutes (the link cache TTL). Older than that, or refused by the host (401/403/410), it is resolved again **once** and the same byte offset is served from the new URL: `host link resolved again for <host>`. The ranges already on disk stay valid. |
 
 The admin download path is untouched: it still downloads the whole file into the library like the torrent wizard.
 
@@ -1139,8 +1145,10 @@ media URL, and the headers needed to replay it.
   that step. A fail carries one plain sentence, for example `The source refused the Filemoon link with a Cloudflare
   challenge, so the host page never opened.` The source and host link steps show `cache hit (age)` or `cache miss`.
   Only one step is running at a time; when the run ends no step stays running.
-- **The clearance step** is `pass` only when a `cf_clearance` cookie is saved and this run replayed it. Without one the
-  step is `info` with the sentence "no clearance saved: the browser must pass the challenge", never a green pass.
+- **The clearance step** is optional. The saved `cf_clearance` cookie is a fallback only, never a requirement: the
+  Camoufox browser waits for the challenge page, lets it clear by itself, and clicks the checkbox when one is shown. The
+  step is `pass` only when a cookie is saved and this run replayed it; without one it is `info` with the sentence
+  "no clearance saved: the browser must pass the challenge", never a green pass, and the run still passes.
 - **A failed request is never just "fetch failed".** Every network failure names the URL that was called, the HTTP status
   when there was one, the real cause (DNS, connection refused, connection reset, timeout, TLS, proxy, Cloudflare block),
   how long it waited and how many attempts it made, and then one thing to do next. A row adds the request it made:
@@ -1199,12 +1207,17 @@ restart. `src/server/webdl/cache.ts` reads and writes them; `boot.ts` sweeps the
 
 | Kind | Key | Lifetime | Env var |
 | --- | --- | --- | --- |
-| Source server list | type + `imdb:`/`tmdb:` id + season/episode + source base URL | 6 h | `WEB_DL_SOURCE_TTL_MS` |
+| Source server list | type + `imdb:`/`tmdb:` id + season/episode + source base URL | 7 days | `WEB_DL_SOURCE_TTL_MS` (default `604800000` ms) |
 | Resolved host link | the host page URL (stores the media URL, its headers and the total) | 5 min | `WEB_DL_LINK_TTL_MS` |
 | TMDb title | id + type (`movie`/`tv`) | 7 days | `WEB_DL_TMDB_TTL_MS` |
 
+The server list is kept for **one week** by default, so a second lookup of the same title in that window starts no browser
+at all (`source cache hit (2 h): no network call`). `WEB_DL_SOURCE_TTL_MS` changes the lifetime; the host-link cache stays at
+five minutes (`WEB_DL_LINK_TTL_MS`).
+
 **Never cached:** a non-200, a challenge page, an empty server list, an empty link, an expired link or any error. A lookup
-that throws writes nothing; an empty list fails the `keep` check; a live stream link is never stored.
+that throws writes nothing; an empty list fails the `keep` check; a live stream link is never stored. A failed or empty
+lookup is asked again next time, so a source that was down for a moment never sticks for a week.
 
 **A cached link skips the browser.** With a fresh link entry no Camoufox process starts at all: the download or the stream
 replays the stored URL and headers. Before a link is served, the host gets one `Range: bytes=0-0`:

@@ -1,0 +1,100 @@
+/**
+ * The test mode must not need a saved `cf_clearance` cookie: the browser passes the challenge by itself. With no cookie
+ * stored and no `WEB_DL_CLEARANCE` in the environment, the clearance step is neutral information (never a green pass),
+ * and the whole run still reaches "passed". The capture is also never handed a cookie: the browser's own session is what
+ * it uses.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { selfTestSettled, selfTestView, startSelfTest, stopSelfTest, type SelfTestDeps } from "./selftest";
+import { memoryStore } from "./cache";
+import { streamtapeFixture } from "./fixtures";
+import type { CaptureResult } from "./engine";
+import type { HostAdapter } from "./types";
+
+const fixture = streamtapeFixture();
+
+function captureOf(over: Partial<CaptureResult> = {}): CaptureResult {
+  return {
+    finalUrl: fixture.pageUrl,
+    title: fixture.title,
+    html: fixture.html,
+    requests: fixture.requests,
+    userAgent: fixture.userAgent,
+    cookies: fixture.cookies,
+    // The browser got through the challenge on its own: no cookie was handed to it.
+    challenge: "solved",
+    log: [],
+    json: [],
+    ...over,
+  };
+}
+
+const probe = (): typeof fetch =>
+  (async () =>
+    new Response(new Uint8Array(1024).fill(0x41), {
+      status: 206,
+      headers: { "content-range": "bytes 0-1023/1526089411", "content-type": "video/mp4" },
+    })) as typeof fetch;
+
+const deps = (over: Partial<SelfTestDeps> = {}): SelfTestDeps => ({
+  role: "ADMIN",
+  store: memoryStore(),
+  lookup: async () => [{ name: "Streamtape", key: "k1", quality: "720p" }],
+  link: async () => ({ link: "https://streamtape.com/e/abc123" }),
+  capture: async (_pageUrl: string, _adapter: HostAdapter, { onFrame }) => {
+    onFrame({ data: "AAAA", url: "https://streamtape.com/e/abc123" });
+    return captureOf();
+  },
+  fetchImpl: probe(),
+  ...over,
+});
+
+const savedEnv: Record<string, string | undefined> = {};
+
+beforeEach(() => {
+  for (const name of ["WEB_DL_CLEARANCE", "WEB_DL_CLEARANCE_UA"]) {
+    savedEnv[name] = process.env[name];
+    delete process.env[name];
+  }
+});
+
+afterEach(() => {
+  stopSelfTest("test cleanup");
+  for (const [name, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
+
+describe("test mode without a clearance cookie", () => {
+  it("reaches a pass and keeps the clearance step at info, never at pass", async () => {
+    startSelfTest({ id: "tt0241527", type: "movie" }, deps());
+    await selfTestSettled();
+    const run = selfTestView(0).run!;
+
+    const clearance = run.steps.find((s) => s.id === "clearance")!;
+    expect(clearance.state).toBe("info");
+    expect(clearance.detail).toBe("no clearance saved: the browser must pass the challenge");
+
+    // Nothing failed: the browser does the challenge, so no step depends on the cookie.
+    expect(run.steps.map((s) => s.state)).not.toContain("fail");
+    expect(run.steps.filter((s) => s.state === "pass")).toHaveLength(5);
+    expect(run.outcome).toBe("passed");
+    expect(run.error).toBeNull();
+    // The row says out loud that no clearance was used, and the page still resolved.
+    expect(run.servers[0].outcome).toBe("resolved");
+    expect(run.servers[0].reason).toMatch(/^no clearance · /);
+  });
+
+  it("hands the browser no cookie: the capture gets frames and a signal only", async () => {
+    const capture = vi.fn(async (_pageUrl: string, _adapter: HostAdapter, _opts: { onFrame: (f: { data: string; url: string }) => void; signal: AbortSignal }) => captureOf());
+    startSelfTest({ id: "tt0241527", type: "movie" }, deps({ capture }));
+    await selfTestSettled();
+    const run = selfTestView(0).run!;
+
+    expect(capture).toHaveBeenCalledTimes(1);
+    const options = capture.mock.calls[0][2];
+    expect(Object.keys(options).sort()).toEqual(["onFrame", "signal"]);
+    expect(run.outcome).toBe("passed");
+  });
+});

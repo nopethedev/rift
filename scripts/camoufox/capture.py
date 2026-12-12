@@ -59,6 +59,12 @@ MAX_HTML = 1_500_000
 MAX_BODY = 300_000
 MAX_ATTEMPTS = 4
 TURNSTILE_POLL_S = 8.0
+# A managed challenge usually passes by itself once its own JavaScript has run: wait that long before clicking anything.
+SELF_CLEAR_WAIT_S = 8.0
+# After a real click the page often clears a second or two later: watch for that instead of sleeping blindly.
+CLICK_SETTLE_S = 6.0
+# A configured NopeCHA needs time to answer an image grid before the attempt is called a loss.
+NOPECHA_WAIT_S = 20.0
 # Live frames for the admin test mode: about two screenshots a second, in memory only.
 FRAME_INTERVAL_S = 0.3
 
@@ -85,6 +91,8 @@ NOPECHA_POPUP = "assets/1pmjta.html"
 # The addon's own import page: its content script reads the URL hash and writes the key through the background page.
 NOPECHA_SETUP = "https://nopecha.com/setup"
 _NOPECHA_DONE = False
+# Set by setup_nopecha: the addon is in the browser this run (a key alone is not enough).
+_NOPECHA_LOADED = False
 
 
 def addon_dirs() -> list[str]:
@@ -178,9 +186,14 @@ READ_NOPECHA_KEY_JS = """
 """
 
 
+def nopecha_configured() -> bool:
+    """Is a NopeCHA key set for this run? It only solves an image challenge when the addon got the key."""
+    return bool((os.environ.get("NOPECHA_KEY") or "").strip())
+
+
 async def setup_nopecha(context) -> dict:
     """Report whether the addon is loaded, and import NOPECHA_KEY when it is set. Never raises."""
-    global _NOPECHA_DONE
+    global _NOPECHA_DONE, _NOPECHA_LOADED
     addons = {}
     for _ in range(24):
         addons = installed_addons()
@@ -188,6 +201,7 @@ async def setup_nopecha(context) -> dict:
             break
         await asyncio.sleep(0.5)
     loaded = NOPECHA_ID in addons
+    _NOPECHA_LOADED = loaded
     uuid = addons.get(NOPECHA_ID)
     log(f"nopecha loaded: {'yes' if loaded else 'no'}" + (f" (uuid {uuid})" if uuid else " (addon not in the browser prefs)"))
     key = (os.environ.get("NOPECHA_KEY") or "").strip()
@@ -432,10 +446,29 @@ async def click_texts(page, labels: list[str]) -> None:
 
 
 async def solve_challenge(page, rng: random.Random, deadline: float) -> tuple[str, str]:
-    """Wait for the challenge, click the turnstile when it is clickable. Returns (state, last reason)."""
+    """Let the challenge run, then click the checkbox when one is shown. Returns (state, last reason).
+
+    A Cloudflare managed challenge passes once its own JavaScript has run; a click before that does nothing. So the first
+    step is the one a person takes: wait and see. Only then is the Turnstile clicked, and after a click the page is given
+    time to clear instead of being abandoned.
+    """
     state = "none"
     clicked = False
     reason = ""
+    if not await challenge_present(page):
+        emit({"type": "challenge", "state": "none"})
+        return state, reason
+
+    # 1. The page gets the time a person gives it: the challenge script has to run before a checkbox even appears.
+    settle_s = min(SELF_CLEAR_WAIT_S, max(0.0, deadline - time.monotonic()))
+    if await wait_challenge_cleared(page, settle_s):
+        state = "solved"
+        log(f"challenge cleared itself in up to {int(settle_s)} s, no click needed")
+        emit({"type": "challenge", "state": state})
+        return state, "cleared by itself"
+    log(f"challenge still present after {int(settle_s)} s: clicking the checkbox")
+
+    # 2. Click the checkbox-style challenge, and let every click play out before the next one.
     while time.monotonic() < deadline:
         if not await challenge_present(page):
             state = "solved" if clicked else "none"
@@ -446,6 +479,16 @@ async def solve_challenge(page, rng: random.Random, deadline: float) -> tuple[st
         emit({"type": "challenge", "state": state})
         vendor = await captcha_vendor(page)
         if vendor in ("hCaptcha", "reCAPTCHA"):
+            if nopecha_configured() and _NOPECHA_LOADED:
+                # The addon is in the browser and has a key: give it the time to solve the image grid.
+                budget = int(max(0.0, min(NOPECHA_WAIT_S, deadline - time.monotonic())))
+                reason = f"{vendor} image challenge: waiting {budget} s for NopeCHA to solve it"
+                log(reason)
+                if await wait_challenge_cleared(page, min(NOPECHA_WAIT_S, max(0.0, deadline - time.monotonic()))):
+                    state = "solved"
+                    log("challenge cleared while NopeCHA was working")
+                    break
+                continue
             # An image selection needs a human or a paid solver. Say it once, then stop clicking into the void.
             reason = f"{vendor} image challenge: it cannot be solved headless (use a solved cookie or a proxy)"
             log(reason)
@@ -454,6 +497,10 @@ async def solve_challenge(page, rng: random.Random, deadline: float) -> tuple[st
         clicked_now, reason = await click_challenge(page, rng)
         clicked = clicked or clicked_now
         log(f"challenge present ({vendor or 'unknown vendor'}); {reason}")
+        if clicked_now and await wait_challenge_cleared(page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))):
+            state = "solved"
+            log("challenge cleared after the click")
+            break
         await asyncio.sleep(rng.uniform(2.5, 4.5))
 
     if state == "unsolved" and not await challenge_present(page):
@@ -527,6 +574,15 @@ async def run_attempt(
         if restored:
             await context.add_cookies(restored)
             log(f"restored {len(restored)} cookie(s) from the saved clearance (user agent {'replayed' if user_agent else 'default'})")
+        # The NopeCHA addon solves the image challenge a headed browser can meet, but it must hold the key before the
+        # challenge page is opened. A failed setup is logged and never stops the capture.
+        if nopecha_configured():
+            try:
+                nopecha = await setup_nopecha(context)
+                emit({"type": "nopecha", **nopecha})
+            except Exception as e:  # noqa: BLE001
+                log(f"nopecha setup failed: {type(e).__name__}: {e}")
+
         page = await context.new_page()
         page.on("response", lambda r: asyncio.create_task(handle_response(r)))
 
@@ -743,12 +799,12 @@ async def run_api_main(
                 if cookies:
                     await context.add_cookies(cookies)
                     log(f"restored {len(cookies)} cookie(s) from the saved clearance")
+                # The addon has to be in the browser before the challenge page is opened, or it never sees the widget.
+                nopecha = await setup_nopecha(context)
+                emit({"type": "nopecha", **nopecha})
                 page = await context.new_page()
                 await page.goto(origin_url, wait_until="domcontentloaded", timeout=60_000)
                 log(f"api session on {page.url}")
-                # The addon has to be in the browser before the challenge is worth waiting for.
-                nopecha = await setup_nopecha(context)
-                emit({"type": "nopecha", **nopecha})
                 state, reason = await solve_challenge(page, rng, time.monotonic() + budget_s)
                 log(f"api session: challenge {state} ({reason or 'no challenge'})")
                 results: list[dict] = []

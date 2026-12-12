@@ -122,11 +122,29 @@ export function gapsFor(ranges: Range[], start: number, end: number): Array<{ st
   return gaps;
 }
 
-/** The cached pieces that cover [start, end], in order. */
-function piecesFor(session: CacheSession, start: number, end: number): Range[] {
-  return [...session.ranges]
-    .filter((r) => r.end >= start && r.start <= end)
-    .sort((a, b) => a.start - b.start);
+/**
+ * The cached pieces that cover [start, end], in order and without overlap: each piece starts where the one before it
+ * ended, so a range that a background fetch overlapped is never sent twice (the player would get the wrong byte count).
+ */
+function piecesFor(
+  session: CacheSession,
+  start: number,
+  end: number,
+): Array<{ range: Range; from: number; to: number }> {
+  const out: Array<{ range: Range; from: number; to: number }> = [];
+  let cursor = start;
+  for (const range of [...session.ranges].sort((a, b) => a.start - b.start)) {
+    if (range.end < cursor) continue;
+    if (range.start > end) break;
+    if (range.start > end) break;
+    const from = Math.max(cursor, range.start);
+    const to = Math.min(end, range.end);
+    if (to < from) continue;
+    out.push({ range, from, to });
+    cursor = to + 1;
+    if (cursor > end) break;
+  }
+  return out;
 }
 
 async function saveMeta(session: CacheSession): Promise<void> {
@@ -307,6 +325,18 @@ export async function startCache(input: StartCacheInput): Promise<CacheSession> 
 
 export const getCache = (id: string): CacheSession | undefined => sessions.get(id);
 
+/**
+ * The host link was resolved again (its five minutes ran out, or the host refused it): the same file answers on a new URL
+ * with new headers, so the ranges already on disk stay valid and only the way to the host changes.
+ */
+export function retargetCache(id: string, url: string, headers: Record<string, string>): boolean {
+  const s = sessions.get(id);
+  if (!s) return false;
+  s.url = url;
+  s.headers = headers;
+  return true;
+}
+
 export function touchCache(id: string): boolean {
   const s = sessions.get(id);
   if (!s) return false;
@@ -365,8 +395,8 @@ export async function serveCacheRange(
     throw new Error(`The host sent only part of bytes ${start}-${end} (${missing.length} range(s) still missing).`);
   }
 
-  const streams = pieces.map((r) =>
-    createReadStream(rangeFile(session.dir, r), { start: Math.max(0, start - r.start), end: Math.min(r.end, end) - r.start }),
+  const streams = pieces.map((p) =>
+    createReadStream(rangeFile(session.dir, p.range), { start: p.from - p.range.start, end: p.to - p.range.start }),
   );
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
