@@ -435,6 +435,34 @@ If the host blocks the cloud IP, set a residential proxy first. It is per host, 
 WEB_DL_PROXY_VOE=http://user:pass@host:port npx tsx scripts/webdl-resolve.ts https://voe.sx/e/CODE --probe
 ```
 
+## The live browser frame on `/admin/test`
+
+The live panel shows what the browser shows. A frame is a **JPEG the browser takes itself** (`page.screenshot`, not an X11
+grab), so it works the same with `WEB_DL_HEADLESS=false` under Xvfb and with the headless build. Before each shot the
+sidecar waits for the page to finish loading (`document.readyState === 'complete'`, capped at 3 s) and then about 400 ms
+for the paint — a challenge page that keeps loading still gives a picture of what is on screen. The shot is about 1280 px
+wide. A failed shot is retried once, then the step says `frame capture failed: <reason>`: never a silent blank.
+
+- **Every step that opens a browser leaves its own frame**: the source lookup (when the source browser runs), each
+  pick-the-host row (the `l?key=` page and then the host page), and the host page itself.
+- **A step with no browser says `no frame yet`** in plain text, with why: `no frame yet — this step opened no browser.` or
+  `no frame yet — the browser is starting.` The panel says `no frame yet` the same way when it has no picture.
+- **Click a step's thumbnail** to look at that step again; the panel goes back to the live browser when the next step
+  starts.
+- **The click still lands on the right pixel**: the page sends the point as a fraction of the picture, so a frame shown at
+  531 px and the same frame at 1280 px give one number, and the browser applies it to its own viewport.
+
+Checked in a real browser on 2026-12-12 (1440×900, SQLite, Xvfb off, headless Camoufox here): the source step had its own
+frame (48 732 bytes, `https://primesrc.me/`), the pick-the-host row had one (84 214 bytes), and a run with a host page given
+by hand had the Streamtape page in the panel (39 890 bytes, `https://streamtape.com/e/abZBM`). The source link call itself
+stays behind Cloudflare from this machine, so the host page came from the hand-typed URL, not from the source.
+
+![The source step's own frame, looked back at from its thumbnail](images/admin-test-source-frame.png)
+
+![A host page in the live panel while the row runs](images/admin-test-host-frame.png)
+
+![A row's browser during pick-the-host](images/admin-test-live-frame.png)
+
 ## When a host fails: click it yourself (manual calibration)
 
 Some pages cannot be passed automatically: an image captcha, a player that needs a real click, a consent box. The owner can

@@ -68,7 +68,11 @@ SELF_CLEAR_WAIT_S = 8.0
 CLICK_SETTLE_S = 6.0
 # A configured NopeCHA needs time to answer an image grid before the attempt is called a loss.
 NOPECHA_WAIT_S = 20.0
-# Live frames for the admin test mode: about two screenshots a second, in memory only.
+# Live frames for the admin test mode: about two screenshots a second, in memory only. A frame is a JPEG taken by the
+# browser itself, about 1280 px wide, after the page painted.
+FRAME_MAX_WIDTH = 1280
+FRAME_PAINT_CAP_S = 3.0
+FRAME_PAINT_SETTLE_S = 0.4
 FRAME_INTERVAL_S = 0.3
 
 
@@ -610,14 +614,68 @@ async def extra_media_wait(page, requests: list[dict], seconds: float, rng: rand
         await asyncio.sleep(rng.uniform(0.4, 1.0))
 
 
-async def pump_frames(page, stop: asyncio.Event) -> None:
-    """Emit a JPEG frame about twice a second until `stop` is set. A screenshot failure is never fatal."""
-    while not stop.is_set():
+class FrameError(RuntimeError):
+    """The browser could not take a screenshot. The message is shown to the admin, never swallowed."""
+
+
+async def wait_for_paint(page, cap_s: float = FRAME_PAINT_CAP_S, settle_s: float = FRAME_PAINT_SETTLE_S) -> None:
+    """Wait for the document to finish loading (capped), then let it paint. A page that never finishes still gets a shot."""
+    try:
+        await page.wait_for_function("() => document.readyState === 'complete'", timeout=int(max(0.2, cap_s) * 1000))
+    except Exception:  # noqa: BLE001 - a challenge page that keeps loading is still worth a picture
+        pass
+    await asyncio.sleep(max(0.0, settle_s))
+
+
+async def grab_frame(page) -> bytes:
+    """One JPEG of what the page shows, taken by the browser itself (works under Xvfb and headless), retried once."""
+    await wait_for_paint(page)
+    reason = "no reason given"
+    for attempt in (1, 2):
         try:
-            shot = await page.screenshot(type="jpeg", quality=55, timeout=4000)
-            emit({"type": "frame", "data": base64.b64encode(shot).decode("ascii"), "url": page.url})
-        except Exception:  # noqa: BLE001 - a closed or busy page simply has no frame
-            pass
+            box = page.viewport_size or {}
+            width = int(box.get("width") or 0)
+            # Keep the frame about 1280 px wide: the panel and the saved click both work on this picture.
+            clip = {"x": 0, "y": 0, "width": FRAME_MAX_WIDTH, "height": int(box.get("height") or 800)} if width > FRAME_MAX_WIDTH else None
+            shot = await page.screenshot(type="jpeg", quality=60, timeout=8000, scale="css", animations="disabled", clip=clip)
+            if shot:
+                return shot
+            reason = "the screenshot call returned no bytes"
+        except Exception as e:  # noqa: BLE001 - the reason goes to the admin
+            reason = (str(e) or e.__class__.__name__).strip().splitlines()[0][:200]
+        if attempt == 1:
+            await asyncio.sleep(0.3)
+    raise FrameError(reason)
+
+
+async def emit_frame(page, step: str = "") -> bool:
+    """Send one frame, or one `frame capture failed: <reason>` event. Never raises, never leaves a silent blank."""
+    try:
+        shot = await grab_frame(page)
+    except Exception as e:  # noqa: BLE001
+        emit({"type": "frame-error", "error": str(e) or "unknown reason", "url": safe_url(page), "step": step})
+        return False
+    emit({"type": "frame", "data": base64.b64encode(shot).decode("ascii"), "url": safe_url(page), "step": step})
+    return True
+
+
+def safe_url(page) -> str:
+    try:
+        return page.url
+    except Exception:  # noqa: BLE001 - a closed page has no URL
+        return ""
+
+
+async def pump_frames(page, stop: asyncio.Event) -> None:
+    """Emit a JPEG frame about twice a second until `stop` is set. A failed shot is reported once, then retried."""
+    reported = False
+    while not stop.is_set():
+        ok = await emit_frame(page)
+        if not ok and not reported:
+            reported = True
+            log("frame capture failed: the live panel stops refreshing until the next shot works")
+        if ok:
+            reported = False
         try:
             await asyncio.wait_for(stop.wait(), timeout=FRAME_INTERVAL_S)
         except asyncio.TimeoutError:
@@ -689,7 +747,9 @@ async def run_attempt(
         stop_frames = asyncio.Event()
         frame_task = asyncio.create_task(pump_frames(page, stop_frames)) if frames else None
         try:
-            return await watch_page(page, context, url, start, requests, budget_s, settle_ms, click_text, rng, frames)
+            return await watch_page(
+                page, context, url, start, requests, budget_s, settle_ms, click_text, rng, play=frames, frames=frames
+            )
         finally:
             if frame_task:
                 stop_frames.set()
@@ -698,16 +758,22 @@ async def run_attempt(
 
 async def watch_page(
     page, context, url: str, start: float, requests: list[dict], budget_s: float, settle_ms: int,
-    click_text: list[str], rng: random.Random, play: bool = False,
+    click_text: list[str], rng: random.Random, play: bool = False, frames: bool = False,
 ) -> dict:
     """Load, solve, listen for media, and return the attempt data (frames are pumped around this call)."""
     await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
     log(f"loaded {page.url}")
+    # The first picture of the page: the panel shows the site, not an empty box, even while it still loads.
+    if frames:
+        await emit_frame(page, "open")
 
     deadline = time.monotonic() + budget_s
     state, click_reason, _how, _secs = await solve_challenge(page, rng, deadline)
 
     await click_texts(page, click_text)
+    if frames:
+        # After a click the page repaints: wait for that paint before the shot.
+        await emit_frame(page, "click")
     if play:
         # Test mode only: start the video so the live frames really change (a paused poster would look identical).
         try:
@@ -897,6 +963,7 @@ async def run_api_main(
     strategies: list[str] | None = None,
     user_agent: str = "",
     deadline_ms: int = 0,
+    frames: bool = False,
 ) -> int:
     """Source API mode: pass the challenge once, then run the JSON GETs inside that cleared page."""
     from camoufox.async_api import AsyncCamoufox
@@ -925,8 +992,13 @@ async def run_api_main(
                 nav_ms = int(max(5_000, min(60_000, (hard_end - time.monotonic()) * 1000)))
                 await page.goto(origin_url, wait_until="domcontentloaded", timeout=nav_ms)
                 log(f"api session on {page.url}")
+                # The source step gets its own frame: the origin page or the challenge page it shows.
+                if frames:
+                    await emit_frame(page, "source")
                 state, reason, _how, _secs = await solve_challenge(page, rng, time.monotonic() + budget_s)
                 log(f"api session: challenge {state} ({reason or 'no challenge'})")
+                if frames:
+                    await emit_frame(page, "source")
                 results: list[dict] = []
                 api_deadline = min(hard_end, time.monotonic() + budget_s)
                 for name in strategies or ["same-context"]:
@@ -1079,6 +1151,7 @@ async def main() -> int:
             strategies,
             user_agent,
             int(job.get("deadlineMs") or 0),
+            frames,
         )
 
     # Every attempt needs its own slice of the Node-side budget.

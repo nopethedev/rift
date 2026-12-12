@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Crosshair, FlaskConical, Play, Square, Trash2 } from "lucide-react";
 import { Badge, Button, Card, Input, Select, api } from "@/components/ui";
 import { ErrorNote, PageHeader } from "../parts";
+import { framePoint, panelFrameText, stepFrameText } from "./frame-text";
 
 interface Step { id: string; title: string; state: "pending" | "running" | "pass" | "fail" | "info"; detail: string; cache: "hit" | "miss" | null }
 interface Frame { seq: number; url: string; data: string; stepId: string }
@@ -10,7 +11,7 @@ interface ServerTry { name: string; adapter: string | null; outcome: "pending" |
 interface Run {
   id: string; input: { id: string; type: "movie" | "tv"; season?: number; episode?: number };
   running: boolean; startedAt: number; finishedAt: number | null; steps: Step[]; servers: ServerTry[];
-  outcome: string | null; error: string | null; frames: number; stepFrames: Frame[]; summary: string | null;
+  outcome: string | null; error: string | null; frames: number; stepFrames: Frame[]; stepFrameErrors: Array<{ stepId: string; error: string }>; summary: string | null;
 }
 interface SavedCalibration { id: string; host: string; domain: string; pattern: string; purpose: "challenge" | "extract"; x: number; y: number; width: number; height: number; uses: number; createdAt: string; lastUsedAt: string | null }
 interface Calibration { active: boolean; host: string | null; pageUrl: string | null; purpose: "challenge" | "extract" | null; waiting: boolean; clicked: boolean; frame: { data: string; url: string } | null; outcome: "running" | "saved" | "failed" | "stopped" | null; note: string | null; error: string | null; saved: SavedCalibration | null }
@@ -19,8 +20,8 @@ interface Resp { run: Run | null; frames: Frame[]; calibration: Calibration | nu
 const TONE = { pass: "green", fail: "red", running: "accent", pending: "default", info: "default" } as const;
 const LABEL = { pass: "pass", fail: "fail", running: "running", pending: "pending", info: "info" } as const;
 const ROW_TONE = { resolved: "green", failed: "red", running: "accent", pending: "default" } as const;
-/** The two steps that open a browser (step 2 opens one per row, step 3 keeps the winner's). */
-const BROWSER_STEPS = new Set(["adapter", "capture"]);
+/** The steps that open a browser: the source (only when the source is challenged), step 2 per row, step 3 the winner's. */
+const BROWSER_STEPS = new Set(["source", "adapter", "capture"]);
 
 export default function TestModePage() {
   const [id, setId] = useState("tt0241527");
@@ -30,6 +31,8 @@ export default function TestModePage() {
   const [pageUrl, setPageUrl] = useState("");
   const [run, setRun] = useState<Run | null>(null);
   const [frame, setFrame] = useState<Frame | null>(null);
+  /** A frame the admin picked from a step's thumbnail: the panel shows that step again, not the last one. */
+  const [picked, setPicked] = useState<Frame | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [calib, setCalib] = useState<Calibration | null>(null);
@@ -39,10 +42,15 @@ export default function TestModePage() {
   // The step that owns the browser right now; after the run, the step that owns the newest kept frame.
   const active = run?.steps.find((s) => s.state === "running") ?? null;
   const stepFrames = run?.stepFrames ?? [];
+  const stepFrameErrors = run?.stepFrameErrors ?? [];
+  const frameErrorOf = (stepId: string) => stepFrameErrors.find((e) => e.stepId === stepId)?.error ?? null;
   const activeFrame = active ? stepFrames.find((f) => f.stepId === active.id) ?? null : null;
   const lastStepFrame = stepFrames.at(-1) ?? null;
-  const shown = active ? activeFrame : lastStepFrame ?? frame;
+  const shown = picked ?? (active ? activeFrame : lastStepFrame ?? frame);
   const stepFrameOf = (stepId: string) => stepFrames.find((f) => f.stepId === stepId) ?? null;
+
+  // A new step or a new run brings the live picture back: a picked frame never hides the browser that is working.
+  useEffect(() => setPicked(null), [active?.id, run?.id]);
 
   const load = useCallback(async () => {
     try {
@@ -96,11 +104,10 @@ export default function TestModePage() {
   }, [calib?.outcome, calib?.saved?.id, loadSaved]);
 
   // The click on the frame, as a fraction of it: the server sends it into the live browser at the same spot.
-  const clickFrame = async (e: React.MouseEvent<HTMLDivElement>) => {
+  const clickFrame = async (e: React.MouseEvent<HTMLImageElement>) => {
     if (!calib?.active || !calib.waiting) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const x = (e.clientX - rect.left) / rect.width;
-    const y = (e.clientY - rect.top) / rect.height;
+    const { x, y } = framePoint(e.clientX, e.clientY, rect);
     try {
       const r = await fetch("/api/admin/webdl-test/calibrate", {
         method: "PUT",
@@ -219,18 +226,17 @@ export default function TestModePage() {
                       {s.detail && <p className="mt-0.5 break-words text-xs text-muted">{s.detail}</p>}
                       <div className="mt-1 flex items-center gap-2">
                         {stepFrame ? (
-                          <button type="button" onClick={() => setFrame(stepFrame)} className="shrink-0 overflow-hidden rounded border border-line" title="Show this step in the browser panel">
+                          <button type="button" onClick={() => setPicked(stepFrame)} className="shrink-0 overflow-hidden rounded border border-line" title="Show this step in the browser panel">
                             <img alt={`${s.title}: last frame`} src={`data:image/jpeg;base64,${stepFrame.data}`} className="h-10 w-16 object-cover" />
                           </button>
                         ) : null}
                         <span className="text-xs text-muted">
-                          {stepFrame
-                            ? "browser seen in the panel"
-                            : s.state === "pending"
-                              ? "nothing to show yet"
-                              : BROWSER_STEPS.has(s.id)
-                                ? "the browser is starting"
-                                : "no browser for this step"}
+                          {stepFrameText({
+                            hasFrame: !!stepFrame,
+                            error: frameErrorOf(s.id),
+                            state: s.state,
+                            opensBrowser: BROWSER_STEPS.has(s.id),
+                          })}
                         </span>
                       </div>
                     </div>
@@ -291,17 +297,16 @@ export default function TestModePage() {
                   className="max-h-full max-w-full"
                 />
               </div>
-            ) : shown ? (
+            ) : shown?.data ? (
               <img alt="Browser frame" src={`data:image/jpeg;base64,${shown.data}`} className="size-full object-contain" />
             ) : (
               <div className="flex size-full items-center justify-center px-6 text-center text-sm text-muted">
-                {active && BROWSER_STEPS.has(active.id) && running
-                  ? "The browser is starting: the first frame appears here."
-                  : active
-                  ? `No browser for this step (${active.title}): there is nothing to show here.`
-                  : running
-                    ? "The browser has not sent a frame yet."
-                    : "The browser appears here while a step opens it."}
+                {panelFrameText({
+                  running,
+                  activeTitle: active?.title ?? null,
+                  activeOpensBrowser: !!active && BROWSER_STEPS.has(active.id),
+                  reason: frameErrorOf(active?.id ?? "adapter"),
+                })}
               </div>
             )}
           </div>

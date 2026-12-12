@@ -89,7 +89,7 @@ describe("test mode without a clearance cookie", () => {
     expect(run.servers[0].reason).toMatch(/^no clearance · /);
   });
 
-  it("hands the browser no cookie: the capture gets frames and a signal only", async () => {
+  it("hands the browser no cookie: the capture gets frames, a frame-error line and a signal only", async () => {
     const capture = vi.fn(async (_pageUrl: string, _adapter: HostAdapter, _opts: { onFrame: (f: { data: string; url: string }) => void; signal: AbortSignal }) => captureOf());
     startSelfTest({ id: "tt0241527", type: "movie" }, deps({ capture }));
     await selfTestSettled();
@@ -97,7 +97,7 @@ describe("test mode without a clearance cookie", () => {
 
     expect(capture).toHaveBeenCalledTimes(1);
     const options = capture.mock.calls[0][2];
-    expect(Object.keys(options).sort()).toEqual(["onFrame", "signal"]);
+    expect(Object.keys(options).sort()).toEqual(["onFrame", "onFrameError", "signal"]);
     expect(run.outcome).toBe("passed");
   });
 });

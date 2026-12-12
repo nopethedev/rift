@@ -14,6 +14,7 @@ import { capturePage, type CaptureResult } from "./engine";
 import { assertPublicUrl } from "./resolve";
 import { clearanceStatus, getClearance } from "./clearance";
 import { calibrationPurposeFor, findCalibration, markCalibrationUsed } from "./calibration";
+import type { FrameSink } from "./types";
 import {
   notReachedReason,
   runWithConcurrency,
@@ -110,6 +111,8 @@ export interface RunView {
   frames: number;
   /** One frame per step that had a browser: kept after the step and after the run, so each step can be looked back at. */
   stepFrames: Frame[];
+  /** Steps whose screenshot failed, with the one-line reason. A step with neither a frame nor a reason says `no frame yet`. */
+  stepFrameErrors: Array<{ stepId: string; error: string }>;
   /** One line: rows, resolved, failed, not reached, and each distinct reason with its count. */
   summary: string | null;
 }
@@ -117,9 +120,20 @@ export interface RunView {
 export interface SelfTestDeps {
   role?: "ADMIN" | "USER";
   store?: CacheStore;
-  lookup?: (q: { type: "movie" | "tv"; imdbId?: string; tmdbId?: number; season?: number; episode?: number }, o: { store: CacheStore }) => Promise<SourceServer[]>;
+  lookup?: (
+    q: { type: "movie" | "tv"; imdbId?: string; tmdbId?: number; season?: number; episode?: number },
+    o: { store: CacheStore; frames?: FrameSink },
+  ) => Promise<SourceServer[]>;
   link?: (key: string) => Promise<{ link: string; challenge?: ChallengeInfo }>;
-  capture?: (pageUrl: string, adapter: HostAdapter, opts: { onFrame: (f: { data: string; url: string }) => void; signal: AbortSignal }) => Promise<CaptureResult>;
+  capture?: (
+    pageUrl: string,
+    adapter: HostAdapter,
+    opts: {
+      onFrame: (f: { data: string; url: string }) => void;
+      onFrameError: (reason: string) => void;
+      signal: AbortSignal;
+    },
+  ) => Promise<CaptureResult>;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   /** How many rows may run at once (default WEB_DL_TEST_CONCURRENCY, 3; hard max 4). */
@@ -148,6 +162,8 @@ interface RunState {
   frames: Frame[];
   /** Last frame of every step that had a browser (kept for the whole run and after it). */
   stepFrames: Map<string, Frame>;
+  /** Why the last screenshot of a step failed, per step (cleared when a new shot works). */
+  stepFrameErrors: Map<string, string>;
   /** The step whose browser is sending frames now. */
   activeStepId: string | null;
   seq: number;
@@ -176,20 +192,29 @@ const step = (state: RunState, id: string): StepView => state.steps.find((s) => 
 
 const setStep = (state: RunState, id: string, patch: Partial<StepView>): void => {
   Object.assign(step(state, id), patch);
-  if (patch.state === "running") state.activeStepId = id;
+  if (patch.state === "running") {
+    state.activeStepId = id;
+    // A step that starts again gets a fresh answer about its frames.
+    state.stepFrameErrors.delete(id);
+  }
 };
 
 /** Tests and the API can ask for the run view with `servers` included. */
 export function selfTestView(afterSeq = 0): { run: RunView | null; frames: Frame[] } {
   if (!current) return { run: null, frames: [] };
   const s = current;
-  const { abort, timer, frames, done, activeStepId, stepFrames, ...rest } = s;
+  const { abort, timer, frames, done, activeStepId, stepFrames, stepFrameErrors, ...rest } = s;
   void abort;
   void timer;
   void done;
   void activeStepId;
   return {
-    run: { ...rest, frames: s.frameCount, stepFrames: [...stepFrames.values()] },
+    run: {
+      ...rest,
+      frames: s.frameCount,
+      stepFrames: [...stepFrames.values()],
+      stepFrameErrors: [...stepFrameErrors].map(([stepId, error]) => ({ stepId, error })),
+    },
     frames: frames.filter((f) => f.seq > afterSeq),
   };
 }
@@ -251,6 +276,7 @@ export function startSelfTest(input: SelfTestInput, deps: SelfTestDeps = {}): Ru
     servers: [],
     frames: [],
     stepFrames: new Map(),
+    stepFrameErrors: new Map(),
     activeStepId: null,
     seq: 0,
     frameCount: 0,
@@ -379,9 +405,29 @@ export function plainReason(message: string): string {
 
 async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   const store = deps.store ?? defaultStore();
-  const lookup = deps.lookup ?? ((q, o) => primesrcProvider.lookup(q, o));
-  const link = deps.link ?? ((key: string) => primesrcProvider.link(key));
+  // Frames go to the step that is running: the source step owns the source browser, the adapter step the host pages.
+  const sink: FrameSink = {};
+  const lookup = deps.lookup ?? ((q, o) => primesrcProvider.lookup(q, { ...o, frames: sink }));
+  const link = deps.link ?? ((key: string) => primesrcProvider.link(key, { frames: sink }));
   const doFetch = deps.fetchImpl ?? fetch;
+  const onFrame = (f: { data: string; url: string }) => {
+    state.seq += 1;
+    state.frameCount += 1;
+    const stepId = state.activeStepId ?? "adapter";
+    const frame = { seq: state.seq, url: f.url, data: f.data, stepId };
+    state.frames.push(frame);
+    if (state.frames.length > MAX_FRAMES) state.frames.splice(0, state.frames.length - MAX_FRAMES);
+    // Keep the newest frame of this step: the step can be looked back at after it ends.
+    state.stepFrames.set(stepId, frame);
+    // A working shot clears an older failure for this step.
+    state.stepFrameErrors.delete(stepId);
+  };
+  const onFrameError = (reason: string) => {
+    const stepId = state.activeStepId ?? "adapter";
+    state.stepFrameErrors.set(stepId, reason.trim() || "unknown reason");
+  };
+  sink.onFrame = onFrame;
+  sink.onFrameError = onFrameError;
   const clearance = await getClearance();
   const clearanceLine = await clearanceStatus();
   state.clearanceLine = clearanceLine;
@@ -401,7 +447,8 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   setStep(state, "source", { cache: cacheLabel(sourceHit), detail: cacheDetail(sourceHit) });
   let servers: SourceServer[];
   try {
-    servers = await lookup(query, { store });
+    // The source browser's frames belong to this step, so the panel has a picture for the source lookup too.
+    servers = await lookup(query, { store, frames: sink });
   } catch (e) {
     // Name the request and its real cause: the URL, the answer or the socket error, and the next step.
     return fail(state, requestFailure("Source lookup", primesrcSearchUrl(query), e));
@@ -431,16 +478,6 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   }
   const overrideAdapter = override ? findAdapter(override) : null;
   if (override && !overrideAdapter) return fail(state, `No host adapter handles ${new URL(override).hostname}.`);
-
-  const onFrame = (f: { data: string; url: string }) => {
-    state.seq += 1;
-    state.frameCount += 1;
-    const frame = { seq: state.seq, url: f.url, data: f.data, stepId: state.activeStepId ?? "capture" };
-    state.frames.push(frame);
-    if (state.frames.length > MAX_FRAMES) state.frames.splice(0, state.frames.length - MAX_FRAMES);
-    // Keep the newest frame of this step: the step can be looked back at after it ends.
-    state.stepFrames.set(frame.stepId, frame);
-  };
 
   const queue = override ? rows.slice(0, 1) : rows;
   state.totalRows = queue.length;
@@ -524,7 +561,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
       // No browser for the link itself is already behind us: this is the host page.
       const runCapture = (calibration?: { x: number; y: number; purpose: "challenge" | "extract" }) =>
         deps.capture
-          ? deps.capture(pageUrl, adapter, { onFrame, signal: state.abort.signal })
+          ? deps.capture(pageUrl, adapter, { onFrame, onFrameError, signal: state.abort.signal })
           : capturePage({
               pageUrl,
               host: adapter.id,
@@ -532,6 +569,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
               settleMs: adapter.settleMs,
               frames: true,
               onFrame,
+              onFrameError,
               signal: state.abort.signal,
               timeoutMs: 120_000,
               cookies: clearance?.cookie,

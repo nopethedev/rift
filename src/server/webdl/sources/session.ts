@@ -15,7 +15,7 @@
  */
 import { capturePage, type CaptureResult } from "../engine";
 import { clearanceRejected, getClearance, type Clearance } from "../clearance";
-import { WebdlError, isWebdlError } from "../types";
+import { WebdlError, isWebdlError, type FrameSink } from "../types";
 import { fetchWithClearance, persistSourceFailure } from "./http";
 import { describeRequestFailure, proxyForSource } from "./errors";
 import { isChallengeBody, type JsonResponse, type PageJson } from "./types";
@@ -29,11 +29,24 @@ export interface SourceJson extends JsonResponse {
 }
 
 export interface SessionDeps {
-  capture: (opts: { url: string; origin: string; strategies: string[]; cookies?: string; userAgent?: string; timeoutMs?: number }) => Promise<CaptureResult>;
+  capture: (opts: {
+    url: string;
+    origin: string;
+    strategies: string[];
+    cookies?: string;
+    userAgent?: string;
+    timeoutMs?: number;
+    /** Ask the browser for screenshots (admin test mode). */
+    frames?: boolean;
+    onFrame?: (frame: { data: string; url: string }) => void;
+    onFrameError?: (reason: string) => void;
+  }) => Promise<CaptureResult>;
   http: (url: string, cookies: string, ua: string) => Promise<JsonResponse>;
   persist: (info: { url: string; status: number; body: string; log: string[] }) => Promise<string>;
   /** The challenge budget for the whole link call; defaults to `sourceChallengeBudgetMs()`, tests use a small value. */
   timeoutMs?: number;
+  /** Screenshots for the admin test mode: the source step shows its own frame, or why the shot failed. */
+  frames?: FrameSink;
   /** The saved pair (Settings or env); tests inject it. */
   clearance?: () => Promise<Clearance | null>;
   /** Delete the pair after a 401/403; tests inject it. */
@@ -87,6 +100,9 @@ const defaultCapture: SessionDeps["capture"] = (opts) =>
     timeoutMs: opts.timeoutMs ?? sourceChallengeBudgetMs(),
     deadlineMs: opts.timeoutMs ?? sourceChallengeBudgetMs(),
     attempts: 2,
+    frames: opts.frames,
+    onFrame: opts.onFrame,
+    onFrameError: opts.onFrameError,
   });
 
 const remember = (origin: string, capture: CaptureResult): void => {
@@ -111,7 +127,13 @@ const dropClearance = (deps: { clear?: SessionDeps["clear"] }, status: number, u
  */
 export async function fetchJsonFromPage(
   url: string,
-  deps: { capture?: SessionDeps["capture"]; timeoutMs?: number; clearance?: SessionDeps["clearance"]; clear?: SessionDeps["clear"] } = {},
+  deps: {
+    capture?: SessionDeps["capture"];
+    timeoutMs?: number;
+    frames?: FrameSink;
+    clearance?: SessionDeps["clearance"];
+    clear?: SessionDeps["clear"];
+  } = {},
 ): Promise<PageJson> {
   // A challenge page that will not clear must fail fast: the whole run waits on this call.
   const budgetMs = deps.timeoutMs ?? sourceChallengeBudgetMs();
@@ -123,7 +145,17 @@ export async function fetchJsonFromPage(
   const left = () => Math.max(1_000, budgetMs - (Date.now() - started));
 
   const run = (pair: Clearance | null) =>
-    capture({ url, origin, strategies: ["same-context", "navigate"], timeoutMs: left(), cookies: pair?.cookie, userAgent: pair?.userAgent });
+    capture({
+      url,
+      origin,
+      strategies: ["same-context", "navigate"],
+      timeoutMs: left(),
+      cookies: pair?.cookie,
+      userAgent: pair?.userAgent,
+      frames: !!deps.frames,
+      onFrame: deps.frames?.onFrame,
+      onFrameError: deps.frames?.onFrameError,
+    });
 
   const read = (cap: CaptureResult, used: boolean): PageJson | null => {
     const text = (cap.bodyText ?? "").trim();
@@ -215,7 +247,8 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   }
 
   // 1. the browser context that just passed the challenge (seeded with the saved pair when there is one)
-  const one = await d.capture({ url, origin, strategies: ["same-context"], cookies: seedCookie, userAgent: seedUa, timeoutMs: left() });
+  const sink = { frames: !!deps.frames, onFrame: deps.frames?.onFrame, onFrameError: deps.frames?.onFrameError };
+  const one = await d.capture({ url, origin, strategies: ["same-context"], cookies: seedCookie, userAgent: seedUa, timeoutMs: left(), ...sink });
   log.push(...one.log.slice(-6));
   remember(origin, one);
   const hit1 = one.json[0];
@@ -265,7 +298,7 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   // 3. navigate the tab to the URL — only while budget is left: a blocked source must not hold the run twice.
   let three: CaptureResult | null = null;
   if (budget - (Date.now() - startedAt) >= 2_000) {
-    three = await d.capture({ url, origin, strategies: ["navigate"], cookies: session.cookies, timeoutMs: left() });
+    three = await d.capture({ url, origin, strategies: ["navigate"], cookies: session.cookies, timeoutMs: left(), ...sink });
   } else {
     log.push("strategy 3 (navigate) skipped: the challenge budget ran out");
   }

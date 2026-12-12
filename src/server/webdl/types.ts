@@ -116,6 +116,24 @@ export interface ChallengeInfo {
   seconds: number;
 }
 
+/** The one-line prefix the admin shows when the browser could not take a screenshot. Never a silent blank. */
+export const FRAME_ERROR_PREFIX = "frame capture failed: ";
+
+/** The sentence for a frame that could not be taken: `frame capture failed: <reason>`. */
+export function frameErrorText(reason: string | null | undefined): string {
+  const text = (reason ?? "").trim() || "unknown reason";
+  return `${FRAME_ERROR_PREFIX}${text}`;
+}
+
+/**
+ * Where the browser screenshots go (the admin test page). A frame is a JPEG the browser took itself; `onFrameError`
+ * carries the reason a shot failed, so a step can say why instead of showing an empty box.
+ */
+export interface FrameSink {
+  onFrame?: (frame: { data: string; url: string }) => void;
+  onFrameError?: (reason: string) => void;
+}
+
 /** One plain sentence for the admin: what the challenge did and how long it took. */
 export function challengeSentence(info: ChallengeInfo | null | undefined): string {
   if (!info) return "no challenge result yet";

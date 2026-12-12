@@ -55,7 +55,7 @@ export const primesrcProvider: SourceProvider = {
   baseUrl: sourceBaseUrl,
 
   async lookup(query, opts = {}) {
-    const fetchJson = opts.fetchJson ?? fetchSourceJson;
+    const fetchJson = opts.fetchJson ?? ((url: string) => fetchSourceJson(url, { frames: opts.frames }));
     const url = primesrcSearchUrl(query);
     const base = sourceBaseUrl();
     return cachedLookup<SourceServer[]>({
@@ -102,7 +102,7 @@ export const primesrcProvider: SourceProvider = {
       ? await opts.page(url)
       : opts.fetchJson
         ? await opts.fetchJson(url)
-        : await fetchJsonFromPage(url);
+        : await fetchJsonFromPage(url, { frames: opts.frames });
     const data = parseProviderJson<{ link?: unknown; host?: unknown; host_id?: unknown }>(res, "source link");
     const link = text(data.link);
     if (!link || !/^https?:\/\//i.test(link)) {

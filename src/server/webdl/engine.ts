@@ -44,6 +44,8 @@ export interface CaptureOptions {
   frames?: boolean;
   /** Called for every frame; `data` is base64 JPEG. */
   onFrame?: (frame: { data: string; url: string }) => void;
+  /** Why a screenshot could not be taken: the step shows `frame capture failed: <reason>`. */
+  onFrameError?: (reason: string) => void;
   /** Stop the browser now (admin Stop button, run timeout). */
   signal?: AbortSignal;
   /**
@@ -89,6 +91,8 @@ export interface CaptureResult {
   json: CapturedJson[];
   /** NopeCHA addon state: was it in the browser, and did it take the key. */
   nopecha?: { loaded: boolean; keySet: string; detail?: string };
+  /** Why the last screenshot failed (null = the shots worked or none were asked for). */
+  frameError?: string | null;
   /** A saved click really ran in this capture, and what it was for. */
   calibrationUsed?: "challenge" | "extract";
 }
@@ -216,6 +220,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
   let stderr = "";
   let failure: string | null = null;
   let calibrationUsed: CaptureResult["calibrationUsed"];
+  let frameError: string | null = null;
   const json: CapturedJson[] = [];
 
   // One attempt can use the whole timeout; every retry needs its own time before this kill switch fires.
@@ -340,8 +345,21 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
             log.push(`a saved calibration was applied (${calibrationUsed})`);
             break;
           case "frame":
-            if (ev.data) opts.onFrame?.({ data: String(ev.data), url: String(ev.url ?? "") });
+            if (ev.data) {
+              // A working shot clears an older failure: the panel shows the picture, not a stale reason.
+              frameError = null;
+              opts.onFrame?.({ data: String(ev.data), url: String(ev.url ?? "") });
+            }
             break;
+          case "frame-error": {
+            const why = String(ev.error ?? "").trim() || "unknown reason";
+            if (why !== frameError) {
+              frameError = why;
+              log.push(`frame capture failed: ${why}`);
+              opts.onFrameError?.(why);
+            }
+            break;
+          }
           case "nopecha":
             nopecha = {
               loaded: Boolean(ev.loaded),
@@ -378,7 +396,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     throw new WebdlError(`No page content came back (${failure ?? "empty capture"}).`, 502, "empty-capture");
   }
 
-  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed };
+  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed, frameError };
   })();
   return { result, send: (line) => send(line), stop: () => stop() };
 }
