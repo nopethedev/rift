@@ -18,6 +18,7 @@
  * cookies that session exported asks again. A cleared answer is kept for the link TTL; a challenge page never is.
  */
 import { capturePage, startCaptureSession, type CaptureOptions, type CaptureResult, type CaptureSession, type HandoffEvent } from "../engine";
+import type { ChallengeInfo } from "../types";
 import { clearanceRejected, getClearance, type Clearance } from "../clearance";
 import { findCalibration, markCalibrationUsed, type SavedCalibration } from "../calibration";
 import { defaultStore, getEntry, keys, putEntry, ttlFor, type CacheStore } from "../cache";
@@ -25,6 +26,7 @@ import { WebdlError, isWebdlError, type FrameSink } from "../types";
 import { fetchWithClearance, persistSourceFailure } from "./http";
 import { describeRequestFailure, proxyForSource } from "./errors";
 import { isChallengeBody, sourceFailureText, type JsonResponse, type PageJson } from "./types";
+import { CHALLENGE_IP_HINT, challengeKindNote, nopechaLine } from "../types";
 import { maskSourceUrl } from "../mask";
 
 export type StrategyName = "same-context" | "clearance-http" | "navigate" | "cached-clearance";
@@ -52,6 +54,10 @@ export interface SourceCaptureOptions {
   onHandoff?: (event: HandoffEvent) => void;
   /** The owner's saved click for this host: the sidecar applies it before its own attempt. */
   calibration?: { x: number; y: number; purpose: "challenge" };
+  /** How long the click path may take (`WEB_DL_SOURCE_CHALLENGE_MS`); a spinner-only page may use the whole budget. */
+  challengeClickMs?: number;
+  /** The page was classified: a row says which Cloudflare page it met while it waits. */
+  onChallenge?: (info: { kind: ChallengeInfo["kind"]; note: string }) => void;
 }
 
 export interface SessionDeps {
@@ -76,6 +82,8 @@ export interface SessionDeps {
    * reaches the same browser. Without it every source call is one-shot: no row can pause it.
    */
   session?: (opts: CaptureOptions) => CaptureSession;
+  /** The page was classified: a row says which Cloudflare page it met while it waits. */
+  onChallenge?: (info: { kind: ChallengeInfo["kind"]; note: string }) => void;
   /** The owner's saved click for a source URL (tests inject; the default reads the database). */
   savedClick?: (url: string) => Promise<SavedCalibration | null>;
   /** Count a saved click that really ran (tests inject; the default writes the database). */
@@ -137,14 +145,30 @@ async function savedClickFor(url: string): Promise<SavedCalibration | null> {
 }
 
 /**
- * How long the source API may spend on one challenge before the call says `unsolved` and stops. A challenge that a
- * person can pass usually clears in a few seconds; a datacenter IP that Cloudflare will never let through must not hold
- * a run for two minutes. `WEB_DL_SOURCE_CHALLENGE_MS`, default 25 s, clamped to 5..90 s.
+ * How long the source API may spend clicking a page that shows a tick box before the call says `unsolved` and stops. A
+ * challenge that a person can pass usually clears in a few seconds; a datacenter IP that Cloudflare will never let
+ * through must not hold a run for two minutes. `WEB_DL_SOURCE_CHALLENGE_MS`, default 25 s, clamped to 5..90 s.
  */
 export function sourceChallengeBudgetMs(raw: string | undefined = process.env.WEB_DL_SOURCE_CHALLENGE_MS): number {
   const n = Math.floor(Number(raw));
   if (!Number.isFinite(n) || n <= 0) return 25_000;
   return Math.min(90_000, Math.max(5_000, n));
+}
+
+/**
+ * How long a source page that only shows a spinner may take to clear itself. There is nothing to click, so the wait is
+ * the whole answer: Cloudflare's own interstitial often takes 20-40 s on a slow connection. `WEB_DL_SOURCE_SELF_CHALLENGE_MS`,
+ * default 90 s (the full clamp), clamped to 5..90 s.
+ */
+export function sourceSelfChallengeMs(raw: string | undefined = process.env.WEB_DL_SOURCE_SELF_CHALLENGE_MS): number {
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n) || n <= 0) return 90_000;
+  return Math.min(90_000, Math.max(5_000, n));
+}
+
+/** The budget one source capture gets: a self-resolving interstitial may use its own (longer) wait. */
+export function sourceCaptureBudgetMs(): number {
+  return Math.max(sourceChallengeBudgetMs(), sourceSelfChallengeMs());
 }
 
 /**
@@ -162,8 +186,10 @@ export function sourceCaptureOptions(opts: SourceCaptureOptions): CaptureOptions
     strategies: opts.strategies,
     cookies: opts.cookies,
     userAgent: opts.userAgent,
-    timeoutMs: opts.timeoutMs ?? sourceChallengeBudgetMs(),
-    deadlineMs: opts.timeoutMs ?? sourceChallengeBudgetMs(),
+    timeoutMs: opts.timeoutMs ?? sourceCaptureBudgetMs(),
+    deadlineMs: opts.timeoutMs ?? sourceCaptureBudgetMs(),
+    // The click path keeps its own budget: a page with a tick box is not given 90 s of clicking.
+    challengeClickMs: opts.challengeClickMs ?? sourceChallengeBudgetMs(),
     attempts: 1,
     frames: opts.frames,
     onFrame: opts.onFrame,
@@ -171,6 +197,7 @@ export function sourceCaptureOptions(opts: SourceCaptureOptions): CaptureOptions
     handoffMs: opts.handoffMs,
     onHandoff: opts.onHandoff,
     calibration: opts.calibration,
+    onChallenge: opts.onChallenge,
   };
 }
 
@@ -220,6 +247,8 @@ export async function fetchJsonFromPage(
     cache?: boolean;
     handoffMs?: number;
     onHandoff?: (event: HandoffEvent) => void;
+    /** The page was classified: a row says which Cloudflare page it met while it waits. */
+    onChallenge?: SessionDeps["onChallenge"];
     savedClick?: SessionDeps["savedClick"];
     markUsed?: SessionDeps["markUsed"];
     /** The row's live browser: a stalled call pauses in it, so the owner's click reaches the same page. */
@@ -227,7 +256,7 @@ export async function fetchJsonFromPage(
   } = {},
 ): Promise<PageJson> {
   // A challenge page that will not clear must fail fast: the whole run waits on this call.
-  const budgetMs = deps.timeoutMs ?? sourceChallengeBudgetMs();
+  const budgetMs = deps.timeoutMs ?? sourceCaptureBudgetMs();
   const timeoutMs = budgetMs;
   const capture = captureFor(deps);
   const origin = new URL(url).origin;
@@ -263,6 +292,8 @@ export async function fetchJsonFromPage(
       origin,
       strategies: ["same-context", "navigate"],
       timeoutMs: left(),
+      challengeClickMs: sourceChallengeBudgetMs(),
+      onChallenge: deps.onChallenge,
       cookies: session?.cookies ?? known?.cookies ?? pair?.cookie,
       userAgent: session?.userAgent ?? known?.userAgent ?? pair?.userAgent,
       handoffMs: deps.handoffMs ?? 0,
@@ -284,6 +315,7 @@ export async function fetchJsonFromPage(
         userAgent: cap.userAgent,
         challengeClicked: cap.challengeClicked,
         challenge: cap.challengeInfo,
+        nopecha: cap.nopecha,
         strategy: "page",
         clearance: used,
         calibrationUsed: !!cap.calibrationUsed,
@@ -299,6 +331,7 @@ export async function fetchJsonFromPage(
         userAgent: cap.userAgent,
         challengeClicked: cap.challengeClicked,
         challenge: cap.challengeInfo,
+        nopecha: cap.nopecha,
         strategy: "page-fetch",
         clearance: used,
         calibrationUsed: !!cap.calibrationUsed,
@@ -347,8 +380,21 @@ export async function fetchJsonFromPage(
     if (answer) return await accept(answer, cap);
   }
 
-  const click = cap.challengeClicked ? "the checkbox was clicked once and the page did not move on" : "no checkbox could be clicked";
-  const withPair = preset ? " with the saved clearance" : "";
+  // The page's own kind decides the words: a spinner-only interstitial is never described as a checkbox that was clicked.
+  const info = cap.challengeInfo;
+  const kindNote = info?.note || challengeKindNote(info?.kind);
+  const click = cap.challengeClicked
+    ? "a tick box was clicked and the page did not move on"
+    : "no tick box was on the page";
+  const withPair = preset ? " (the saved clearance was used)" : "";
+  // A page that only shows a spinner cannot be clicked by anyone: the likely reason is the container's address, and the
+  // owner can act on that with his own proxy. Said as a hint, never as a cause we did not see.
+  const stuckOnSpinner = info?.kind === "self" || (!info?.kind && !cap.challengeClicked);
+  const nopecha = nopechaLine(cap.nopecha);
+  const hint =
+    [cap.nopecha && !cap.nopecha.loaded ? nopecha : null, stuckOnSpinner ? CHALLENGE_IP_HINT : null]
+      .filter((line): line is string => !!line)
+      .join(" · ") || undefined;
   // The measured time when the browser reported one, the budget otherwise. The sentence starts with the phrase the page
   // and the rows show, so a blocked source is never a mystery and never a two-minute wait. It ends with the facts the
   // owner needs to report the failure: the endpoint (key masked), the status, the content type and the first 200 chars.
@@ -360,7 +406,7 @@ export async function fetchJsonFromPage(
     : { status: cap.bodyText ? 200 : 0, contentType: "text/html", body: cap.bodyText ?? "" };
   throw new WebdlError(
     `challenge: unsolved after ${seconds} s — ` +
-      sourceFailureText({ kind: "challenge", url, ...facts, cause: `${click}${withPair}` }),
+      sourceFailureText({ kind: "challenge", url, ...facts, cause: `${kindNote ?? click}${withPair}`, hint }),
     502,
     "source-challenge",
   );
@@ -372,7 +418,7 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   const known = sessions.get(origin);
   const preset = await readClearance(deps);
   // The whole call shares one challenge budget: a blocked source must answer in the budget, not once per strategy.
-  const budget = deps.timeoutMs ?? sourceChallengeBudgetMs();
+  const budget = deps.timeoutMs ?? sourceCaptureBudgetMs();
   const startedAt = Date.now();
   const left = () => Math.max(1_000, budget - (Date.now() - startedAt));
   const tookSeconds = () => ((Date.now() - startedAt) / 1000).toFixed(1);
@@ -403,7 +449,13 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
 
   // 1. the browser context that just passed the challenge (seeded with the saved pair when there is one)
   const sink = { frames: !!deps.frames, onFrame: deps.frames?.onFrame, onFrameError: deps.frames?.onFrameError };
-  const shared = { handoffMs: deps.handoffMs ?? 0, onHandoff: deps.onHandoff, calibration };
+  const shared = {
+    handoffMs: deps.handoffMs ?? 0,
+    onHandoff: deps.onHandoff,
+    calibration,
+    challengeClickMs: sourceChallengeBudgetMs(),
+    onChallenge: deps.onChallenge,
+  };
   const one = await d.capture({ url, origin, strategies: ["same-context"], cookies: seedCookie, userAgent: seedUa, timeoutMs: left(), ...sink, ...shared });
   log.push(...one.log.slice(-6));
   remember(origin, one);

@@ -21,6 +21,8 @@ export interface ChallengeHandoff {
   handoffMs?: number;
   /** The hand-off changed phase: waiting (with the frame), clicked, cleared, rejected or timeout. */
   onHandoff?: (event: HandoffEvent) => void;
+  /** The page was classified (`waiting for cloudflare to clear itself (no checkbox on the page)`). */
+  onChallenge?: (info: { kind: ChallengeInfo["kind"]; note: string }) => void;
 }
 
 export interface SourceQuery {
@@ -57,6 +59,8 @@ export interface PageJson {
   calibrationUsed?: boolean;
   /** How the browser got past (or did not get past) the challenge page. */
   challenge?: ChallengeInfo;
+  /** Was the NopeCHA addon in the browser, and did it take the key? The row says so in plain words. */
+  nopecha?: { loaded: boolean; keySet?: string; detail?: string };
 }
 
 /** One JSON call through the browser page (the link endpoint is behind Cloudflare). */
@@ -78,6 +82,8 @@ export interface SourceLink {
   calibrationUsed?: boolean;
   /** How the browser got past (or did not get past) the challenge page. */
   challenge?: ChallengeInfo;
+  /** Was the NopeCHA addon in the browser? A missing addon is said in the row, never silent. */
+  nopecha?: { loaded: boolean; keySet?: string; detail?: string };
 }
 
 export interface JsonResponse {
@@ -152,18 +158,21 @@ export function sourceFailureText(input: {
   status: number;
   contentType?: string;
   body: string;
-  /** What the browser did about the challenge, when it tried: `no checkbox could be clicked`. */
+  /** Which page it was, in plain words: `waiting for cloudflare to clear itself (no checkbox on the page)`. */
   cause?: string;
+  /** What the owner can do about it; a hint, never a claim about a cause we did not see. */
+  hint?: string;
 }): string {
   const at = input.url ? maskSourceUrl(input.url) : "the source endpoint";
   const type = input.contentType?.split(";")[0]?.trim() || "no content type";
   const snippet = bodySnippet(input.body) || "(empty body)";
-  const why = input.cause?.trim() ? ` (${input.cause.trim()})` : "";
+  const why = input.cause?.trim() || "click to clear";
+  const hint = input.hint?.trim() ? ` · ${input.hint.trim()}` : "";
   const head =
     input.kind === "challenge"
-      ? `cloudflare challenge on the source endpoint — click to clear${why}`
+      ? `cloudflare challenge on the source endpoint — ${why}`
       : "the source endpoint did not answer JSON";
-  return `${head} · ${at} · HTTP ${input.status} · ${type} · ${snippet}`;
+  return `${head} · ${at} · HTTP ${input.status} · ${type} · ${snippet}${hint}`;
 }
 
 /**

@@ -106,6 +106,12 @@ export interface HostAdapter {
 }
 
 /**
+ * Which Cloudflare page this is. A managed challenge shows a tick box a person can click; an interstitial shows only a
+ * spinner and clears itself. They need different waits, and a row must say which one the browser met.
+ */
+export type ChallengeKind = "self" | "widget" | "image" | "unknown";
+
+/**
  * How the browser got past (or did not get past) the challenge page, with the seconds it took. The sidecar emits this with
  * every capture, so the admin test page and the download job can say what happened without a look at the log.
  */
@@ -114,6 +120,42 @@ export interface ChallengeInfo {
   /** `none` = no challenge page, `itself` = it cleared on its own, `click` = it cleared after a click, `unsolved`. */
   how: "none" | "itself" | "click" | "unsolved" | "unknown";
   seconds: number;
+  /** What the page showed: a clickable tick box, a self-resolving interstitial, or an image puzzle. */
+  kind?: ChallengeKind;
+  /** The same in plain words, as the sidecar logged it: `waiting for cloudflare to clear itself (no checkbox on the page)`. */
+  note?: string;
+}
+
+/** The plain sentence for each kind of challenge page. Null for an unknown kind: the page said nothing about itself. */
+export function challengeKindNote(kind: ChallengeKind | undefined): string | null {
+  switch (kind) {
+    case "self":
+      return "waiting for cloudflare to clear itself (no checkbox on the page)";
+    case "widget":
+      return "a tick box is on the page";
+    case "image":
+      return "an image puzzle is on the page";
+    default:
+      return null;
+  }
+}
+
+/**
+ * The hint for an interstitial that never clears: a datacenter address that Cloudflare flags cannot be talked past by any
+ * amount of waiting. Said as "likely", never as a cause we did not see.
+ */
+export const CHALLENGE_IP_HINT =
+  "hint: the container's IP address is likely flagged by cloudflare — send the browser through your own proxy with WEB_DL_PROXY, or run the downloader on your home box";
+
+/**
+ * The NopeCHA line for a row: `nopecha: loaded` or `nopecha: not loaded (<why>)`. Null when the browser did not report it,
+ * so a capture that never started says nothing rather than a wrong thing.
+ */
+export function nopechaLine(state: { loaded?: boolean; detail?: string } | null | undefined): string | null {
+  if (!state || typeof state.loaded !== "boolean") return null;
+  if (state.loaded) return "nopecha: loaded";
+  const why = (state.detail ?? "").trim().replace(/^not loaded\s*/i, "").replace(/^\(|\)$/g, "").trim();
+  return `nopecha: not loaded (${why || "the addon is not in the browser"})`;
 }
 
 /** The one-line prefix the admin shows when the browser could not take a screenshot. Never a silent blank. */
@@ -138,6 +180,13 @@ export interface FrameSink {
 export function challengeSentence(info: ChallengeInfo | null | undefined): string {
   if (!info) return "no challenge result yet";
   const took = `${info.seconds.toFixed(1)} s`;
+  // A page the sidecar classified speaks in the words it logged: "waiting for cloudflare to clear itself (no checkbox on
+  // the page)" or "a tick box is on the page". That is what the owner needs to tell the two cases apart.
+  if (info.note) {
+    if (info.how === "unsolved") return `challenge: unsolved after ${took} — ${info.note}`;
+    const done = info.how === "click" ? "clicked it, cleared after" : "cleared after";
+    return `challenge: ${info.note} — ${done} ${took}`;
+  }
   switch (info.how) {
     case "itself":
       return `challenge cleared itself in ${took}`;

@@ -28,6 +28,7 @@ import { startHostDownload } from "./manager";
 import { deleteCalibration, findCalibration, listCalibrations, saveCalibration } from "./calibration";
 import { registerTestAdapter } from "./hosts";
 import { FIXTURE_ID, fixtureAdapter } from "./hosts/fixture";
+import { challengeSentence } from "./types";
 
 export type SelfCheckPath = "headless" | "headed";
 
@@ -366,6 +367,10 @@ interface FixtureHost {
   fileUrl(id?: string): string;
   blockedUrl(id?: string): string;
   sourceUrl(imdb?: string): string;
+  /** The link call whose challenge clears only on a click (a real tick box on the page). */
+  gatedLinkUrl(key?: string): string;
+  /** The link call behind a spinner-only interstitial: no widget, and it clears itself after about 8 s. */
+  selfLinkUrl(key?: string): string;
   close(): Promise<void>;
 }
 
@@ -515,6 +520,67 @@ function realChecks(browserPath: SelfCheckPath, state: RunState): SelfCheckCheck
           throw new Error(`the page was reported as challenge ${capture.challenge}, not unsolved`);
         }
         return `challenge: unsolved after ${seconds} s · budget 30 s · no media request`;
+      },
+    },
+    {
+      id: "self-challenge",
+      name: "Cloudflare interstitial that clears itself",
+      path: browserPath,
+      run: async (signal) => {
+        const h = await host();
+        const url = h.selfLinkUrl("self1");
+        const capture = await capturePage({
+          pageUrl: url,
+          host: "source",
+          json: [url],
+          strategies: ["navigate"],
+          timeoutMs: 40_000,
+          deadlineMs: 40_000,
+          challengeClickMs: 25_000,
+          attempts: 1,
+          settleMs: 800,
+          headless: browserPath === "headless",
+          signal,
+        });
+        const info = capture.challengeInfo;
+        const answer = capture.json[0];
+        if (info?.kind !== "self") throw new Error(`the page was reported as ${info?.kind ?? "no kind"}, not a spinner-only interstitial`);
+        if (!info.note) throw new Error("the capture did not say in words which challenge page it met");
+        if (answer?.status !== 200 || !(answer.body ?? "").trim().startsWith("[")) {
+          throw new Error(`the endpoint answered HTTP ${answer?.status ?? "nothing"}, not the link JSON`);
+        }
+        return `${challengeSentence(info)} · JSON 200 from the endpoint`;
+      },
+    },
+    {
+      id: "click-challenge",
+      name: "Cloudflare challenge with a tick box",
+      path: browserPath,
+      run: async (signal) => {
+        const h = await host();
+        const url = h.gatedLinkUrl("abZBM");
+        const capture = await capturePage({
+          pageUrl: url,
+          host: "source",
+          json: [url],
+          strategies: ["navigate"],
+          timeoutMs: 40_000,
+          deadlineMs: 40_000,
+          challengeClickMs: 25_000,
+          attempts: 1,
+          settleMs: 800,
+          headless: browserPath === "headless",
+          signal,
+        });
+        const info = capture.challengeInfo;
+        const answer = capture.json[0];
+        if (info?.kind !== "widget") throw new Error(`the page was reported as ${info?.kind ?? "no kind"}, not a tick box`);
+        // A source call reports the click in `how`: `click` = the page cleared after the tick box was clicked.
+        if (info?.how !== "click") throw new Error(`no click cleared the tick box: ${challengeSentence(info)}`);
+        if (answer?.status !== 200 || !(answer.body ?? "").trim().startsWith("[")) {
+          throw new Error(`the endpoint answered HTTP ${answer?.status ?? "nothing"} after the click, not the link JSON`);
+        }
+        return `${challengeSentence(info)} · JSON 200 from the endpoint`;
       },
     },
     {

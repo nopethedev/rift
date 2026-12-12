@@ -320,6 +320,82 @@ The same row through the app (seeded admin, fixture host, headed browser under X
 
 ![The container guard on a row: the row fails at once, before any browser starts](images/webdl-box-guard-row.png)
 
+## Two Cloudflare pages: a tick box, and a spinner that clears itself (2026-12-12)
+
+`primesrc.me` answers the source endpoint with two Cloudflare pages that look alike and are not the same. The sidecar now
+names the case in plain words, waits the right amount of time for it, and puts the same words in the row and on
+`/admin/test`.
+
+| What the page shows | What the browser does | What the row says |
+| --- | --- | --- |
+| A tick box: a Turnstile frame, a checkbox, or `role=checkbox` | clicks it, waits for the page to clear, then asks the endpoint again | `challenge: a tick box is on the page — clicked it, cleared after 3.2 s` |
+| Only a spinner: no checkbox, no frame, nothing to click | watches the page in 1 s steps and takes a screenshot every 4 s; never clicks | `challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 41.6 s` |
+
+The case is logged as soon as the challenge page appears (`challenge page: waiting for cloudflare to clear itself (no
+checkbox on the page)` in the run log, and the same line in the row). If a tick box appears later, the case changes and the
+sidecar clicks it then, not before.
+
+- **Budgets.** `WEB_DL_SOURCE_CHALLENGE_MS` (25 s) caps the click path only. `WEB_DL_SOURCE_SELF_CHALLENGE_MS` (90 s, the
+  full clamp) is the wait for a page with no widget: Cloudflare's own interstitial often takes 20–40 s, and a click into a
+  spinner does nothing. A host page keeps its own budget (`WEB_DL_TIMEOUT_MS`).
+- **NopeCHA, said out loud.** The addon loads from `NOPECHA_EXT_PATH` (default `/opt/camoufox-addons/noptcha`) and only
+  with `NOPECHA_KEY` set. The row repeats what the browser reported: `nopecha: loaded`, or
+  `nopecha: not loaded (NOPECHA_KEY is not set)`, `nopecha: not loaded (no manifest.json in /opt/camoufox-addons/noptcha)`,
+  `nopecha: not loaded (the addon is not in the browser)`. A missing addon is never silent again.
+- **When the spinner never goes.** At 90 s, with NopeCHA loaded, the row ends with the challenge, the masked endpoint, the
+  HTTP status, the body snippet and this hint:
+  `hint: the container's IP address is likely flagged by cloudflare — send the browser through your own proxy with WEB_DL_PROXY, or run the downloader on your home box`.
+  It is a hint, not a measured cause: the hint says "likely" because the code cannot see Cloudflare's reason.
+- **Your own click still counts.** A tick-box page in a real row still opens the waiting card, and a click in the live
+  frame is saved for that host as before. A spinner-only page gets no card — there is nothing to click — so it waits out
+  its budget and fails with the hint. A saved click is still applied first on either page.
+
+On `/admin/test`, two checks now prove both cases against the fixture host: **Cloudflare interstitial that clears itself**
+and **Cloudflare challenge with a tick box**. Each names the case and the seconds in its own line. A real run in this box
+(headed browser under Xvfb, all eight checks passed):
+
+```
+ok  Cloudflare interstitial that clears itself:
+    challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 8.1 s · JSON 200 from the endpoint
+ok  Cloudflare challenge with a tick box:
+    challenge: a tick box is on the page — clicked it, cleared after 17.3 s · JSON 200 from the endpoint
+```
+
+```
+http://127.0.0.1:8899/api/l?key=self1     a spinner only, clears itself after 8 s, then the link JSON
+http://127.0.0.1:8899/api/l?gate=1&key=…  a real tick box, clears only on a click, then the link JSON
+```
+
+### The row, on a real job (2026-12-12)
+
+Two rows started from the fixture's source key, with a headed browser. The wait is said before it ends, so the row is
+never silent:
+
+```
+while it waited: challenge: waiting for cloudflare to clear itself (no checkbox on the page)
+
+spinner row:  source endpoint http://127.0.0.1:35943/api/l?key=*** answered a host page ·
+              challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 8.1 s ·
+              nopecha: not loaded (no manifest.json in /opt/camoufox-addons/noptcha) ·
+              challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 1.6 s
+
+tick box row: source endpoint http://127.0.0.1:35943/api/l?key=*** answered a host page ·
+              challenge: a tick box is on the page — clicked it, cleared after 3.2 s ·
+              nopecha: not loaded (no manifest.json in /opt/camoufox-addons/noptcha) ·
+              used saved calibration for 127.0.0.1 ·
+              challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 1.6 s
+```
+
+The line after the source one is the fixture **host page**, which has its own short "Checking your browser" overlay: it is
+a second, real challenge on the same row, not a repeat of the first.
+
+The tests for this: `src/server/webdl/source-self-challenge.live.test.ts` (both rows, opt-in with `WEB_DL_LIVE=1`) and
+`src/server/webdl/selfcheck.live.test.ts` (the whole `/admin/test` run).
+
+One fix the proof found: the automatic click moved the pointer and then let the human movement take it away again, so the
+click landed where the pointer was, not on the tick box. The idle movement now runs **before** the move to the box. A tick
+box that a person could always click is now clicked by the browser too.
+
 ## Small pulls: the base image (2026-12-12)
 
 Every small patch used to pull about 3 GB, because the Camoufox browser sat in the same image layer as the code. The image
@@ -501,7 +577,8 @@ All settings are environment variables. No secrets are committed.
 | `WEB_DL_ENGINE` | `on` | `off` disables host downloads even when Camoufox is installed. |
 | `WEB_DL_SOURCE_URL` | `https://primesrc.me/api/v1` | Source API base for `from-id` lookups. |
 | `WEB_DL_SOURCE_TTL_MS` | `604800000` | How long a resolved server list is kept (7 days). A failure, a challenge page and an empty list are never kept. |
-| `WEB_DL_SOURCE_CHALLENGE_MS` | `25000` | Budget for one whole source link call (`/l`), all browser attempts and all three strategies together, clamped to 5–90 s. When the challenge does not clear, the call fails with `challenge: unsolved after N s` and the first such result stops every later row of that host in the run. |
+| `WEB_DL_SOURCE_CHALLENGE_MS` | `25000` | Click budget for one whole source link call (`/l`), all browser attempts and all three strategies together, clamped to 5–90 s. A page with a tick box is clicked only inside this budget. When the challenge does not clear, the call fails with `challenge: unsolved after N s` and the first such result stops every later row of that host in the run. |
+| `WEB_DL_SOURCE_SELF_CHALLENGE_MS` | `90000` | Wait for a source page that only shows a spinner and has nothing to click, clamped to 5–90 s. The full clamp is the default: Cloudflare's own interstitial often takes 20–40 s. See [Two Cloudflare pages](#two-cloudflare-pages-a-tick-box-and-a-spinner-that-clears-itself-2026-12-12). |
 | `WEB_DL_LINK_TTL_MS` | `300000` | How long a resolved host link is kept (5 minutes). |
 | `WEB_DL_HEADLESS` | `true` | `false` opens a real browser window (1280x800) instead of the headless build. Needs an X display on Linux; without one the run stops with one sentence. |
 | `WEB_DL_HUMANIZE` | `true` | Human-like mouse/scroll before the challenge click. |

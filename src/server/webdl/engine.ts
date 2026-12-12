@@ -70,6 +70,16 @@ export interface CaptureOptions {
   handoffMs?: number;
   /** The handoff changed phase: waiting (with the frame), clicked, cleared, rejected or timeout. */
   onHandoff?: (event: HandoffEvent) => void;
+  /**
+   * How long the click path may spend on a page that shows a tick box (`WEB_DL_SOURCE_CHALLENGE_MS`). 0 = the whole
+   * budget. A self-resolving interstitial is never cut by this: it may use the capture deadline.
+   */
+  challengeClickMs?: number;
+  /**
+   * The page was classified (`waiting for cloudflare to clear itself (no checkbox on the page)`), so a row can say which
+   * Cloudflare page it met while it is still waiting, not only when the call ends.
+   */
+  onChallenge?: (info: { kind: ChallengeInfo["kind"]; note: string }) => void;
 }
 
 /** One step of a handoff: the owner must click, his click went in, it cleared the page, it did not, or time ran out. */
@@ -336,6 +346,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     calibration: opts.calibration ?? null,
     calibrate: opts.calibrate ?? null,
     handoffMs: opts.handoffMs ?? 0,
+    challengeClickMs: opts.challengeClickMs ?? 0,
     humanize: process.env.WEB_DL_HUMANIZE !== "false",
     locale: process.env.WEB_DL_LOCALE || "en-US",
   };
@@ -359,6 +370,10 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
   let challenge: CaptureResult["challenge"] = "unknown";
   let challengeClicked = false;
   let challengeInfo: ChallengeInfo | undefined;
+  // The page's own classification (`self` = a spinner only, `widget` = a tick box): the sidecar sends it with the
+  // challenge events, and a row repeats it in plain words.
+  let challengeKind: ChallengeInfo["kind"] | undefined;
+  let challengeNote: string | undefined;
   let bodyText = "";
   let nopecha: CaptureResult["nopecha"];
   let stage: CaptureStage | null = null;
@@ -453,16 +468,29 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
             break;
           case "challenge": {
             challenge = (ev.state as CaptureResult["challenge"]) ?? "unknown";
+            if (ev.kind) challengeKind = String(ev.kind) as ChallengeInfo["kind"];
+            if (ev.note) challengeNote = String(ev.note);
+            // A row hears the classification at once: its note says which page it is while the wait still runs.
+            if (ev.note && opts.onChallenge) {
+              try {
+                opts.onChallenge({ kind: challengeKind, note: String(ev.note) });
+              } catch {
+                // A row that cannot write its note must never stop the capture.
+              }
+            }
             // The last event of a capture carries the outcome and its duration.
             if (ev.how) {
               challengeInfo = {
                 state: challenge,
                 how: ev.how as ChallengeInfo["how"],
                 seconds: Number(ev.seconds ?? 0),
+                ...(challengeKind ? { kind: challengeKind } : {}),
+                ...(challengeNote ? { note: challengeNote } : {}),
               };
               log.push(`challenge: ${challengeInfo.how} in ${challengeInfo.seconds} s`);
             } else {
-              log.push(`challenge: ${challenge}`);
+              if (challengeNote) log.push(`challenge: ${challengeNote}`);
+              else log.push(`challenge: ${challenge}`);
             }
             break;
           }

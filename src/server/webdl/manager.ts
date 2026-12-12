@@ -27,7 +27,7 @@ import { killedBySignal, startCaptureSession, type CaptureOptions, type CaptureS
 import { maskSourceUrl } from "./mask";
 import { clickHandoff, handoffSeconds, openHandoff, type HandoffHandle } from "./handoff";
 import { findCalibration, saveCalibration } from "./calibration";
-import { challengeSentence } from "./types";
+import { challengeSentence, nopechaLine } from "./types";
 import { adapterForSourceName, mapSourceServers, type SourceServerView } from "./hosts";
 import { downloadFile } from "./transfer";
 import { JobQueue, browserConcurrencyFrom, maxJobsFrom, planSweep } from "./queue";
@@ -188,6 +188,8 @@ export interface RowSourceLive {
   onFrame: (frame: { data: string; url: string }) => void;
   onFrameError?: (reason: string) => void;
   handoffMs: number;
+  /** The page was classified: the row says which Cloudflare page it met while it still waits. */
+  onChallenge?: (info: { note: string }) => void;
 }
 
 export async function linkFromSourceRow(key: string, live: RowSourceLive): Promise<SourceLink> {
@@ -201,6 +203,7 @@ export async function linkFromSourceRow(key: string, live: RowSourceLive): Promi
   return primesrcProvider.link(key, {
     handoffMs: live.handoffMs,
     onHandoff: live.onHandoff,
+    onChallenge: live.onChallenge,
     frames: { onFrame: live.onFrame, onFrameError: live.onFrameError },
     session: live.session,
   });
@@ -699,6 +702,9 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
         const shared = {
           handoffMs: handoffSeconds() * 1000,
           onHandoff,
+          // The classification goes into the row at once: "challenge: waiting for cloudflare to clear itself (no
+          // checkbox on the page)" while it waits, instead of one silent minute.
+          onChallenge: (info: { note: string }) => void note(`challenge: ${info.note}`),
           session: (options: CaptureOptions) => (ctx.live = startCaptureSession(options)),
         };
         const r = input.source
@@ -711,7 +717,16 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
               // The row says which URL it really asked, with the key masked: no need to open a browser to find out.
               const endpoint = maskSourceUrl(primesrcLinkUrl(input.source!.key));
               if (link.calibrationUsed) calibrationNote = `used saved calibration for ${pageHost(primesrcLinkUrl(input.source!.key))}`;
-              sourceNote = `source endpoint ${endpoint} answered a host page`;
+              // The row says which Cloudflare page the source showed, in plain words (`waiting for cloudflare to clear
+              // itself (no checkbox on the page)`), and whether NopeCHA was in the browser: a missing addon used to be
+              // silent. The endpoint stays on the line, with the key masked.
+              const challengeLine =
+                link.challenge && link.challenge.how !== "none" ? challengeSentence(link.challenge) : null;
+              // Every source row names the addon: a missing one is the first thing to check when a challenge stalls.
+              const addonLine = nopechaLine(link.nopecha);
+              sourceNote =
+                joinNotes([`source endpoint ${endpoint} answered a host page`, challengeLine, addonLine]) ??
+                `source endpoint ${endpoint} answered a host page`;
               await note(joinNotes([sourceNote, calibrationNote, handoffNote]) ?? sourceNote);
               const res = await resolveHostUrl(link.link, {
                 allowLocalHosts: input.allowLocalHosts,

@@ -3,7 +3,8 @@
  * fallback, the challenge that never clears, and the cookies the answer carries.
  */
 import { describe, expect, it, vi } from "vitest";
-import { fetchJsonFromPage, sourceChallengeBudgetMs, type SessionDeps } from "./session";
+import { fetchJsonFromPage, sourceCaptureBudgetMs, sourceChallengeBudgetMs, sourceSelfChallengeMs, type SessionDeps } from "./session";
+import { challengeSentence, nopechaLine } from "../types";
 import { primesrcProvider } from "./primesrc";
 import type { CaptureResult } from "../engine";
 
@@ -57,7 +58,7 @@ describe("fetchJsonFromPage", () => {
       }),
     ).rejects.toThrow(
       // The cause first, then the endpoint (key masked), the status, the content type and the body.
-      /^challenge: unsolved after 90\.0 s — cloudflare challenge on the source endpoint — click to clear \(the checkbox was clicked once and the page did not move on\) · https:\/\/primesrc\.me\/api\/v1\/l\?key=\*\*\* · HTTP 200 · text\/html · Just a moment\.\.\.$/,
+      /^challenge: unsolved after 90\.0 s — cloudflare challenge on the source endpoint — a tick box was clicked and the page did not move on · https:\/\/primesrc\.me\/api\/v1\/l\?key=\*\*\* · HTTP 200 · text\/html · Just a moment\.\.\.$/,
     );
   });
 
@@ -72,16 +73,62 @@ describe("fetchJsonFromPage", () => {
           challengeInfo: { state: "unsolved", how: "unsolved", seconds: 11.4 },
         }),
       }),
-    ).rejects.toThrow(/^challenge: unsolved after 11\.4 s — cloudflare challenge on the source endpoint — click to clear/);
+    ).rejects.toThrow(
+      /^challenge: unsolved after 11\.4 s — cloudflare challenge on the source endpoint — no tick box was on the page · https:\/\/primesrc\.me\/api\/v1\/l\?key=\*\*\* · HTTP 0 · text\/html · \(empty body\) · hint: the container's IP address is likely flagged by cloudflare/,
+    );
   });
 
-  it("names that no checkbox could be clicked", async () => {
+  it("names a spinner-only page, then says what the owner can change", async () => {
     await expect(
       fetchJsonFromPage("https://primesrc.me/api/v1/l?key=abc", {
         timeoutMs: 30_000,
-        capture: capture({ bodyText: "", challenge: "unsolved", challengeClicked: false }),
+        capture: capture({
+          bodyText: "",
+          challenge: "unsolved",
+          challengeClicked: false,
+          challengeInfo: {
+            state: "unsolved",
+            how: "unsolved",
+            seconds: 30.0,
+            kind: "self",
+            note: "waiting for cloudflare to clear itself (no checkbox on the page)",
+          },
+        }),
       }),
-    ).rejects.toThrow(/no checkbox could be clicked/);
+    ).rejects.toThrow(
+      /— cloudflare challenge on the source endpoint — waiting for cloudflare to clear itself \(no checkbox on the page\) · https:\/\/primesrc\.me\/api\/v1\/l\?key=\*\*\* · HTTP 0 · text\/html · \(empty body\) · hint: the container's IP address is likely flagged by cloudflare — send the browser through your own proxy with WEB_DL_PROXY, or run the downloader on your home box$/,
+    );
+  });
+});
+
+describe("the challenge sentence a row shows", () => {
+  it("says which page it was, in plain words, with the seconds", () => {
+    expect(
+      challengeSentence({
+        state: "solved",
+        how: "itself",
+        seconds: 8.4,
+        kind: "self",
+        note: "waiting for cloudflare to clear itself (no checkbox on the page)",
+      }),
+    ).toBe("challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 8.4 s");
+    expect(
+      challengeSentence({ state: "solved", how: "click", seconds: 3.2, kind: "widget", note: "a tick box is on the page" }),
+    ).toBe("challenge: a tick box is on the page — clicked it, cleared after 3.2 s");
+    expect(
+      challengeSentence({ state: "unsolved", how: "unsolved", seconds: 90.0, kind: "self", note: "waiting for cloudflare to clear itself (no checkbox on the page)" }),
+    ).toBe("challenge: unsolved after 90.0 s — waiting for cloudflare to clear itself (no checkbox on the page)");
+    // A capture from before the classification keeps its old sentence.
+    expect(challengeSentence({ state: "solved", how: "itself", seconds: 3.2 })).toBe("challenge cleared itself in 3.2 s");
+  });
+
+  it("says whether NopeCHA is in the browser, in plain words", () => {
+    expect(nopechaLine({ loaded: true })).toBe("nopecha: loaded");
+    expect(nopechaLine({ loaded: false, detail: "NOPECHA_KEY is not set" })).toBe("nopecha: not loaded (NOPECHA_KEY is not set)");
+    expect(nopechaLine({ loaded: false, detail: "not loaded (no manifest.json in /opt/camoufox-addons/noptcha)" })).toBe(
+      "nopecha: not loaded (no manifest.json in /opt/camoufox-addons/noptcha)",
+    );
+    expect(nopechaLine(null)).toBeNull();
   });
 });
 
@@ -96,15 +143,20 @@ describe("the source challenge budget", () => {
     expect(sourceChallengeBudgetMs("600000")).toBe(90_000);
   });
 
-  it("hands the budget to the browser, so a blocked link fails in that time", async () => {
+  it("gives the self-resolving case the full 90 s, and the click path its own budget", async () => {
+    expect(sourceSelfChallengeMs()).toBe(90_000);
+    expect(sourceSelfChallengeMs("2000")).toBe(5_000);
+    expect(sourceSelfChallengeMs("600000")).toBe(90_000);
+    expect(sourceCaptureBudgetMs()).toBe(90_000);
     const capture = vi.fn(
       async (_opts: Parameters<SessionDeps["capture"]>[0]) =>
         pageOf({ bodyText: "Just a moment...", challenge: "unsolved", challengeClicked: false, cookies: "" }),
     ) as unknown as SessionDeps["capture"];
     await expect(fetchJsonFromPage("https://primesrc.me/api/v1/l?key=abc", { capture })).rejects.toThrow(
-      /^challenge: unsolved after 25\.0 s — cloudflare challenge on the source endpoint/,
+      /^challenge: unsolved after 90\.0 s — cloudflare challenge on the source endpoint/,
     );
-    expect(capture).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 25_000 }));
+    // One budget for the whole call (a spinner may take all of it), and the click path told apart from it.
+    expect(capture).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 90_000, challengeClickMs: 25_000 }));
   });
 });
 

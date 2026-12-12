@@ -84,7 +84,15 @@ CHALLENGE_SELECTORS = [
     "input[name='cf-turnstile-response']",
     "[class*='ddos-guard' i]",
 ]
-CHALLENGE_TEXT = ["verify you are human", "checking your browser", "just a moment", "attention required", "ddos-guard"]
+CHALLENGE_TEXT = [
+    "verify you are human",
+    "checking your browser",
+    "just a moment",
+    "attention required",
+    "ddos-guard",
+    # The interstitial Cloudflare shows when it only checks the connection: a spinner and these words, no tick box.
+    "performing security verification",
+]
 TURNSTILE_FRAME = "iframe[src*='challenges.cloudflare.com']"
 MAX_HTML = 1_500_000
 MAX_BODY = 300_000
@@ -96,6 +104,27 @@ SELF_CLEAR_WAIT_S = 8.0
 CLICK_SETTLE_S = 6.0
 # A configured NopeCHA needs time to answer an image grid before the attempt is called a loss.
 NOPECHA_WAIT_S = 20.0
+# Everything a person can really click on a challenge page: a tick box, a Turnstile/hCaptcha frame, or the box
+# Cloudflare's own challenge page mounts. A page with none of these only shows a spinner and clears itself.
+CHALLENGE_WIDGET_SELECTORS = (
+    "iframe[src*='challenges.cloudflare.com']",
+    "iframe[src*='hcaptcha.com']",
+    "iframe[title*='challenge' i]",
+    "[id^='cf-chl-widget-']",
+    "input[name='cf-turnstile-response']",
+    "input[type='checkbox']",
+    "[role='checkbox']",
+    ".h-captcha",
+)
+# The plain words a row and /admin/test show for each case. The owner must be able to tell the two Cloudflare pages apart
+# without reading a container log.
+CHALLENGE_SELF_NOTE = "waiting for cloudflare to clear itself (no checkbox on the page)"
+CHALLENGE_WIDGET_NOTE = "a tick box is on the page"
+CHALLENGE_IMAGE_NOTE = "an image puzzle is on the page"
+# A self-resolving interstitial is watched in 1 s steps and photographed this often for the live panel.
+SELF_CHALLENGE_SHOT_S = 4.0
+# The click path's budget when the job names none (`WEB_DL_SOURCE_CHALLENGE_MS` on the Node side).
+CHALLENGE_CLICK_MS_DEFAULT = 25_000
 # Live frames for the admin test mode: about two screenshots a second, in memory only. A frame is a JPEG taken by the
 # browser itself, about 1280 px wide, after the page painted.
 FRAME_MAX_WIDTH = 1280
@@ -361,7 +390,14 @@ async def setup_nopecha(context) -> dict:
     key = (os.environ.get("NOPECHA_KEY") or "").strip()
     result = {"loaded": loaded, "keySet": "skipped", "detail": ""}
     if not loaded:
-        result["detail"] = "the addon is not in the browser"
+        # Name the folder: a missing addon folder is the most common reason an image challenge stays unsolved, and the
+        # row repeats this line in plain words instead of failing without a word.
+        folder = nopecha_path()
+        result["detail"] = (
+            f"no manifest.json in {folder}"
+            if not os.path.isfile(os.path.join(folder, "manifest.json"))
+            else "the addon is not in the browser"
+        )
     elif not key:
         result["detail"] = "NOPECHA_KEY is not set"
     elif _NOPECHA_DONE:
@@ -495,6 +531,34 @@ async def move_to(page, x: float, y: float, rng: random.Random) -> None:
     await asyncio.sleep(rng.uniform(0.1, 0.3))
 
 
+def challenge_note(kind: str) -> str:
+    """The plain sentence for one kind of challenge page: a tick box, a spinner only, or an image puzzle."""
+    if kind == "widget":
+        return CHALLENGE_WIDGET_NOTE
+    if kind == "image":
+        return CHALLENGE_IMAGE_NOTE
+    return CHALLENGE_SELF_NOTE
+
+
+async def challenge_kind(page) -> str:
+    """What this challenge page really is: `widget` (something to click), `image` (a puzzle) or `self` (spinner only).
+
+    This is the difference between a page a person can pass and a page that only resolves itself. A click into a spinner
+    does nothing, so the two must never be handled the same way.
+    """
+    vendor = await captcha_vendor(page)
+    if vendor in ("hCaptcha", "reCAPTCHA"):
+        return "image"
+    for selector in CHALLENGE_WIDGET_SELECTORS:
+        try:
+            locator = page.locator(selector)
+            if await locator.count() > 0 and await locator.first.is_visible():
+                return "widget"
+        except Exception:  # noqa: BLE001 - a page mid-navigation has no DOM yet
+            continue
+    return "self"
+
+
 async def click_challenge(page, rng: random.Random) -> tuple[bool, str]:
     """Wait for the turnstile, click it like a person. Returns (clicked, reason for the log)."""
     # The challenge frame often appears a few seconds after the page: poll instead of clicking into the void.
@@ -530,8 +594,9 @@ async def click_challenge(page, rng: random.Random) -> tuple[bool, str]:
         if await widget.count() > 0 and await widget.is_visible():
             bounds = await widget.bounding_box()
             if bounds and bounds["width"] > 60:
-                await move_to(page, bounds["x"] + 30, bounds["y"] + bounds["height"] / 2, rng)
+                # The idle movement goes FIRST: it moves the pointer, so a click after it would land elsewhere.
                 await human_idle(page, rng)
+                await move_to(page, bounds["x"] + 30, bounds["y"] + bounds["height"] / 2, rng)
                 await page.mouse.down()
                 await asyncio.sleep(rng.uniform(0.07, 0.18))
                 await page.mouse.up()
@@ -546,8 +611,8 @@ async def click_challenge(page, rng: random.Random) -> tuple[bool, str]:
             if await box.count() > 0 and await box.is_visible():
                 bounds = await box.bounding_box()
                 if bounds:
-                    await move_to(page, bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2, rng)
                     await human_idle(page, rng)
+                    await move_to(page, bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2, rng)
                     await page.mouse.down()
                     await asyncio.sleep(rng.uniform(0.06, 0.16))
                     await page.mouse.up()
@@ -559,8 +624,8 @@ async def click_challenge(page, rng: random.Random) -> tuple[bool, str]:
         if await label.count() > 0 and await label.is_visible():
             bounds = await label.bounding_box()
             if bounds:
-                await move_to(page, bounds["x"] - 26, bounds["y"] + bounds["height"] / 2, rng)
                 await human_idle(page, rng)
+                await move_to(page, bounds["x"] - 26, bounds["y"] + bounds["height"] / 2, rng)
                 await page.mouse.down()
                 await asyncio.sleep(rng.uniform(0.06, 0.16))
                 await page.mouse.up()
@@ -574,6 +639,7 @@ async def click_challenge(page, rng: random.Random) -> tuple[bool, str]:
         if await stage.count() > 0:
             bounds = await stage.bounding_box()
             if bounds:
+                await human_idle(page, rng)
                 await move_to(page, bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2, rng)
                 await page.mouse.down()
                 await asyncio.sleep(rng.uniform(0.05, 0.14))
@@ -599,21 +665,32 @@ async def click_texts(page, labels: list[str]) -> None:
             continue
 
 
-async def solve_challenge(page, rng: random.Random, deadline: float) -> tuple[str, str, str, float]:
-    """Let the challenge run, then click the checkbox when one is shown.
+async def solve_challenge(
+    page, rng: random.Random, deadline: float, click_ms: float | None = None
+) -> tuple[str, str, str, float]:
+    """Let the challenge run, then click the tick box when the page really shows one.
 
     Returns (state, last reason, how it ended, how many seconds it took). `how` is one of `none` (no challenge page),
     `itself` (the challenge cleared without a click), `click` (it cleared after a click) or `unsolved`. The admin test
     page shows that sentence, so a person can tell what happened without reading the container log.
 
-    A Cloudflare managed challenge passes once its own JavaScript has run; a click before that does nothing. So the first
-    step is the one a person takes: wait and see. Only then is the Turnstile clicked, and after a click the page is given
-    time to clear instead of being abandoned.
+    Two Cloudflare pages look alike and are not the same: a managed challenge with a tick box, and an interstitial that
+    shows only a spinner and resolves itself. The page is classified first and the case is logged in plain words. The
+    self-resolving case is never clicked blind: the page is watched (and photographed every few seconds) until a widget
+    really appears or the budget ends. `click_ms` caps the click path only; `None` means the whole `deadline`, which is
+    what a host page gets. A self-resolving interstitial may always use the whole deadline.
     """
     started = time.monotonic()
     state = "none"
     clicked = False
     reason = ""
+    kind = "self"
+    note = ""
+    if click_ms is None:
+        click_end = deadline
+    else:
+        budget = click_ms if click_ms > 0 else CHALLENGE_CLICK_MS_DEFAULT
+        click_end = min(deadline, started + max(5.0, budget / 1000.0))
 
     def seconds() -> float:
         return round(time.monotonic() - started, 1)
@@ -621,19 +698,18 @@ async def solve_challenge(page, rng: random.Random, deadline: float) -> tuple[st
     def finish(how: str) -> tuple[str, str, str, float]:
         took = seconds()
         log(f"challenge {how} in {took} s" + (f" ({reason})" if reason and how != "none" else ""))
-        emit({"type": "challenge", "state": state, "how": how, "seconds": took})
+        emit({"type": "challenge", "state": state, "how": how, "seconds": took, "kind": kind, "note": note})
         return state, reason, how, took
 
     if not await challenge_present(page):
         return finish("none")
 
-    # 1. The page gets the time a person gives it: the challenge script has to run before a checkbox even appears.
-    settle_s = min(SELF_CLEAR_WAIT_S, max(0.0, deadline - time.monotonic()))
-    if await wait_challenge_cleared(page, settle_s):
-        state = "solved"
-        reason = "no click was needed"
-        return finish("itself")
-    log(f"challenge still present after {int(settle_s)} s: clicking the checkbox")
+    # 1. Which page is this? A tick box a person can click, or an interstitial that only shows a spinner.
+    kind = await challenge_kind(page)
+    note = challenge_note(kind)
+    reason = note
+    log(f"challenge page: {note}")
+    emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": seconds()})
 
     # A saved calibration for this host goes first: the owner already proved where the tick box is.
     saved = JOB.get("calibration") or {}
@@ -657,45 +733,77 @@ async def solve_challenge(page, rng: random.Random, deadline: float) -> tuple[st
             reason = "the admin clicked the tick box"
             return finish("click")
 
-    # 2. Click the checkbox-style challenge, and let every click play out before the next one.
+    # 2. Watch the page. A tick box is clicked, once it is really there and with its own budget; a spinner-only page is
+    #    never clicked into the void, it is watched up to the whole deadline with a picture every few seconds.
+    last_shot = 0.0
     while time.monotonic() < deadline:
         if not await challenge_present(page):
-            state = "solved" if clicked else "none"
-            if clicked:
-                log(f"challenge passed ({reason})")
+            state = "solved"
+            log(f"challenge passed ({reason or 'no click was needed'})")
             break
         state = "unsolved"
-        emit({"type": "challenge", "state": state})
-        vendor = await captcha_vendor(page)
-        if vendor in ("hCaptcha", "reCAPTCHA"):
+        kind_now = await challenge_kind(page)
+        if kind_now != kind:
+            # The page changed kind (a tick box appeared, or went away again): say it, in plain words.
+            kind = kind_now
+            note = challenge_note(kind)
+            reason = note
+            log(f"challenge page: {note}")
+            emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": seconds()})
+
+        if kind == "image":
+            # An image grid needs NopeCHA or a person: say it once, then stop clicking into the void.
+            vendor = await captcha_vendor(page)
             if nopecha_configured() and _NOPECHA_LOADED:
-                # The addon is in the browser and has a key: give it the time to solve the image grid.
                 budget = int(max(0.0, min(NOPECHA_WAIT_S, deadline - time.monotonic())))
-                reason = f"{vendor} image challenge: waiting {budget} s for NopeCHA to solve it"
+                reason = f"{vendor or 'image'} challenge: waiting {budget} s for NopeCHA to solve it"
                 log(reason)
                 if await wait_challenge_cleared(page, min(NOPECHA_WAIT_S, max(0.0, deadline - time.monotonic()))):
                     state = "solved"
                     log("challenge cleared while NopeCHA was working")
                     break
-                continue
-            # An image selection needs a human or a paid solver. Say it once, then stop clicking into the void.
-            reason = f"{vendor} image challenge: it cannot be solved headless (use a solved cookie or a proxy)"
+                if time.monotonic() < deadline:
+                    continue
+                break
+            reason = (
+                f"{vendor or 'image'} challenge: it needs NopeCHA or your click "
+                f"(NOPECHA_KEY is {'set' if nopecha_configured() else 'not set'}, the addon is "
+                f"{'in the browser' if _NOPECHA_LOADED else 'not in the browser'})"
+            )
             log(reason)
-            await asyncio.sleep(2.0)
             break
-        clicked_now, reason = await click_challenge(page, rng)
-        clicked = clicked or clicked_now
-        log(f"challenge present ({vendor or 'unknown vendor'}); {reason}")
-        if clicked_now and await wait_challenge_cleared(page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))):
-            state = "solved"
-            log("challenge cleared after the click")
-            break
-        await asyncio.sleep(rng.uniform(2.5, 4.5))
+
+        if kind == "widget":
+            now = time.monotonic()
+            if now >= click_end:
+                reason = f"a tick box was on the page for {int(now - started)} s and no click cleared it"
+                log(reason)
+                break
+            vendor = await captcha_vendor(page)
+            clicked_now, why = await click_challenge(page, rng)
+            clicked = clicked or clicked_now
+            reason = why
+            log(f"challenge present ({vendor or 'unknown vendor'}); {why}")
+            if clicked_now and await wait_challenge_cleared(page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))):
+                state = "solved"
+                log("challenge cleared after the click")
+                break
+            await asyncio.sleep(rng.uniform(1.0, 2.0))
+            continue
+
+        # No widget: this page only resolves itself. Keep the panel fresh and keep watching; do not click.
+        if JOB.get("frames") and time.monotonic() - last_shot >= SELF_CHALLENGE_SHOT_S:
+            last_shot = time.monotonic()
+            await emit_frame(page, "challenge")
+        await asyncio.sleep(1.0)
 
     if state == "unsolved" and not await challenge_present(page):
         state = "solved"
         log("challenge page disappeared after the last click")
-    return finish("click" if state == "solved" and clicked else ("none" if state == "none" else "unsolved"))
+    # `itself` is the self-resolving case: the page cleared without any click, so the row says that and not "unsolved".
+    if state == "solved":
+        return finish("click" if clicked else "itself")
+    return finish("none" if state == "none" else "unsolved")
 
 
 def _viewport(page) -> tuple[float, float]:
@@ -1100,7 +1208,8 @@ async def watch_page(
     if saved_point.get("purpose") in ("challenge", "extract") and await apply_point(page, saved_point):
         signal, waited = await wait_for_content(page, min(10.0, content_budget))
         if signal:
-            emit({"type": "calibration", "used": "challenge", "url": page.url})
+            # The purpose the owner saved it for, not a guess: a row and the self check both read this.
+            emit({"type": "calibration", "used": saved_point.get("purpose"), "url": page.url})
             log(f"the saved click opened the page after {waited} s: no automatic attempt, no hand-off")
     if not signal:
         signal, waited = await wait_for_content(page, content_budget)
@@ -1276,23 +1385,42 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
         return {"url": target, "status": status, "body": text[:MAX_BODY], "type": content_type}
 
     if await challenge_present(page):
+        # Which Cloudflare page is this? A tick box can be clicked; a spinner-only interstitial can only clear itself.
+        kind = await challenge_kind(page)
+        note = challenge_note(kind)
+        log(f"{short}: challenge page — {note}")
+        emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": 0})
+        click_ms = int(JOB.get("challengeClickMs") or CHALLENGE_CLICK_MS_DEFAULT)
+        challenge_started = time.monotonic()
         # A managed challenge often passes by itself once its JavaScript has run: wait before clicking anything.
-        if await wait_challenge_cleared(page, min(12.0, max(3.0, deadline - time.monotonic()))):
+        if await wait_challenge_cleared(page, min(SELF_CLEAR_WAIT_S, max(0.0, deadline - time.monotonic()))):
             log(f"{short}: the challenge cleared itself; asking the endpoint again")
+            # The row and /admin/test get the case and the seconds, even when no click was ever needed.
+            emit(
+                {
+                    "type": "challenge",
+                    "state": "solved",
+                    "how": "itself",
+                    "seconds": round(time.monotonic() - challenge_started, 1),
+                    "kind": kind,
+                    "note": note,
+                }
+            )
         else:
             state, reason = "unsolved", ""
             # The owner already proved where the tick box is: his saved click goes first, and this job never waits.
             if JOB.get("calibration"):
-                state, reason, _how, _secs = await solve_challenge(page, rng, deadline)
+                state, reason, _how, _secs = await solve_challenge(page, rng, deadline, click_ms)
                 log(f"{short}: challenge {state} with the saved click ({reason or 'no click needed'})")
-            # A real job with no click on file: the owner gets the waiting card, and his click goes into THIS page.
-            if state == "unsolved" and JOB.get("handoffMs") and not JOB.get("calibrate"):
+            # A real job with a tick box: the owner gets the waiting card, and his click goes into THIS page. A page that
+            # only shows a spinner gets no card — there is nothing to click — so the wait runs to the whole budget.
+            if state == "unsolved" and kind == "widget" and JOB.get("handoffMs") and not JOB.get("calibrate"):
                 log(f"{short} answered with a challenge (HTTP {status}): asking the owner for one click")
                 await handoff(page, [], rng, "unsolved")
                 state = "solved" if not await challenge_present(page) else "unsolved"
             if state == "unsolved":
                 log(f"{short} answered with a challenge (HTTP {status}); clicking it and asking again")
-                state, reason, _how, _secs = await solve_challenge(page, rng, deadline)
+                state, reason, _how, _secs = await solve_challenge(page, rng, deadline, click_ms)
                 log(f"{short}: challenge {state} ({reason or 'no click needed'})")
         # The endpoint is asked again, never the root the challenge bounced us to.
         if page.url.rstrip("/") != target.rstrip("/"):
@@ -1366,7 +1494,9 @@ async def run_api_main(
         if left <= 1.0:
             log("api attempts stopped: the challenge budget ran out")
             break
-        budget_s = max(4.0, min(15.0, left / (attempts - n + 1)))
+        # The attempts split what is left of the whole budget: one attempt on a spinner-only interstitial may use all of
+        # it (up to the 90 s clamp on the Node side), three attempts get a third each.
+        budget_s = max(6.0, left / (attempts - n + 1))
         log(f"api attempt {n}/{attempts} ({int(budget_s)} s, fresh context)")
         try:
             async with AsyncCamoufox(**launch) as browser:

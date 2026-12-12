@@ -89,7 +89,13 @@ export const primesrcProvider: SourceProvider = {
     const fetchJson =
       opts.fetchJson ??
       ((url: string) =>
-        fetchSourceJson(url, { frames: opts.frames, handoffMs: opts.handoffMs, onHandoff: opts.onHandoff, session: opts.session }));
+        fetchSourceJson(url, {
+          frames: opts.frames,
+          handoffMs: opts.handoffMs,
+          onHandoff: opts.onHandoff,
+          onChallenge: opts.onChallenge,
+          session: opts.session,
+        }));
     const url = primesrcSearchUrl(query);
     const base = sourceBaseUrl();
     return cachedLookup<SourceServer[]>({
@@ -134,6 +140,7 @@ export const primesrcProvider: SourceProvider = {
       clearance?: boolean;
       calibrationUsed?: boolean;
       challenge?: import("../types").ChallengeInfo;
+      nopecha?: { loaded: boolean; keySet?: string; detail?: string };
     } = opts.page
       ? await opts.page(url)
       : opts.fetchJson
@@ -142,6 +149,7 @@ export const primesrcProvider: SourceProvider = {
             frames: opts.frames,
             handoffMs: opts.handoffMs,
             onHandoff: opts.onHandoff,
+            onChallenge: opts.onChallenge,
             // The row's own live browser: a stalled source call pauses in the session the owner's click goes back into.
             session: opts.session,
           });
@@ -159,6 +167,7 @@ export const primesrcProvider: SourceProvider = {
       clearance: res.clearance,
       calibrationUsed: res.calibrationUsed,
       challenge: res.challenge,
+      nopecha: res.nopecha,
     } satisfies SourceLink;
   },
 };

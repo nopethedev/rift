@@ -93,7 +93,7 @@ describe("what a failed source call says", () => {
       cache: false,
       savedClick: async () => null,
     }).catch((e: unknown) => e)) as Error;
-    expect(error.message).toContain("cloudflare challenge on the source endpoint — click to clear");
+    expect(error.message).toContain("cloudflare challenge on the source endpoint — no tick box was on the page");
     expect(error.message).toContain("https://primesrc.test/api/v1/l?key=***");
     // The key itself never reaches a row, a log or a screenshot.
     expect(error.message).not.toContain("_ot5l");
@@ -101,6 +101,71 @@ describe("what a failed source call says", () => {
     expect(error.message).toContain("text/html");
     expect(error.message).toContain("<title>Just a moment...</title>");
     expect(error.message).not.toContain("not JSON");
+  });
+
+  it("names a spinner-only interstitial in plain words, with the proxy hint", async () => {
+    const selfRoot = result({
+      finalUrl: "https://primesrc.test/",
+      title: "Just a moment...",
+      html: CHALLENGE_HTML,
+      bodyText: "Performing security verification",
+      challenge: "unsolved",
+      challengeInfo: {
+        state: "unsolved",
+        how: "unsolved",
+        seconds: 90.0,
+        kind: "self",
+        note: "waiting for cloudflare to clear itself (no checkbox on the page)",
+      },
+      cookies: "",
+      nopecha: { loaded: true, keySet: "yes" },
+      json: [{ url: URL_L, status: 403, body: CHALLENGE_HTML, contentType: "text/html" }],
+    });
+    const error = (await fetchJsonFromPage(URL_L, {
+      capture: async () => selfRoot,
+      cache: false,
+      savedClick: async () => null,
+    }).catch((e: unknown) => e)) as Error;
+    // The page's own words, then the facts, then the one thing the owner can change. A hint, never a claimed cause.
+    expect(error.message).toContain(
+      "cloudflare challenge on the source endpoint — waiting for cloudflare to clear itself (no checkbox on the page)",
+    );
+    expect(error.message).toContain("challenge: unsolved after 90.0 s");
+    expect(error.message).toContain("https://primesrc.test/api/v1/l?key=***");
+    expect(error.message).toContain(
+      "hint: the container's IP address is likely flagged by cloudflare — send the browser through your own proxy with WEB_DL_PROXY, or run the downloader on your home box",
+    );
+    // A loaded NopeCHA is not blamed for the wait.
+    expect(error.message).not.toContain("nopecha:");
+    expect(error.message).not.toContain("_ot5l");
+    expect(error.message).not.toContain("not JSON");
+  });
+
+  it("says when the NopeCHA addon is missing, next to the hint", async () => {
+    const noAddon = result({
+      finalUrl: "https://primesrc.test/",
+      title: "Just a moment...",
+      html: CHALLENGE_HTML,
+      challenge: "unsolved",
+      challengeInfo: {
+        state: "unsolved",
+        how: "unsolved",
+        seconds: 25.0,
+        kind: "widget",
+        note: "a tick box is on the page",
+      },
+      nopecha: { loaded: false, keySet: "skipped", detail: "NOPECHA_KEY is not set" },
+      json: [{ url: URL_L, status: 403, body: CHALLENGE_HTML, contentType: "text/html" }],
+    });
+    const error = (await fetchJsonFromPage(URL_L, {
+      capture: async () => noAddon,
+      cache: false,
+      savedClick: async () => null,
+    }).catch((e: unknown) => e)) as Error;
+    expect(error.message).toContain("cloudflare challenge on the source endpoint — a tick box is on the page");
+    expect(error.message).toContain("nopecha: not loaded (NOPECHA_KEY is not set)");
+    // A tick box could be clicked by hand, so the address hint is not added here.
+    expect(error.message).not.toContain("likely flagged by cloudflare");
   });
 
   it("ends the row error with the facts the owner can report, then Calibrations", async () => {
