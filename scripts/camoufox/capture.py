@@ -770,11 +770,14 @@ async def handoff(page, requests: list[dict], rng: random.Random, state: str) ->
                   "reason": "the point is outside the frame", "secondsLeft": left()})
             continue
         emit({"type": "handoff", "phase": "clicked", "url": safe_url(page), "purpose": purpose, "secondsLeft": left()})
-        # Give the page its time: the challenge script runs, then the player asks for the file.
+        # Give the page its time: the challenge script runs, then the player asks for the file. A source call has no
+        # player: there the click is done when the challenge page is gone and the JSON is in the document.
         attempt_end = min(end, time.monotonic() + 12.0)
         while time.monotonic() < attempt_end and not requests:
+            if purpose == "challenge" and not await challenge_present(page):
+                break
             await asyncio.sleep(0.5)
-        if requests:
+        if requests or (purpose == "challenge" and not await challenge_present(page)):
             state = "solved"
             took = round(time.monotonic() - began, 1)
             emit({"type": "handoff", "phase": "cleared", "url": safe_url(page), "purpose": purpose,
@@ -1242,11 +1245,29 @@ async def fetch_json_in_page(page, url: str, rng: random.Random, deadline: float
                     if attempt == 1:
                         continue
                 else:
-                    log(f"{short} answered with a challenge (HTTP {status}); clicking it and retrying")
-                    state, reason, _how, _secs = await solve_challenge(page, rng, deadline)
-                    log(f"{short}: challenge {state} ({reason or 'no click needed'})")
-                    if attempt == 1 and state != "unsolved":
-                        continue
+                    state, reason = "unsolved", ""
+                    # The owner already proved where the tick box is: his saved click goes first, and this job never waits.
+                    if JOB.get("calibration"):
+                        state, reason, _how, _secs = await solve_challenge(page, rng, deadline)
+                        log(f"{short}: challenge {state} with the saved click ({reason or 'no click needed'})")
+                        if attempt == 1 and state != "unsolved":
+                            continue
+                    log(f"{short}: saved click for this page: {'yes' if JOB.get('calibration') else 'no'}")
+                    # A real job with no click on file: the owner gets the waiting card, and his click goes into THIS page.
+                    if state == "unsolved" and JOB.get("handoffMs") and not JOB.get("calibrate"):
+                        log(f"{short} answered with a challenge (HTTP {status}): asking the owner for one click")
+                        await handoff(page, [], rng, "unsolved")
+                        if not await challenge_present(page):
+                            state = "solved"
+                        # The click cleared it: that page has the JSON now. One more pass reads it.
+                        if attempt == 1 and state == "solved":
+                            continue
+                    if state == "unsolved":
+                        log(f"{short} answered with a challenge (HTTP {status}); clicking it and retrying")
+                        state, reason, _how, _secs = await solve_challenge(page, rng, deadline)
+                        log(f"{short}: challenge {state} ({reason or 'no click needed'})")
+                        if attempt == 1 and state != "unsolved":
+                            continue
             log(f"navigation to {short} gave HTTP {status} ({content_type or 'no type'}); trying fetch")
             break
         except Exception as e:  # noqa: BLE001

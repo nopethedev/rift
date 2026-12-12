@@ -52,6 +52,8 @@ export interface PageJson {
   strategy?: string;
   /** The saved `cf_clearance` pair was used for this call. */
   clearance?: boolean;
+  /** The owner's saved click really ran in this call (the row says so). */
+  calibrationUsed?: boolean;
   /** How the browser got past (or did not get past) the challenge page. */
   challenge?: ChallengeInfo;
 }
@@ -71,6 +73,8 @@ export interface SourceLink {
   userAgent?: string;
   /** The saved `cf_clearance` pair was used for this call. */
   clearance?: boolean;
+  /** The owner's saved click really ran for this call. */
+  calibrationUsed?: boolean;
   /** How the browser got past (or did not get past) the challenge page. */
   challenge?: ChallengeInfo;
 }
@@ -95,6 +99,8 @@ export interface SourceProvider {
       fetchJson?: JsonFetch;
       store?: import("../cache").CacheStore;
       frames?: import("../types").FrameSink;
+      /** The row's live session: a stalled source call can pause and take the owner's click. */
+      session?: (opts: import("../engine").CaptureOptions) => import("../engine").CaptureSession;
     } & ChallengeHandoff,
   ): Promise<SourceServer[]>;
   link(
@@ -103,6 +109,8 @@ export interface SourceProvider {
       fetchJson?: JsonFetch;
       page?: PageJsonFetch;
       frames?: import("../types").FrameSink;
+      /** The row's live session: a stalled source call can pause and take the owner's click. */
+      session?: (opts: import("../engine").CaptureOptions) => import("../engine").CaptureSession;
     } & ChallengeHandoff,
   ): Promise<SourceLink>;
 }

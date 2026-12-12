@@ -25,6 +25,8 @@ export const POST = route("admin", async ({ req, auth }) => {
       action: z.enum(["resolve", "start", "from-id"]),
       url: z.string().trim().min(8).max(2000).optional(),
       resolutionId: z.string().uuid().optional(),
+      /** Start from a source server key: the source call runs inside the row's own browser, so it can wait for a click. */
+      sourceKey: z.string().trim().min(1).max(120).optional(),
       name: z.string().trim().max(200).optional(),
       tmdbId: z.number().int().positive().optional(),
       imdbId: z.string().trim().regex(/^tt\d{5,10}$/).optional(),
@@ -54,10 +56,15 @@ export const POST = route("admin", async ({ req, auth }) => {
       if (!d.url) return { error: "A page URL is required" };
       return { resolution: await resolveForAdmin(d.url) };
     }
-    if (!d.resolutionId && !d.url) return { error: "Resolve the link first" };
+    if (!d.resolutionId && !d.url && !d.sourceKey) return { error: "Resolve the link first" };
     const allowLocalHosts = d.allowLocalHosts && process.env.WEB_DL_ALLOW_LOCAL_TEST === "1";
     if (allowLocalHosts) await registerFixtureForTests();
-    const download = await startHostDownload({ ...d, allowLocalHosts, createdBy: auth.user.id });
+    const download = await startHostDownload({
+      ...d,
+      source: d.sourceKey ? { key: d.sourceKey } : undefined,
+      allowLocalHosts,
+      createdBy: auth.user.id,
+    });
     return { download };
   } catch (e) {
     mapWebdlError(e);

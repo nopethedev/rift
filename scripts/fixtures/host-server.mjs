@@ -145,15 +145,26 @@ setTimeout(function(){
  * marks (`Just a moment...`, `cf-mitigated: challenge`, a JS-only gate) and clears itself after about 900 ms by setting
  * the cookie and reloading, exactly like a managed challenge. With the cookie it answers the link JSON.
  */
-function sourceChallengePage(apiPath, origin) {
+function sourceChallengePage(apiPath, origin, gate) {
+  // `gate=1` clears ONLY on a click in the tick box: the owner's forwarded click is the only way through.
+  const clear = gate === "1" ? "hot.addEventListener('click', clearIt);" : "setTimeout(clearIt, 900);";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Just a moment...</title>
-<style>${STAGE_CSS}</style></head><body>
-<div id="stage"><div id="checking">Checking your browser before accessing ${escapeHtml(origin)}</div></div>
+<style>${STAGE_CSS}
+#tick{position:absolute;left:600px;top:330px;width:28px;height:28px;border:2px solid #555;border-radius:4px;background:#17171f;cursor:pointer}
+#ticklabel{position:absolute;left:640px;top:334px;font-size:15px;color:#ddd}
+</style></head><body>
+<div id="stage">
+  <div id="checking" style="align-items:flex-start;justify-content:flex-start"></div>
+  <div id="tick" role="checkbox" aria-label="Verify you are human"></div>
+  <div id="ticklabel">Verify you are human</div>
+</div>
 <script>
-setTimeout(function(){
+var hot = document.getElementById('tick');
+function clearIt() {
   document.cookie = 'fixture_clear=1; path=/';
   location.replace('${apiPath}');
-}, 900);
+}
+${clear}
 </script>
 </body></html>`;
 }
@@ -229,7 +240,10 @@ export async function startFixtureHost(opts = {}) {
       const origin = `http://${req.headers.host ?? "127.0.0.1"}`;
       if (!/(?:^|;\s*)fixture_clear=1/.test(req.headers.cookie ?? "")) {
         const apiPath = `${req.url ?? "/api/l"}`;
-        const body = Buffer.from(sourceChallengePage(apiPath, origin), "utf8");
+        // `gate=1`, or a key that starts with "gate": the challenge clears only on a click (the row waited for it).
+        const key = url.searchParams.get("key") ?? "";
+        const gate = url.searchParams.get("gate") === "1" || /^gate/i.test(key) ? "1" : "";
+        const body = Buffer.from(sourceChallengePage(apiPath, origin, gate), "utf8");
         res.writeHead(403, {
           "Content-Type": "text/html; charset=utf-8",
           "Content-Length": body.length,
@@ -304,6 +318,8 @@ export async function startFixtureHost(opts = {}) {
     sourceUrl: (imdb = "tt0000000") => `${origin}/api/source?imdb=${encodeURIComponent(imdb)}`,
     /** The link call behind a challenge: HTML until the session clears it, then the link JSON. */
     linkUrl: (key = "abZBM") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
+    /** The link call whose challenge clears ONLY on a click: the source call that must pause a row. */
+    gatedLinkUrl: (key = "abZBM") => `${origin}/api/l?gate=1&key=${encodeURIComponent(key)}`,
     close: () =>
       new Promise((resolve) => {
         server.closeAllConnections?.();

@@ -153,6 +153,55 @@ owner's own frame lands at the same spot and shows the same ring.
   **Send this click** button. `/admin/test` shows the same card.
 - `/admin/downloads` links to the list, and a challenge failure ends with `open Calibrations to fix this host`.
 
+## A source call that waits for your click (2026-12-12)
+
+Before this, a row that started from a source key asked `primesrc.me/api/v1/l?key=…` on its own: the sources layer could
+clear a challenge and retry, but no row-level live session came down with the call, so a stalled source page failed the row
+and the owner never got the frame or the button.
+
+Now the row's live session travels into the sources layer:
+
+- `linkFromSourceRow(key, live)` is the only way a row asks the source for a link. It hands the source call the row's own
+  browser (`session`), its frame store (`onFrame`) and its waiting card (`onHandoff`). Without a session it throws
+  `source-no-session` instead of running one-shot, so no row can quietly lose its click again.
+- A stalled source page opens the same card as a host page: the row says `waiting`, shows the live frame with the red ring,
+  and gives the tap target and **Send this click**. The forwarded click goes into that same page, the fetch retries once in
+  that cleared session, and the row carries on with the source list, then the host page.
+- The click is saved like a host click: host `primesrc.me` (the page's own host name, not an adapter id), purpose
+  `challenge`. The next job uses it before any automatic attempt, and its note says
+  `used saved calibration for primesrc.me`. A saved click on file goes first, so that job never waits.
+- When the hand-off times out, the row fails with the challenge error ending `open Calibrations to fix this host`.
+
+Proven on the fixture host, whose `/api/l?key=gate…` answers a challenge that clears **only** on a click in its tick box:
+
+```
+✓ waits on the source challenge, takes the click, and carries on to the host page
+   handoff click: 0.480 x, 0.478 y of 1280x720 on http://127.0.0.1:8899/api/l?key=gate1
+   row: waiting → cleared by hand → webdl:http://127.0.0.1:8899/v/gate1 → imported
+   saved: 127.0.0.1/api/* · challenge
+✓ uses the saved click on the next job and never waits
+   row: used saved calibration for 127.0.0.1 (no hand-off)
+```
+
+Run it yourself:
+
+```bash
+WEB_DL_LIVE=1 CAMOUFOX_PYTHON=/opt/camoufox/bin/python \
+  npx vitest run src/server/webdl/source-row.live.test.ts
+```
+
+The same row through the app itself (seeded admin, fixture host, 430 px wide, one real browser): the row waits with the
+frame and the red ring, the tap places the click, **Send this click** clears the source page, and the row moves to the host
+page with `cleared by hand after 13 s` as its note.
+
+![A source row waiting for a click at 430 px: the live frame, the red ring on the tick box, and the Send this click panel](images/webdl-source-waiting-row-430.png)
+
+![The same row after a tap: the amber marker where the click will land, and Send this click now enabled](images/webdl-source-row-tap-430.png)
+
+![After the click went in: the panel is gone, the row is back to metadata on the host page, and the note says cleared by hand](images/webdl-source-row-after-click-430.png)
+
+![The Calibrations page at 430 px with one saved click](images/webdl-calibrations-430.png)
+
 ## Small pulls: the base image (2026-12-12)
 
 Every small patch used to pull about 3 GB, because the Camoufox browser sat in the same image layer as the code. The image

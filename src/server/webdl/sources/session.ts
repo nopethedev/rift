@@ -17,7 +17,7 @@
  * owner's saved click for that host goes down first, a stalled challenge can be handed to him, and one retry with the
  * cookies that session exported asks again. A cleared answer is kept for the link TTL; a challenge page never is.
  */
-import { capturePage, type CaptureResult, type HandoffEvent } from "../engine";
+import { capturePage, startCaptureSession, type CaptureOptions, type CaptureResult, type CaptureSession, type HandoffEvent } from "../engine";
 import { clearanceRejected, getClearance, type Clearance } from "../clearance";
 import { findCalibration, markCalibrationUsed, type SavedCalibration } from "../calibration";
 import { defaultStore, getEntry, keys, putEntry, ttlFor, type CacheStore } from "../cache";
@@ -70,6 +70,11 @@ export interface SessionDeps {
   /** Pause a stalled source challenge for the owner's click (0 = off), and the events it sends. */
   handoffMs?: number;
   onHandoff?: (event: HandoffEvent) => void;
+  /**
+   * A live capture session the caller keeps (a download row): it holds the page open, so the owner's forwarded click
+   * reaches the same browser. Without it every source call is one-shot: no row can pause it.
+   */
+  session?: (opts: CaptureOptions) => CaptureSession;
   /** The owner's saved click for a source URL (tests inject; the default reads the database). */
   savedClick?: (url: string) => Promise<SavedCalibration | null>;
   /** Count a saved click that really ran (tests inject; the default writes the database). */
@@ -141,23 +146,30 @@ export function sourceChallengeBudgetMs(raw: string | undefined = process.env.WE
   return Math.min(90_000, Math.max(5_000, n));
 }
 
-const defaultCapture: SessionDeps["capture"] = (opts) =>
-  capturePage({
-    pageUrl: `${opts.origin}/`,
-    host: "source",
-    json: [opts.url],
-    strategies: opts.strategies,
-    cookies: opts.cookies,
-    userAgent: opts.userAgent,
-    timeoutMs: opts.timeoutMs ?? sourceChallengeBudgetMs(),
-    deadlineMs: opts.timeoutMs ?? sourceChallengeBudgetMs(),
-    attempts: 2,
-    frames: opts.frames,
-    onFrame: opts.onFrame,
-    onFrameError: opts.onFrameError,
-    handoffMs: opts.handoffMs,
-    onHandoff: opts.onHandoff,
-    calibration: opts.calibration,
+/** The capture options for one source call, with the row's live session when the caller passed one down. */
+const captureFor = (deps: { capture?: SessionDeps["capture"]; session?: SessionDeps["session"] }): SessionDeps["capture"] =>
+  deps.capture ??
+  ((opts) => {
+    const options: CaptureOptions = {
+      pageUrl: `${opts.origin}/`,
+      host: "source",
+      json: [opts.url],
+      strategies: opts.strategies,
+      cookies: opts.cookies,
+      userAgent: opts.userAgent,
+      timeoutMs: opts.timeoutMs ?? sourceChallengeBudgetMs(),
+      deadlineMs: opts.timeoutMs ?? sourceChallengeBudgetMs(),
+      attempts: 2,
+      frames: opts.frames,
+      onFrame: opts.onFrame,
+      onFrameError: opts.onFrameError,
+      handoffMs: opts.handoffMs,
+      onHandoff: opts.onHandoff,
+      calibration: opts.calibration,
+    };
+    // A row keeps this handle: its click goes into the page that is already waiting, never a fresh one.
+    const live = deps.session?.(options);
+    return live ? live.result : capturePage(options);
   });
 
 const remember = (origin: string, capture: CaptureResult): void => {
@@ -199,12 +211,14 @@ export async function fetchJsonFromPage(
     onHandoff?: (event: HandoffEvent) => void;
     savedClick?: SessionDeps["savedClick"];
     markUsed?: SessionDeps["markUsed"];
+    /** The row's live browser: a stalled call pauses in it, so the owner's click reaches the same page. */
+    session?: SessionDeps["session"];
   } = {},
 ): Promise<PageJson> {
   // A challenge page that will not clear must fail fast: the whole run waits on this call.
   const budgetMs = deps.timeoutMs ?? sourceChallengeBudgetMs();
   const timeoutMs = budgetMs;
-  const capture = deps.capture ?? defaultCapture;
+  const capture = captureFor(deps);
   const origin = new URL(url).origin;
   const store = deps.store ?? defaultStore();
   const cacheKey = keys.link(url);
@@ -261,6 +275,7 @@ export async function fetchJsonFromPage(
         challenge: cap.challengeInfo,
         strategy: "page",
         clearance: used,
+        calibrationUsed: !!cap.calibrationUsed,
       };
     }
     // Otherwise the in-page fetch (same context, credentials included) is the answer.
@@ -275,6 +290,7 @@ export async function fetchJsonFromPage(
         challenge: cap.challengeInfo,
         strategy: "page-fetch",
         clearance: used,
+        calibrationUsed: !!cap.calibrationUsed,
       };
     }
     return null;
@@ -334,7 +350,7 @@ export async function fetchJsonFromPage(
 }
 
 export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = {}): Promise<SourceJson> {
-  const d: SessionDeps = { capture: defaultCapture, http: fetchWithClearance, persist: persistSourceFailure, ...deps };
+  const d: SessionDeps = { http: fetchWithClearance, persist: persistSourceFailure, ...deps, capture: captureFor(deps) };
   const origin = new URL(url).origin;
   const known = sessions.get(origin);
   const preset = await readClearance(deps);

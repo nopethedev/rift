@@ -23,7 +23,7 @@ import { titleFromTmdb, type TmdbTitleData } from "./titles";
 import { listStates, readState, redactedHeaders, removeState, stateFileFor, type TransferState } from "./resume";
 import { cleanHlsTemp, downloadHls } from "./hls";
 import { resolveHostUrl, type ResolveResult } from "./resolve";
-import { startCaptureSession, type CaptureSession } from "./engine";
+import { startCaptureSession, type CaptureOptions, type CaptureSession, type HandoffEvent } from "./engine";
 import { clickHandoff, handoffSeconds, openHandoff, type HandoffHandle } from "./handoff";
 import { findCalibration, saveCalibration } from "./calibration";
 import { challengeSentence } from "./types";
@@ -32,6 +32,8 @@ import { downloadFile } from "./transfer";
 import { JobQueue, maxJobsFrom, planSweep } from "./queue";
 import { hasJobFiles, removeJobTemp } from "./cleanup";
 import { primesrcProvider } from "./sources";
+import { primesrcLinkUrl } from "./sources/primesrc";
+import type { SourceLink } from "./sources/types";
 import type { SourceQuery } from "./sources/types";
 import { WebdlError, type ResolvedStream } from "./types";
 
@@ -110,6 +112,36 @@ function releaseJob(id: string): void {
   pumpQueue();
 }
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/**
+ * What a download row must give the source call: a browser it keeps open, the frame store the row shows, and the waiting
+ * card. This is the only way a row asks the source for a link: without a live session the owner's click could never reach
+ * the page, so the call throws instead of silently running one-shot.
+ */
+export interface RowSourceLive {
+  session: (opts: CaptureOptions) => CaptureSession;
+  onHandoff: (event: HandoffEvent) => void;
+  frames: true;
+  onFrame: (frame: { data: string; url: string }) => void;
+  onFrameError?: (reason: string) => void;
+  handoffMs: number;
+}
+
+export async function linkFromSourceRow(key: string, live: RowSourceLive): Promise<SourceLink> {
+  if (!live || typeof live.session !== "function") {
+    throw new WebdlError(
+      "A source call from a download row needs its live session first: without it no click can reach the page.",
+      500,
+      "source-no-session",
+    );
+  }
+  return primesrcProvider.link(key, {
+    handoffMs: live.handoffMs,
+    onHandoff: live.onHandoff,
+    frames: { onFrame: live.onFrame, onFrameError: live.onFrameError },
+    session: live.session,
+  });
+}
 
 /** Temp files live under the download folder, so a failed job never leaves bytes in the library. */
 export const tempDirFor = (downloadDir: string) => path.join(downloadDir, "temp");
@@ -254,6 +286,8 @@ export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> 
 export interface StartHostInput {
   resolutionId?: string;
   url?: string;
+  /** Start from a source server key instead of a page URL: the source call runs inside this row's own browser. */
+  source?: { key: string };
   /**
    * Already-resolved media URL plus the headers it needs. Skips resolution completely: no browser, no page load. Used by
    * the CLI after a successful resolve, and by retries when the stream URL is still fresh.
@@ -372,9 +406,10 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
   // is not resolved yet the row is made first (status `metadata`) and finished after the page gives up its file.
   let earlyId: string | null = null;
   let earlyInfoHash: string | null = null;
-  const needsResolve = !saved && !!input.url;
+  const needsResolve = !saved && (!!input.url || !!input.source);
   if (needsResolve) {
-    const pageUrl = input.url!.trim();
+    // The row exists before the source answers: its stand-in is the key, and the page replaces it once it is known.
+    const pageUrl = input.url?.trim() || `source:${input.source!.key}`;
     const already = await db.download.findFirst({
       where: { magnet: `${PAGE_PREFIX}${pageUrl}`, status: { in: [...HOST_ACTIVE_STATUSES] } },
     });
@@ -482,6 +517,7 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
           where: { id: earlyId },
           data: {
             name: data.name,
+            magnet: data.magnet,
             savePath: data.savePath,
             files: data.files,
             status: data.status,
@@ -509,6 +545,8 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
       live: CaptureSession | null;
       purpose: "challenge" | "extract";
       timedOut?: boolean;
+      /** The page that last asked for a click: a saved click belongs to that page, not to whichever page finished last. */
+      click?: { host: string; url: string } | null;
     } = { handle: null, live: null, purpose: "challenge" };
     const note = async (text: string, status?: string) => {
       await db.download
@@ -517,17 +555,11 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
     };
     void (async () => {
       try {
-        const r = await resolveHostUrl(input.url!.trim(), {
-          allowLocalHosts: input.allowLocalHosts,
-          handoffMs: handoffSeconds() * 1000,
-          session: (options) => (ctx.live = startCaptureSession(options)),
-          // Watch the browser while it picks the host: one small frame file, overwritten, deleted with the job.
-          frames: true,
-          onFrame: (frame) => void writeLiveFrame(s.downloadDir, jobId, frame).catch(() => {}),
-          onFrameError: (why) => console.log(`[webdl] ${jobId}: frame capture failed: ${why}`),
-          onHandoff: (e) => {
+        const onHandoff = (e: HandoffEvent) => {
             if (e.phase === "waiting") {
               ctx.purpose = e.purpose ?? "challenge";
+              // The source API and the host page are the same row: the saved click is kept for the page that waited.
+              ctx.click = { host: pageHost(e.url), url: e.url };
               if (!ctx.handle) {
                 ctx.handle = openHandoff({
                   jobId,
@@ -566,15 +598,44 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
             } else if (e.phase === "cleared") {
               ctx.handle?.cleared(e.seconds ?? 0);
               handoffNote = handoffNotes.cleared(e.seconds ?? 0);
-              void note(handoffNote);
+              // The row is working again: the click cleared the page, so it is no longer waiting for the owner.
+              void note(handoffNote, "metadata");
             } else if (e.phase === "timeout") {
               // The browser waited its whole time and nobody clicked: the row fails with that line, nothing hangs.
               ctx.timedOut = true;
               ctx.handle?.failed(handoffNotes.noClick(handoffSeconds()));
               void note(handoffNotes.noClick(handoffSeconds()));
             }
-          },
-        });
+        };
+        // One live session, one frame file and one waiting card for the whole row: the source call and the host page are
+        // the same job to the owner, so a stalled source call opens the same card as a host page.
+        const liveFrames = {
+          frames: true as const,
+          onFrame: (frame: { data: string; url: string }) => void writeLiveFrame(s.downloadDir, jobId, frame).catch(() => {}),
+          onFrameError: (why: string) => console.log(`[webdl] ${jobId}: frame capture failed: ${why}`),
+        };
+        const shared = {
+          handoffMs: handoffSeconds() * 1000,
+          onHandoff,
+          session: (options: CaptureOptions) => (ctx.live = startCaptureSession(options)),
+        };
+        const r = input.source
+          ? await (async () => {
+              // The source call runs in this row's own browser: it can pause, and the click goes into that page.
+              const link = await linkFromSourceRow(input.source!.key, { ...shared, ...liveFrames });
+              if (link.calibrationUsed) {
+                handoffNote = `used saved calibration for ${pageHost(primesrcLinkUrl(input.source!.key))}`;
+                await note(handoffNote);
+              }
+              const res = await resolveHostUrl(link.link, {
+                allowLocalHosts: input.allowLocalHosts,
+                linkSession: link,
+                ...shared,
+                ...liveFrames,
+              });
+              return { stream: res.stream, capture: res.capture };
+            })()
+          : await resolveHostUrl(input.url!.trim(), { allowLocalHosts: input.allowLocalHosts, ...shared, ...liveFrames });
         saved = { at: Date.now(), stream: r.stream, title: r.capture.title, note: resolveNote(r) };
         // A click the owner made earlier on this host: the row says so, so he knows the automatic path used it.
         const usedSaved = r.stream.notes.find((n) => n.includes("used saved calibration"));
@@ -584,7 +645,8 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
           if (point) {
                 // The click that worked is the next row's shortcut, kept for the purpose it was made for.
             // A click on the waiting row is the gate: it is saved as the challenge click for this host and pattern.
-            await saveCalibration({ host: pageHost(r.stream.pageUrl), url: r.stream.pageUrl, purpose: "challenge", point }).catch((err) => {
+            const where = ctx.click ?? { host: pageHost(r.stream.pageUrl), url: r.stream.pageUrl };
+            await saveCalibration({ host: where.host, url: where.url, purpose: "challenge", point }).catch((err) => {
               // A click that cleared the page is worth keeping: say why when it cannot be saved, never hide it.
               console.error(`[webdl] calibration not saved for ${r.stream.host}: ${err instanceof Error ? err.message : String(err)}`);
             });

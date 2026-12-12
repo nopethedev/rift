@@ -89,7 +89,7 @@ export const primesrcProvider: SourceProvider = {
     const fetchJson =
       opts.fetchJson ??
       ((url: string) =>
-        fetchSourceJson(url, { frames: opts.frames, handoffMs: opts.handoffMs, onHandoff: opts.onHandoff }));
+        fetchSourceJson(url, { frames: opts.frames, handoffMs: opts.handoffMs, onHandoff: opts.onHandoff, session: opts.session }));
     const url = primesrcSearchUrl(query);
     const base = sourceBaseUrl();
     return cachedLookup<SourceServer[]>({
@@ -132,12 +132,19 @@ export const primesrcProvider: SourceProvider = {
       cookies?: string;
       userAgent?: string;
       clearance?: boolean;
+      calibrationUsed?: boolean;
       challenge?: import("../types").ChallengeInfo;
     } = opts.page
       ? await opts.page(url)
       : opts.fetchJson
         ? await opts.fetchJson(url)
-        : await fetchJsonFromPage(url, { frames: opts.frames, handoffMs: opts.handoffMs, onHandoff: opts.onHandoff });
+        : await fetchJsonFromPage(url, {
+            frames: opts.frames,
+            handoffMs: opts.handoffMs,
+            onHandoff: opts.onHandoff,
+            // The row's own live browser: a stalled source call pauses in the session the owner's click goes back into.
+            session: opts.session,
+          });
     const payload = parseLinkPayload(parseProviderJson<unknown>(res, "source link"));
     const link = payload.link;
     if (!link || !/^https?:\/\//i.test(link)) {
@@ -150,6 +157,7 @@ export const primesrcProvider: SourceProvider = {
       cookies: res.cookies,
       userAgent: res.userAgent,
       clearance: res.clearance,
+      calibrationUsed: res.calibrationUsed,
       challenge: res.challenge,
     } satisfies SourceLink;
   },
