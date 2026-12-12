@@ -329,7 +329,7 @@ names the case in plain words, waits the right amount of time for it, and puts t
 | What the page shows | What the browser does | What the row says |
 | --- | --- | --- |
 | A tick box: a Turnstile frame, a checkbox, or `role=checkbox` | clicks it several times, waits for the page to clear, then asks the endpoint again | `challenge: a tick box is on the page — the browser's humanizer clicked it, cleared after 3.0 s` |
-| Only a spinner: no checkbox, no frame, nothing to click | watches the page in 1 s steps and takes a screenshot every 4 s; never clicks | `challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 41.6 s` |
+| Only a spinner at first: no checkbox, no frame, nothing to click | looks again every second (inside child frames too) and clicks the box the moment it appears; never clicks into an empty spinner | `challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 41.6 s`, or, when a box arrives late, `challenge: the tick box appeared on the spinner page — …` |
 
 The case is logged as soon as the challenge page appears (`challenge page: waiting for cloudflare to clear itself (no
 checkbox on the page)` in the run log, and the same line in the row). If a tick box appears later, the case changes and the
@@ -473,6 +473,121 @@ two frames taken at two pointer spots must differ, and the ring must not be at o
 FRAMES OK: a slow page gives JPEG bytes, a gone page gives a reason, the ring moves in the frames
 ```
 
+
+## The tick box that arrives after the first look (2026-12-12)
+
+The owner's words: *"yes after that the button shows and its not clicking, cf randomly does this"*. On his own VPS the
+source page showed a spinner with no widget first, and mounted the Turnstile tick box some seconds later. The row never
+clicked it, because the sidecar decided "no widget on this page" once and then only waited.
+
+Now that decision is never final:
+
+- For the whole wait, one short pass every second looks again for the box, on the page **and inside its child frames**, and
+  the box is clicked the moment it appears. Each pass is one line in the run log:
+  `challenge watch 12: no tick box yet (12 s)`.
+- A Turnstile box usually sits inside a **cross-origin iframe**. A locator inside that frame reports the position relative
+  to the page viewport, so the measured point is a page coordinate: the click lands where a person sees the box, not at
+  0,0 of the frame. The frame scan only runs when the page really has child frames, so it costs nothing elsewhere.
+- The click budget starts when the box appears. A box that arrives at 20 s still gets its click window, and the capture
+  deadline still caps the whole call: no configured timeout changes.
+- The wait between clicks reads the title, the box and the stage only. Reading the page text cost seconds per check on a
+  slow box, and those seconds are the click budget.
+
+| What the page does | What the row says |
+| --- | --- |
+| Spinner, no box yet (the whole wait) | `challenge: no tick box yet, the spinner page is still checking — watching` |
+| Box appears after that, then it clears | `challenge: the tick box appeared on the spinner page — the browser's humanizer clicked it 1 time(s) in 1 round(s), cleared after 8.7 s` |
+| Box on the page from the start | `challenge: a tick box is on the page — the browser's humanizer clicked it 1 time(s) in 1 round(s), cleared after 5.3 s` |
+| Spinner that clears itself | `challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 8.1 s` |
+
+Proven on the fixture host, with a real headed browser (`WEB_DL_LIVE=1`, `src/server/webdl/source-self-challenge.live.test.ts`):
+
+```
+/api/l?key=late1   spinner, then a box at 5 s inside a cross-origin frame on another host name
+/api/l?key=later1  the same, but the box arrives at 12 s: after the browser's first look
+/api/l?key=self1   a spinner only, no box ever, clears itself at 8 s
+/api/l?key=gate2   a real box from the start
+```
+
+The measured rows of one run (the last part of each row is the fixture host page's own overlay):
+
+```
+late tick box row:    challenge: a tick box is on the page — the browser's humanizer clicked it 1 time(s) in
+                      1 round(s), cleared after 5.3 s · nopecha: not used here (the cloudflare challenge here is
+                      handled by the browser's humanizer)
+late arrived row:     challenge: the tick box appeared on the spinner page — the browser's humanizer clicked it
+                      1 time(s) in 1 round(s), cleared after 8.7 s · nopecha: not used here (…)
+spinner row:          challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 8.1 s · …
+tick box row:         challenge: a tick box is on the page — the browser's humanizer clicked it, cleared after 3.4 s · …
+all five rows:        Tests  5 passed (5)
+```
+
+## Calibrate a host at any time (2026-12-12)
+
+The owner's words: *"let me click on the live page anytime and calibrate"*. Until now the click card only opened on a row
+that was stuck on a challenge. Now the same live page can be opened on purpose:
+
+- **Admin → Calibrations** has a card, *Open a live page*: pick the host, pick what the click is for (`get past the
+  captcha`, `start the video`), press **Open page**. Rift opens that host's page in the browser and shows the frame; tap
+  the spot, press **Save this click**, and the point is stored for that host exactly as before (host + page pattern +
+  purpose, in the `Calibration` table). **Stop** closes the browser.
+- **Admin → Downloads** has a **Calibrate** button on every host row. It opens that row's own page, whatever the row's
+  status (done, failed, waiting).
+- The page for a host is taken from the newest row of that host, else from the newest saved click of that host. When Rift
+  knows no page for that host yet it says so in plain words and asks for one host download first.
+- The list keeps its delete button, and each saved click now says what it is for in the same plain words.
+
+One live page at a time, admin only, in memory only, frame never written to disk: the same rules as before.
+
+## Downloader settings from the web (2026-12-12)
+
+The owner had to recreate the container for every change. Nine settings now live in the database and are read per row:
+
+| Setting | What it does |
+| --- | --- |
+| `WEB_DL_SOURCE_CHALLENGE_MS` | the click budget for a source page that shows a tick box |
+| `WEB_DL_SOURCE_SELF_CHALLENGE_MS` | the wait for a source page that only shows a spinner |
+| `WEB_DL_HANDOFF_SECONDS` | how long a stuck row waits for the owner's own click |
+| `WEB_DL_BROWSER_CONCURRENCY` | how many rows may hold a browser at once |
+| `WEB_DL_HEADLESS` | headless browser, or a headed one on Xvfb |
+| `WEB_DL_SOURCE_TTL_MS` | how long the source server list stays cached (one week by default) |
+| `WEB_DL_PROXY` | the proxy the browser goes through |
+| `NOPECHA_KEY` | NopeCHA key for the other captchas |
+| `NOPECHA_EXT_PATH` | where the NopeCHA addon sits |
+
+Rules, as the owner asked them:
+
+- **The database value wins over the environment value.** Order: database value, then environment value, then the
+  built-in default. Every field on **Admin → Settings** shows a badge with the one in force: `database value`,
+  `environment value` or `built-in default`.
+- **Applied without a container recreate.** The value is read when the next row starts, not only at boot. A saved browser
+  count applies at once; rows already waiting keep their place in line.
+- **Secrets stay secret.** `NOPECHA_KEY` is shown as `••••` and never written to a log or a row; a proxy password is shown
+  as `••••` inside the URL. A masked value means "unchanged" when the page is saved. The key reaches the browser only
+  through the sidecar's own environment; the log says `nopecha: key set from the database` and nothing more.
+- **The environment variables still work as defaults.** Nothing has to be saved: an empty field means "use the env value,
+  else the default", exactly as before. `docker-compose.yml` can keep every value it has.
+
+```
+Admin → Settings → Video-host downloader (Cloudflare)
+  Cloudflare click budget (ms)   [ 25000 ]        database value
+  Spinner wait (ms)              [ 90000 ]        environment value
+  Time to click by hand (s)      [ 120 ]          built-in default
+  Browsers at once               [ 1 ]            database value
+  Browser window                 [ Headless ]     environment value
+  Source list cache (ms)         [ 604800000 ]    built-in default
+  Proxy for the browser          [ ••••           ]  database value
+  NopeCHA key                    [ ••••           ]  environment value
+  NopeCHA addon folder           [ /opt/…          ]  built-in default
+```
+
+![The downloader settings on Admin → Settings: nine fields, and a badge saying which value is in force](images/webdl-admin-settings-card.png)
+
+![The live page card on Admin → Calibrations: a host, what the click is for, and Open page](images/webdl-admin-calibrate-card.png)
+
+Both screenshots come from a real `next build` + `next start` with a seeded admin, taken by `scripts/webdl-admin-shots.py`
+(Camoufox's Firefox, real fonts). The settings shot proves the whole loop: the script saves `30000` in the click budget and
+`1` browser from the page itself, reloads, and the badge reads `database value` for both.
 
 ## Small pulls: the base image (2026-12-12)
 

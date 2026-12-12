@@ -95,6 +95,23 @@ export interface Settings {
   /** Cloudflare clearance for the video source: a `cf_clearance` cookie and the user agent it was solved with. */
   webdlClearance: string;
   webdlClearanceUA: string;
+  /**
+   * Downloader settings the owner edits on the admin page. Text, so "" means "not set, use the env var of the same
+   * name". The database value wins over the environment, and it applies to the next row without a container recreate.
+   * See `src/server/webdl/config.ts`.
+   */
+  webdlSourceChallengeMs: string;
+  webdlSourceSelfChallengeMs: string;
+  webdlHandoffSeconds: string;
+  webdlBrowserConcurrency: string;
+  /** "true", "false" or "" (headless is the default). */
+  webdlHeadless: string;
+  webdlSourceTtlMs: string;
+  /** Proxy URL for the browser. Masked in `publicSettings` when it carries a password. */
+  webdlProxy: string;
+  /** NopeCHA key for the video-host captchas. Never sent back to the browser, never logged. */
+  nopechaKey: string;
+  nopechaExtPath: string;
   spotifyClientId: string;
   spotifyClientSecret: string;
 }
@@ -176,6 +193,15 @@ export const defaultSettings = (): Settings => ({
   spotifyClientSecret: process.env.SPOTIFY_CLIENT_SECRET || "",
   webdlClearance: process.env.WEB_DL_CLEARANCE || "",
   webdlClearanceUA: process.env.WEB_DL_CLEARANCE_UA || "",
+  webdlSourceChallengeMs: "",
+  webdlSourceSelfChallengeMs: "",
+  webdlHandoffSeconds: "",
+  webdlBrowserConcurrency: "",
+  webdlHeadless: "",
+  webdlSourceTtlMs: "",
+  webdlProxy: "",
+  nopechaKey: "",
+  nopechaExtPath: "",
 });
 
 let cache: { at: number; value: Settings } | null = null;
@@ -209,5 +235,16 @@ export async function updateSettings(patch: Partial<Settings>): Promise<Settings
 export function publicSettings(s: Settings) {
   const yt = { ...defaultSettings().musicLavalinkYoutube, ...s.musicLavalinkYoutube };
   const mask = (v: string) => (v ? "••••" : "");
-  return { ...s, musicLavalinkYoutube: { ...yt, refreshToken: mask(yt.refreshToken), poToken: mask(yt.poToken), cipherPassword: mask(yt.cipherPassword) }, musicLavalinkNodes: s.musicLavalinkNodes.map((n) => ({ ...n, password: n.password ? "••••" : "" })), spotifyClientSecret: s.spotifyClientSecret ? "••••" : "", tmdbApiKey: s.tmdbApiKey ? "••••" + s.tmdbApiKey.slice(-4) : "", torznabApiKey: s.torznabApiKey ? "••••" : "", opensubtitlesApiKey: s.opensubtitlesApiKey ? "••••" + s.opensubtitlesApiKey.slice(-4) : "", opensubtitlesPassword: s.opensubtitlesPassword ? "••••" : "", webdlClearance: s.webdlClearance ? "••••" : "", webdlClearanceSet: !!s.webdlClearance };
+  // The downloader settings: a proxy password and the NopeCHA key never reach the browser. A proxy with no password is
+  // returned as it is, so the owner can see the address he typed.
+  const proxy = (s.webdlProxy ?? "").trim();
+  const maskedProxy = !proxy.includes("@")
+    ? proxy
+    : `${proxy.slice(0, Math.max(0, proxy.indexOf("://") + 3))}${proxy.slice(proxy.indexOf("://") + 3).split(":")[0]}:••••${proxy.slice(proxy.lastIndexOf("@"))}`;
+  return {
+    ...s,
+    webdlProxy: maskedProxy,
+    webdlProxySet: !!proxy,
+    nopechaKey: s.nopechaKey ? "••••" : "",
+    nopechaKeySet: !!s.nopechaKey, musicLavalinkYoutube: { ...yt, refreshToken: mask(yt.refreshToken), poToken: mask(yt.poToken), cipherPassword: mask(yt.cipherPassword) }, musicLavalinkNodes: s.musicLavalinkNodes.map((n) => ({ ...n, password: n.password ? "••••" : "" })), spotifyClientSecret: s.spotifyClientSecret ? "••••" : "", tmdbApiKey: s.tmdbApiKey ? "••••" + s.tmdbApiKey.slice(-4) : "", torznabApiKey: s.torznabApiKey ? "••••" : "", opensubtitlesApiKey: s.opensubtitlesApiKey ? "••••" + s.opensubtitlesApiKey.slice(-4) : "", opensubtitlesPassword: s.opensubtitlesPassword ? "••••" : "", webdlClearance: s.webdlClearance ? "••••" : "", webdlClearanceSet: !!s.webdlClearance };
 }

@@ -7,6 +7,7 @@
  * to do next. Transient causes (reset, timeout, 5xx) are retried with a short backoff; a 4xx is never retried.
  */
 import { WebdlError } from "../types";
+import { webdlConfig } from "../config";
 
 export type FailureKind = "dns" | "refused" | "reset" | "timeout" | "tls" | "http" | "aborted" | "unknown";
 
@@ -255,5 +256,6 @@ export function proxyForSource(url: string): string | undefined {
     return undefined;
   }
   const key = host.replace(/[^a-z0-9]/gi, "_").toUpperCase();
-  return process.env[`WEB_DL_PROXY_${key}`] || process.env.WEB_DL_PROXY || undefined;
+  // The per-host env var wins, then the admin setting (database value first, then WEB_DL_PROXY).
+  return process.env[`WEB_DL_PROXY_${key}`] || webdlConfig().proxy || undefined;
 }

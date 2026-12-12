@@ -11,6 +11,7 @@
  */
 import "server-only";
 import { db } from "@/server/db";
+import { webdlConfig } from "./config";
 
 export type WebCacheKind = "source" | "link" | "tmdb";
 
@@ -26,7 +27,8 @@ const envInt = (name: string, fallback: number): number => {
 
 export const ttlFor = (kind: WebCacheKind): number =>
   kind === "source"
-    ? envInt("WEB_DL_SOURCE_TTL_MS", 7 * DAY)
+    ? // The admin page can change this one: the database value wins over WEB_DL_SOURCE_TTL_MS.
+      webdlConfig().sourceTtlMs
     : kind === "link"
       ? envInt("WEB_DL_LINK_TTL_MS", 5 * MIN)
       : envInt("WEB_DL_TMDB_TTL_MS", 7 * DAY);

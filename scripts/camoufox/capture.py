@@ -122,6 +122,12 @@ CHALLENGE_WIDGET_SELECTORS = (
 CHALLENGE_SELF_NOTE = "waiting for cloudflare to clear itself (no checkbox on the page)"
 CHALLENGE_WIDGET_NOTE = "a tick box is on the page"
 CHALLENGE_IMAGE_NOTE = "an image puzzle is on the page"
+# A spinner page is not a final answer: Cloudflare shows the spinner first and mounts the tick box seconds later, at a
+# random moment. These two lines say the wait is still looking, and then that the box arrived.
+CHALLENGE_WATCH_NOTE = "no tick box yet, the spinner page is still checking — watching"
+CHALLENGE_LATE_WIDGET_NOTE = "the tick box appeared on the spinner page"
+# How often a spinner page looks again for a tick box, in seconds.
+WATCH_STEP_S = 1.0
 # A self-resolving interstitial is watched in 1 s steps and photographed this often for the live panel.
 SELF_CHALLENGE_SHOT_S = 4.0
 # The click path's budget when the job names none (`WEB_DL_SOURCE_CHALLENGE_MS` on the Node side).
@@ -542,16 +548,16 @@ async def human_fidget(page, rng: random.Random, moves: int | None = None) -> No
         return
     try:
         x, y = rng.uniform(30, width - 30), rng.uniform(30, height - 30)
-        await page.mouse.move(x, y, steps=rng.randint(4, 9))
-        await vary(rng, 0.04, 0.24)
+        await page.mouse.move(x, y, steps=rng.randint(2, 5))
+        await vary(rng, 0.04, 0.2)
         # Camoufox's own humanizer already softens every move, so a few short moves are enough here: more of them would
         # eat the click budget without making the pointer look any more human.
         for _ in range(moves if moves is not None else rng.randint(1, 3)):
             # Short, uneven steps: an impatient hand, never a straight line at one speed.
             x = min(width - 15, max(15, x + rng.choice((-1, 1)) * rng.uniform(12, 90)))
             y = min(height - 15, max(15, y + rng.choice((-1, 1)) * rng.uniform(8, 60)))
-            await page.mouse.move(x, y, steps=rng.randint(2, 7))
-            await vary(rng, 0.03, 0.18)
+            await page.mouse.move(x, y, steps=rng.randint(2, 4))
+            await vary(rng, 0.03, 0.15)
         if rng.random() < 0.25:
             await page.mouse.wheel(0, rng.choice((-1, 1)) * rng.randint(50, 280))
             await vary(rng, 0.1, 0.35)
@@ -565,11 +571,15 @@ async def human_idle(page, rng: random.Random) -> None:
 
 
 async def move_to(page, x: float, y: float, rng: random.Random) -> None:
-    """Move the pointer in small steps, with a little jitter at the end: a jump to the pixel looks scripted."""
-    await page.mouse.move(x + rng.uniform(-40, 40), y + rng.uniform(-40, 40), steps=rng.randint(3, 8))
-    await vary(rng, 0.05, 0.18)
-    await page.mouse.move(x, y, steps=rng.randint(8, 18))
-    await vary(rng, 0.08, 0.22)
+    """Move the pointer onto the point in two short hops.
+
+    Camoufox's own humanizer already curves and eases every move, so a long step list of our own only costs the click
+    budget: a few steps per hop land in the same place, and a real click still follows a human path.
+    """
+    await page.mouse.move(x + rng.uniform(-18, 18), y + rng.uniform(-14, 14), steps=rng.randint(2, 4))
+    await vary(rng, 0.04, 0.12)
+    await page.mouse.move(x, y, steps=rng.randint(2, 5))
+    await vary(rng, 0.05, 0.14)
 
 
 def challenge_note(kind: str) -> str:
@@ -585,7 +595,8 @@ async def challenge_kind(page) -> str:
     """What this challenge page really is: `widget` (something to click), `image` (a puzzle) or `self` (spinner only).
 
     This is the difference between a page a person can pass and a page that only resolves itself. A click into a spinner
-    does nothing, so the two must never be handled the same way.
+    does nothing, so the two must never be handled the same way. A Turnstile box usually sits inside a cross-origin frame,
+    so a child frame that is a Turnstile/challenge frame counts as a widget too.
     """
     vendor = await captcha_vendor(page)
     if vendor in ("hCaptcha", "reCAPTCHA"):
@@ -597,7 +608,46 @@ async def challenge_kind(page) -> str:
                 return "widget"
         except Exception:  # noqa: BLE001 - a page mid-navigation has no DOM yet
             continue
+    for frame in _child_frames(page):
+        url = (frame.url or "").lower()
+        if "challenges.cloudflare.com" in url or "turnstile" in url or "hcaptcha.com" in url:
+            return "widget"
     return "self"
+
+
+def _child_frames(page) -> list:
+    """The frames inside the page, main frame first out. A closed page has none."""
+    try:
+        main = page.main_frame
+        return [f for f in page.frames if f is not main]
+    except Exception:  # noqa: BLE001 - a closed page has no frames
+        return []
+
+
+async def frame_widget_point(page) -> tuple[float, float] | None:
+    """The tick box inside a child frame, in page coordinates.
+
+    A Turnstile box lives in its own cross-origin iframe, so a page-level selector never sees it. A locator inside a child
+    frame reports the position relative to the page viewport, which is exactly where a person's click has to land: the
+    click goes to the page, not to 0,0 of the frame.
+    """
+    for frame in _child_frames(page):
+        for selector, fx, fy in (
+            ("input[type='checkbox']", 0.5, 0.5),
+            ("[role='checkbox']", 0.5, 0.5),
+            ("#challenge-stage", 0.5, 0.5),
+            ("body", 0.5, 0.5),
+        ):
+            try:
+                box = frame.locator(selector).first
+                if await box.count() == 0 or not await box.is_visible():
+                    continue
+                bounds = await box.bounding_box()
+                if bounds and bounds["width"] >= 10 and bounds["height"] >= 10:
+                    return bounds["x"] + bounds["width"] * fx, bounds["y"] + bounds["height"] * fy
+            except Exception:  # noqa: BLE001 - a frame mid-navigation has no DOM
+                continue
+    return None
 
 
 async def widget_point(page) -> tuple[float, float] | None:
@@ -632,7 +682,8 @@ async def widget_point(page) -> tuple[float, float] | None:
                 return bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2
     except Exception:  # noqa: BLE001
         pass
-    return None
+    # Last: the box inside a cross-origin frame, measured through its own frame.
+    return await frame_widget_point(page)
 
 
 async def press_widget(page, rng: random.Random, until: float) -> tuple[int, str]:
@@ -670,6 +721,22 @@ async def press_widget(page, rng: random.Random, until: float) -> tuple[int, str
     return clicks, f"the browser's humanizer clicked the tick box {clicks} time(s)"
 
 
+async def tick_present(page) -> bool:
+    """The tick box (or the frame it sits in) is still on the page.
+
+    Cheap on purpose: four locators and, only when the page really has child frames, the frame scan. The page text is never
+    read here: every second spent between clicks is a click the owner's budget loses.
+    """
+    for selector in ("input[type='checkbox']", "[role='checkbox']", TURNSTILE_FRAME, "[id^='cf-chl-widget-']"):
+        try:
+            loc = page.locator(selector)
+            if await loc.count() > 0 and await loc.first.is_visible():
+                return True
+        except Exception:  # noqa: BLE001 - a page mid-navigation has no DOM
+            continue
+    return await frame_widget_point(page) is not None
+
+
 async def challenge_gone(page) -> bool:
     """The cheap check used between clicks: the title, the widget and the challenge stage are gone.
 
@@ -682,7 +749,7 @@ async def challenge_gone(page) -> bool:
         return True
     if any(mark in title for mark in CHALLENGE_TITLE_MARKS):
         return False
-    if await widget_point(page) is not None:
+    if await tick_present(page):
         return False
     try:
         if await page.locator("#challenge-stage, #cf-challenge-running").count() > 0:
@@ -802,6 +869,7 @@ async def solve_challenge(
     # 2. Watch the page. A tick box is clicked, once it is really there and with its own budget; a spinner-only page is
     #    never clicked into the void, it is watched up to the whole deadline with a picture every few seconds.
     last_shot = 0.0
+    passes = 0
     while time.monotonic() < deadline:
         # A tick box is watched with the cheap check: reading the page text costs seconds on a heavy page, and those
         # seconds are the click budget. Everything else keeps the full check.
@@ -812,14 +880,19 @@ async def solve_challenge(
             break
         state = "unsolved"
         if kind != "widget":
-            # A spinner-only page can turn into one with a tick box while we watch it.
+            # A spinner-only page can turn into one with a tick box while we watch it. That is the case the owner met on
+            # his own box: the row says the box arrived, and the click budget starts then, not at the first second.
             kind_now = await challenge_kind(page)
             if kind_now != kind:
+                late = kind == "self" and kind_now == "widget"
                 kind = kind_now
-                note = challenge_note(kind)
+                note = CHALLENGE_LATE_WIDGET_NOTE if late else challenge_note(kind)
                 reason = note
                 log(f"challenge page: {note}")
                 emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": seconds()})
+                if late and click_ms is not None:
+                    budget = click_ms if click_ms > 0 else CHALLENGE_CLICK_MS_DEFAULT
+                    click_end = min(deadline, time.monotonic() + max(5.0, budget / 1000.0))
 
         if kind == "image":
             # An image grid needs NopeCHA or a person: say it once, then stop clicking into the void.
@@ -857,11 +930,15 @@ async def solve_challenge(
                 log(reason)
                 break
             rounds += 1
+            round_started = time.monotonic()
             made, why = await press_widget(page, rng, min(click_end, deadline))
             clicks += made
             clicked = clicked or made > 0
             reason = why
-            log(f"challenge round {rounds}/{MAX_CLICK_ROUNDS}: {why}")
+            log(
+                f"challenge round {rounds}/{MAX_CLICK_ROUNDS}: {why} "
+                f"in {int((time.monotonic() - round_started) * 1000)} ms, {int(max(0.0, click_end - time.monotonic()))} ms of the click budget left"
+            )
             if await watch_cleared(page, rng, min(ROUND_WATCH_S, max(0.0, deadline - time.monotonic()))):
                 state = "solved"
                 log(f"challenge cleared after round {rounds} ({clicks} click(s))")
@@ -870,11 +947,38 @@ async def solve_challenge(
             await vary(rng, *ROUND_GAP_S)
             continue
 
-        # No widget: this page only resolves itself. Keep the panel fresh and keep watching; do not click.
+        # No widget yet. A spinner page can grow a tick box seconds later (Cloudflare mounts it at a random moment), so
+        # this is not a decision made once: every short pass looks again, inside child frames too, and the box is clicked
+        # the moment it appears. The pass is one short line in the run log, and the row says in plain words that the wait
+        # is still looking.
+        passes += 1
+        found = await widget_point(page)
+        if found is None:
+            if note != CHALLENGE_WATCH_NOTE:
+                note = CHALLENGE_WATCH_NOTE
+                reason = note
+                log(f"challenge page: {note}")
+                emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": seconds()})
+            log(f"challenge watch {passes}: no tick box yet ({int(time.monotonic() - started)} s)")
+        else:
+            kind = "widget"
+            note = CHALLENGE_LATE_WIDGET_NOTE
+            reason = note
+            log(
+                f"challenge watch {passes}: a tick box appeared after {int(time.monotonic() - started)} s "
+                f"at {int(found[0])} x, {int(found[1])} y"
+            )
+            emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": seconds()})
+            # The box was not on the page when this wait began, so the click budget starts now, not from the first second.
+            # The capture deadline still caps it; no timeout value changes.
+            if click_ms is not None:
+                budget = click_ms if click_ms > 0 else CHALLENGE_CLICK_MS_DEFAULT
+                click_end = min(deadline, time.monotonic() + max(5.0, budget / 1000.0))
+            continue
         if JOB.get("frames") and time.monotonic() - last_shot >= SELF_CHALLENGE_SHOT_S:
             last_shot = time.monotonic()
             await emit_frame(page, "challenge")
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(WATCH_STEP_S)
 
     if state == "unsolved" and not await challenge_present(page):
         state = "solved"

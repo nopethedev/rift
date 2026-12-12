@@ -31,6 +31,7 @@ import { challengeSentence, nopechaLine } from "./types";
 import { adapterForSourceName, mapSourceServers, type SourceServerView } from "./hosts";
 import { downloadFile } from "./transfer";
 import { JobQueue, browserConcurrencyFrom, maxJobsFrom, planSweep } from "./queue";
+import { loadWebdlConfig } from "./config";
 import { hasJobFiles, removeJobTemp } from "./cleanup";
 import { primesrcProvider } from "./sources";
 import { primesrcLinkUrl } from "./sources/primesrc";
@@ -98,6 +99,19 @@ const state = (g.__riftWebdl ??= {
 });
 
 const maxJobs = () => maxJobsFrom();
+
+/**
+ * Read the downloader settings for the next row, and give the browser line the limit in force now. Called before a row
+ * starts, so a value saved on the admin page applies to that row: no container recreate, no restart.
+ */
+async function refreshWebdlSettings(): Promise<void> {
+  const cfg = await loadWebdlConfig();
+  const before = state.browsers.limitValue;
+  state.browsers.setLimit(cfg.browserConcurrency);
+  if (cfg.browserConcurrency !== before) console.log(`[webdl] browsers at once: ${cfg.browserConcurrency} (from ${before})`);
+  // A higher limit means a row that waited for a browser can start now.
+  if (state.browsers.size < cfg.browserConcurrency) pumpBrowsers();
+}
 
 /** Speed for the panel: a smoothed mean so one burst does not swing it. */
 function noteProgress(id: string, bytes: number): void {
@@ -292,6 +306,7 @@ function remember(alias: string | undefined, saved: SavedResolution): void {
 
 /** Resolve a watch URL and keep the result (with its cookies) server-side for the follow-up "start" call. */
 export async function resolveForAdmin(rawUrl: string): Promise<HostResolutionView> {
+  await refreshWebdlSettings();
   const r = await resolveHostUrl(rawUrl);
   const id = randomUUID();
   const saved: SavedResolution = { at: Date.now(), stream: r.stream, title: r.capture.title, note: resolveNote(r) };
@@ -324,6 +339,7 @@ const normalise = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "
  * as it is; this only finds the page.
  */
 export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> {
+  await refreshWebdlSettings();
   const servers = await primesrcProvider.lookup(input);
   const views = mapSourceServers(servers);
   const skipped = views.filter((v) => !v.adapter).map((v) => ({ name: v.name, key: v.key }));
@@ -465,6 +481,7 @@ async function titleFor(input: StartHostInput, stream: ResolvedStream, pageTitle
 }
 
 export async function startHostDownload(input: StartHostInput): Promise<HostDownloadView> {
+  await refreshWebdlSettings();
   let saved: SavedResolution | undefined;
   if (input.stream) {
     saved = { at: Date.now(), stream: input.stream, title: input.name };
@@ -1117,6 +1134,7 @@ export async function pauseHostDownload(id: string): Promise<void> {
 
 /** Resume = use the cached stream for the page when it is still fresh, else resolve the page again, then start over. */
 export async function resumeHostDownload(id: string): Promise<void> {
+  await refreshWebdlSettings();
   const row = await db.download.findUnique({ where: { id } });
   if (!row) throw new WebdlError("Download not found", 404);
   if (state.queue.has(id)) return;

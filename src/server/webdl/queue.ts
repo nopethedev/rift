@@ -26,7 +26,7 @@ export class JobQueue {
   private waiting: string[] = [];
   private running = new Set<string>();
 
-  constructor(private readonly limit: number) {}
+  constructor(private limit: number) {}
 
   get size(): number {
     return this.running.size;
@@ -42,6 +42,11 @@ export class JobQueue {
 
   get limitValue(): number {
     return this.limit;
+  }
+
+  /** Change the number of slots (the admin setting was saved). Rows already waiting keep their place in line. */
+  setLimit(limit: number): void {
+    this.limit = Math.max(1, Math.floor(limit));
   }
 
   has(id: string): boolean {

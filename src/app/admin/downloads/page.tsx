@@ -1,5 +1,5 @@
 "use client";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ChevronDown, Crosshair, FileDown, Link2, Pause, Play, Plus, RefreshCw, Square, Trash2, Upload } from "lucide-react";
 import { usePoll } from "@/lib/use-poll";
@@ -8,6 +8,7 @@ import { Badge, Button, Card, Input, Skeleton, api } from "@/components/ui";
 import { ErrorNote, Modal, PageHeader } from "../parts";
 import { FileSelector, type Preview, defaultSelection, fmtEta, fmtSpeed } from "../torrent-parts";
 import { framePoint } from "../test/frame-text";
+import { CalibrateButton, LivePage, type CalibrationView } from "../calibrations/live-panel";
 
 /** A host page that waits for the owner's click: the live frame, and where his tap lands on it. */
 interface Handoff {
@@ -22,6 +23,9 @@ interface D {
   files: { index: number; path: string; size: number; selected: boolean; progress: number }[]; art?: string | null;
   /** A video-host download (webdl): no peers, no ratio, its own speed. */
   host?: boolean;
+  /** The page this host row opened, and its host adapter: the calibrate action uses them. */
+  pageUrl?: string | null;
+  hostId?: string | null;
   /** Set while a host page waits for the owner's click (null otherwise). */
   handoff?: Handoff | null;
 }
@@ -93,7 +97,8 @@ function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => P
           <p className="mt-0.5 text-xs text-white/70">{fmtBytes(d.downloaded)} / {fmtBytes(d.size)}{d.mediaType ? ` · linked to ${d.mediaType === "tv" ? "TV show" : "movie"}` : ""}</p>
         </div>
         <Badge tone={TONE[d.status] ?? "default"}>{d.status}</Badge>
-        <div className="flex gap-1">
+        <div className="flex flex-wrap gap-1">
+          {d.host ? <RowCalibrate id={d.id} hostId={d.hostId ?? null} /> : null}
           {d.host && (d.status === "queued" || d.status === "downloading" || d.status === "metadata") ? (
             <Button size="sm" variant="secondary" title="Cancel and delete the temp files" onClick={() => {
               if (!confirm(`Cancel "${d.name}"? Its temp files and state are deleted.`)) return;
@@ -144,6 +149,83 @@ function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => P
       )}
       </div>
     </Card>
+  );
+}
+
+/**
+ * The calibrate action of one host row: it opens that row's own page in the browser now, whatever the row is doing (done,
+ * failed, waiting), and shows it so the owner can tap a spot at any time. One live page at a time, as before.
+ */
+function RowCalibrate({ id, hostId }: { id: string; hostId: string | null }) {
+  const [live, setLive] = useState<CalibrationView | null>(null);
+  const [err, setErr] = useState("");
+  const [starting, setStarting] = useState(false);
+  const [sending, setSending] = useState(false);
+
+  const read = async () => {
+    const r = await fetch("/api/admin/calibrations", { cache: "no-store" });
+    const j = (await r.json()) as { calibration?: CalibrationView };
+    if (j.calibration) setLive(j.calibration);
+  };
+
+  // Keep the frame of this row's live page coming while it runs.
+  useEffect(() => {
+    if (!live?.active || live.downloadId !== id) return;
+    const t = setInterval(() => void read().catch(() => {}), 1500);
+    return () => clearInterval(t);
+  }, [live?.active, live?.downloadId, id]);
+
+  const start = async () => {
+    setErr("");
+    setStarting(true);
+    try {
+      const r = await api<{ calibration: CalibrationView }>("/api/admin/calibrations", {
+        method: "POST",
+        body: { downloadId: id, host: hostId ?? undefined, purpose: "challenge" },
+      });
+      setLive(r.calibration);
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+    setStarting(false);
+  };
+
+  const send = async (point: { x: number; y: number; width: number; height: number }) => {
+    setErr("");
+    setSending(true);
+    try {
+      const r = await api<{ calibration: CalibrationView }>("/api/admin/calibrations", { method: "PUT", body: point });
+      setLive(r.calibration);
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+    setSending(false);
+  };
+
+  const stop = async () => {
+    setErr("");
+    try {
+      const r = await api<{ calibration: CalibrationView }>("/api/admin/calibrations?stop=1", { method: "DELETE" });
+      setLive(r.calibration);
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  };
+
+  // Only this row's own live page is shown in this row: another row's page sits in its own card.
+  const mine = live && live.downloadId === id ? live : null;
+  return (
+    <>
+      <CalibrateButton onClick={start} loading={starting} title="Open this row's page now and save a click on it" />
+      {mine ? (
+        <div className="w-full space-y-2">
+          <LivePage view={mine} sending={sending} onSend={send} onStop={stop} />
+          {err ? <ErrorNote msg={err} /> : null}
+        </div>
+      ) : err ? (
+        <p role="alert" className="w-full text-xs text-red-300">{err}</p>
+      ) : null}
+    </>
   );
 }
 

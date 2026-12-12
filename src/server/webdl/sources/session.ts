@@ -28,6 +28,7 @@ import { describeRequestFailure, proxyForSource } from "./errors";
 import { isChallengeBody, sourceFailureText, type JsonResponse, type PageJson } from "./types";
 import { CHALLENGE_IP_HINT, challengeKindNote, nopechaLine } from "../types";
 import { maskSourceUrl } from "../mask";
+import { webdlRaw } from "../config";
 
 export type StrategyName = "same-context" | "clearance-http" | "navigate" | "cached-clearance";
 
@@ -149,7 +150,7 @@ async function savedClickFor(url: string): Promise<SavedCalibration | null> {
  * challenge that a person can pass usually clears in a few seconds; a datacenter IP that Cloudflare will never let
  * through must not hold a run for two minutes. `WEB_DL_SOURCE_CHALLENGE_MS`, default 25 s, clamped to 5..90 s.
  */
-export function sourceChallengeBudgetMs(raw: string | undefined = process.env.WEB_DL_SOURCE_CHALLENGE_MS): number {
+export function sourceChallengeBudgetMs(raw: string | undefined = webdlRaw("sourceChallengeMs")): number {
   const n = Math.floor(Number(raw));
   if (!Number.isFinite(n) || n <= 0) return 25_000;
   return Math.min(90_000, Math.max(5_000, n));
@@ -160,7 +161,7 @@ export function sourceChallengeBudgetMs(raw: string | undefined = process.env.WE
  * the whole answer: Cloudflare's own interstitial often takes 20-40 s on a slow connection. `WEB_DL_SOURCE_SELF_CHALLENGE_MS`,
  * default 90 s (the full clamp), clamped to 5..90 s.
  */
-export function sourceSelfChallengeMs(raw: string | undefined = process.env.WEB_DL_SOURCE_SELF_CHALLENGE_MS): number {
+export function sourceSelfChallengeMs(raw: string | undefined = webdlRaw("sourceSelfChallengeMs")): number {
   const n = Math.floor(Number(raw));
   if (!Number.isFinite(n) || n <= 0) return 90_000;
   return Math.min(90_000, Math.max(5_000, n));

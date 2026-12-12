@@ -75,6 +75,10 @@ export function findAdapter(rawUrl: string | URL): HostAdapter | null {
 
 export const adapterIds = () => adapters.map((a) => a.id);
 
+/** The hosts the admin can pick from (id and label): the production list, plus a test adapter when one is registered. */
+export const adapterChoices = (): { id: string; label: string; domains: string[] }[] =>
+  allAdapters().map((a) => ({ id: a.id, label: a.label, domains: a.domains }));
+
 const slug = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
 
 /** Source server names that do not contain the adapter id. Everything else matches by id or label. */

@@ -43,6 +43,14 @@ export interface SavedCalibration extends CalibrationPoint {
 export const calibrationLabel = (c: SavedCalibration): string => `${c.pattern} · ${c.purpose}`;
 
 /**
+ * What a saved click is for, in plain words. The owner sees this next to every saved spot and in the live page, so a row of
+ * numbers never has to be decoded.
+ */
+export function calibrationPurposeLabel(purpose: CalibrationPurpose | string | null | undefined): string {
+  return purpose === "extract" ? "start the video" : "get past the captcha";
+}
+
+/**
  * What a saved click would be for, given how the automatic attempt ended. Null when the automatic attempt worked: a saved
  * click must never override a success. `challenge` when the captcha page stayed up, `extract` when the player asked for no
  * video file.

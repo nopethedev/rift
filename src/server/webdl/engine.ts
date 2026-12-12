@@ -14,6 +14,7 @@ import path from "node:path";
 import type { CapturedRequest, ChallengeInfo } from "./types";
 import { WebdlError } from "./types";
 import { boxProblem, readBoxSize } from "./resources";
+import { webdlConfig, webdlSidecarEnv } from "./config";
 
 export interface CaptureOptions {
   pageUrl: string;
@@ -257,7 +258,8 @@ const hostKey = (host: string) => host.replace(/[^a-z0-9]/gi, "_").toUpperCase()
  * blocks datacenter ranges (for example `WEB_DL_PROXY_VOE=http://user:pass@host:port`).
  */
 export function proxyForHost(host: string): string | undefined {
-  return process.env[`WEB_DL_PROXY_${hostKey(host)}`] || process.env.WEB_DL_PROXY || undefined;
+  // A per-host env var still wins (it is the narrowest setting), then the admin setting, then WEB_DL_PROXY.
+  return process.env[`WEB_DL_PROXY_${hostKey(host)}`] || webdlConfig().proxy || undefined;
 }
 
 /** Fresh-browser attempts per resolve (2 by default: a Turnstile that failed once rarely takes on the same context). */
@@ -322,7 +324,8 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
 
   const timeoutMs = opts.timeoutMs ?? (Number(process.env.WEB_DL_TIMEOUT_MS) || DEFAULT_TIMEOUT);
   const attempts = opts.attempts ?? captureAttempts();
-  const headless = opts.headless ?? headlessFrom(process.env.WEB_DL_HEADLESS);
+  // The admin setting wins over WEB_DL_HEADLESS, and it is read per capture: a change applies to the next row.
+  const headless = opts.headless ?? webdlConfig().headless;
   const noDisplay = headedDisplayError(headless);
   if (noDisplay) throw new WebdlError(noDisplay, 503, "no-display");
   // The browser-start guard: a box that cannot hold one browser fails here, in one sentence, before anything is spawned.
@@ -352,7 +355,13 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
   };
 
   // Own process group: a stop must kill the Python sidecar *and* the Camoufox browser it started, never leave one behind.
-  const child = spawn(camoufoxPython(), [camoufoxScript()], { stdio: ["pipe", "pipe", "pipe"], detached: true });
+  // The sidecar reads NOPECHA_KEY and NOPECHA_EXT_PATH from its environment: they come from the resolved settings, so a
+  // key saved on the admin page reaches the browser. `webdlSidecarEnv` never puts the key anywhere else.
+  const child = spawn(camoufoxPython(), [camoufoxScript()], {
+    stdio: ["pipe", "pipe", "pipe"],
+    detached: true,
+    env: webdlSidecarEnv(process.env, webdlConfig()),
+  });
   const killTree = () => {
     try {
       if (child.pid) process.kill(-child.pid, "SIGKILL");
@@ -390,7 +399,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     signal: exitBySignal,
     stderr: stderrTail(stderr),
     display: start?.display ?? process.env.DISPLAY ?? null,
-    headless: start?.headless ?? (opts.headless ?? headlessFrom(process.env.WEB_DL_HEADLESS)),
+    headless: start?.headless ?? (opts.headless ?? webdlConfig().headless),
     browserStarted,
     stage: stage?.stage ?? null,
   });
@@ -670,9 +679,10 @@ async function readFixture(file: string): Promise<CaptureResult> {
  * environment block prints this, because a missing addon is a common reason an image challenge stays unsolved.
  */
 export function nopechaStatus(): { loaded: boolean; detail: string } {
-  const path = (process.env.NOPECHA_EXT_PATH || "/opt/camoufox-addons/noptcha").trim();
-  const key = (process.env.NOPECHA_KEY || "").trim();
-  if (!key) return { loaded: false, detail: `not loaded (NOPECHA_KEY is not set) · addon folder ${path}` };
+  const config = webdlConfig();
+  const path = (config.nopechaExtPath || "/opt/camoufox-addons/noptcha").trim();
+  // The key itself is never returned: only whether there is one, and where it came from.
+  if (!config.nopechaKey.trim()) return { loaded: false, detail: `not loaded (NOPECHA_KEY is not set) · addon folder ${path}` };
   if (!existsSync(`${path}/manifest.json`)) return { loaded: false, detail: `not loaded (no manifest.json in ${path})` };
   return { loaded: true, detail: `loaded from ${path}` };
 }

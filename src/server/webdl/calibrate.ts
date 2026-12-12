@@ -11,7 +11,9 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
 import { HttpError } from "@/server/api";
+import { db } from "@/server/db";
 import { findAdapter } from "./hosts";
+import { lastPageForHost, pageUrlFromMagnet, type HostPage, type HostPageDeps } from "./calibrate-page";
 import { startCaptureSession, type CaptureSession } from "./engine";
 import {
   readPoint,
@@ -27,6 +29,10 @@ export interface CalibrationView {
   /** The host page this session opened, and what the click is for. */
   host: string | null;
   pageUrl: string | null;
+  /** The download row the owner started this from, when he did (`/admin/downloads`). */
+  downloadId: string | null;
+  /** Which record the page came from: a row, a saved click, or a URL he typed. */
+  pageFrom: HostPage["from"] | "url" | null;
   purpose: CalibrationPurpose | null;
   /** The browser is paused and waits for the admin's click. */
   waiting: boolean;
@@ -47,6 +53,8 @@ interface Session {
   id: string;
   host: string;
   pageUrl: string;
+  downloadId: string | null;
+  pageFrom: HostPage["from"] | "url";
   purpose: CalibrationPurpose;
   startedAt: number;
   waiting: boolean;
@@ -67,6 +75,8 @@ const idle = (): CalibrationView => ({
   active: false,
   host: null,
   pageUrl: null,
+  downloadId: null,
+  pageFrom: null,
   purpose: null,
   waiting: false,
   clicked: false,
@@ -84,6 +94,8 @@ export function calibrationView(): CalibrationView {
     active: session.outcome === "running",
     host: session.host,
     pageUrl: session.pageUrl,
+    downloadId: session.downloadId,
+    pageFrom: session.pageFrom,
     purpose: session.purpose,
     waiting: session.waiting,
     clicked: session.clicked,
@@ -105,6 +117,10 @@ export function startCalibration(input: {
   host: string;
   pageUrl: string;
   purpose: CalibrationPurpose;
+  /** The row the owner started this from, when he did. */
+  downloadId?: string | null;
+  /** Which record the page came from, for the one line the page shows. */
+  pageFrom?: HostPage["from"] | "url";
   role?: "ADMIN" | "USER";
   timeoutMs?: number;
   /** TEST ONLY: accept a page on 127.0.0.1/localhost, for the in-repo fixture host. Production never sets it. */
@@ -122,6 +138,8 @@ export function startCalibration(input: {
     id: randomUUID(),
     host: adapter.id,
     pageUrl: input.pageUrl,
+    downloadId: input.downloadId ?? null,
+    pageFrom: input.pageFrom ?? "url",
     purpose: input.purpose,
     startedAt: Date.now(),
     waiting: false,
@@ -180,6 +198,59 @@ export function startCalibration(input: {
       next.waiting = false;
     });
   return calibrationView();
+}
+
+/**
+ * Open a live page for a host without typing a URL: the owner picks the host and the purpose, and Rift finds the page.
+ *
+ * With a download id the row's own page is opened, whatever state that row is in (done, failed, waiting, running), so the
+ * owner can calibrate right after a row failed. Without one, the page comes from the newest row of that host, else from the
+ * newest saved click for it, else the call says no page is known yet. One session at a time, admin only, and the host
+ * adapter check of `startCalibration` still applies.
+ */
+export async function startCalibrationForHost(input: {
+  host: string;
+  purpose: CalibrationPurpose;
+  downloadId?: string | null;
+  role?: "ADMIN" | "USER";
+  timeoutMs?: number;
+  /** TEST ONLY: accept a page on 127.0.0.1/localhost, for the in-repo fixture host. Production never sets it. */
+  allowLocalHosts?: boolean;
+  /** TEST ONLY: replace the database lookups. */
+  deps?: Partial<HostPageDeps>;
+}): Promise<CalibrationView> {
+  if ((input.role ?? "ADMIN") !== "ADMIN") throw new HttpError(403, "Admin only");
+  if (isCalibrationRunning()) throw new HttpError(409, "a calibration is already running");
+  let host = (input.host ?? "").trim();
+  let page: HostPage | null = null;
+  if (input.downloadId) {
+    const row = await db.download.findUnique({ where: { id: input.downloadId }, select: { magnet: true } });
+    if (!row) throw new HttpError(404, "no such download row");
+    const pageUrl = pageUrlFromMagnet(row.magnet);
+    if (!pageUrl) throw new HttpError(400, "that row is not a host page: it has no page URL saved");
+    const adapter = findAdapter(pageUrl);
+    if (!adapter) throw new HttpError(400, `No host adapter handles ${new URL(pageUrl).hostname}.`);
+    if (!host) host = adapter.id;
+    page = { pageUrl, host: adapter.id, from: "download" };
+  } else {
+    page = await lastPageForHost(host, input.deps);
+  }
+  if (!page) {
+    throw new HttpError(
+      400,
+      `No page is known for ${host} yet: run one host download of ${host} first, then you can calibrate it any time.`,
+    );
+  }
+  return startCalibration({
+    host,
+    pageUrl: page.pageUrl,
+    purpose: input.purpose,
+    downloadId: input.downloadId ?? null,
+    pageFrom: page.from,
+    role: input.role,
+    timeoutMs: input.timeoutMs,
+    allowLocalHosts: input.allowLocalHosts,
+  });
 }
 
 /** The owner's click on the frame. The point is checked before it reaches the browser. */

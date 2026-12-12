@@ -3,8 +3,10 @@ import { route, parse, json } from "@/server/api";
 import { getTorrentManager } from "@/server/torrents/manager";
 import { withArt } from "@/server/download-art";
 import { mapTorrentError, readTorrentSource } from "@/server/admin-torrents";
-import { hostDownloadSpeeds, isHostDownload } from "@/server/webdl/manager";
+import { PAGE_PREFIX, hostDownloadSpeeds, isHostDownload } from "@/server/webdl/manager";
 import { handoffFor } from "@/server/webdl/handoff";
+import { findAdapter } from "@/server/webdl/hosts";
+import { db } from "@/server/db";
 
 const extra = z.object({
   selectedFiles: z.array(z.number().int().min(0)).max(10000).optional(),
@@ -20,12 +22,31 @@ const extra = z.object({
 export const GET = route("admin", async () => {
   const rows = await withArt(await getTorrentManager().list());
   const speeds = hostDownloadSpeeds();
+  // A host row's page URL is stored in its magnet (`webdl:<page>`): the row can be calibrated at any time with it.
+  const hostIds = rows.filter((d) => isHostDownload(d.infoHash)).map((d) => d.id);
+  const pages = hostIds.length
+    ? await db.download.findMany({ where: { id: { in: hostIds } }, select: { id: true, magnet: true } })
+    : [];
+  const pageById = new Map(
+    pages.map((p) => [p.id, p.magnet?.startsWith(PAGE_PREFIX) ? p.magnet.slice(PAGE_PREFIX.length) : null]),
+  );
   return {
-    downloads: rows.map((d) =>
-      isHostDownload(d.infoHash)
-        ? { ...d, host: true, downloadSpeed: speeds[d.id] ?? 0, uploadSpeed: 0, peers: 0, ratio: 0, eta: null, handoff: handoffFor(d.id) }
-        : d,
-    ),
+    downloads: rows.map((d) => {
+      if (!isHostDownload(d.infoHash)) return d;
+      const pageUrl = pageById.get(d.id) ?? null;
+      return {
+        ...d,
+        host: true,
+        pageUrl,
+        hostId: pageUrl ? findAdapter(pageUrl)?.id ?? null : null,
+        downloadSpeed: speeds[d.id] ?? 0,
+        uploadSpeed: 0,
+        peers: 0,
+        ratio: 0,
+        eta: null,
+        handoff: handoffFor(d.id),
+      };
+    }),
   };
 });
 

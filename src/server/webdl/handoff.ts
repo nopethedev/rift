@@ -8,14 +8,18 @@
 import "server-only";
 import { HttpError } from "@/server/api";
 import { readPoint, type CalibrationPoint } from "./calibration";
+import { webdlConfig } from "./config";
 
 export const HANDOFF_DEFAULT_SECONDS = 120;
 export const HANDOFF_MIN_SECONDS = 30;
 export const HANDOFF_MAX_SECONDS = 600;
 
-/** How long the owner gets to click: WEB_DL_HANDOFF_SECONDS, default 120 s, clamped 30..600. */
+/**
+ * How long the owner gets to click: the admin setting `WEB_DL_HANDOFF_SECONDS` (database value wins over the env value),
+ * default 120 s, clamped 30..600.
+ */
 export function handoffSeconds(): number {
-  const raw = Number(process.env.WEB_DL_HANDOFF_SECONDS);
+  const raw = webdlConfig().handoffSeconds;
   if (!Number.isFinite(raw) || raw <= 0) return HANDOFF_DEFAULT_SECONDS;
   return Math.min(HANDOFF_MAX_SECONDS, Math.max(HANDOFF_MIN_SECONDS, Math.round(raw)));
 }

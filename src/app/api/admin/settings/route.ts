@@ -4,6 +4,7 @@ import { mkdir } from "node:fs/promises";
 import { route, body, HttpError } from "@/server/api";
 import { getSettings, publicSettings, updateSettings, type Settings } from "@/server/settings";
 import { probeFfmpeg } from "@/server/transcode";
+import { applyWebdlSettings, nopechaKeyOrigin, webdlConfig, webdlEffective } from "@/server/webdl/config";
 
 const abs = z.string().trim().min(1).refine((p) => path.isAbsolute(p), "Must be an absolute path");
 
@@ -40,9 +41,25 @@ const schema = z.object({
   subtitleLanguages: z.array(z.string().regex(/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/)).min(1).max(8),
   webdlClearance: z.string().trim().max(4096),
   webdlClearanceUA: z.string().trim().max(512),
+  // The downloader settings: text, "" = not set (use the env var of the same name). The ranges are the ones each value is
+  // clamped to anyway, checked here so a typo never reaches a row.
+  webdlSourceChallengeMs: z.string().trim().regex(/^\d*$/, "A whole number of ms").refine((v) => !v || (Number(v) >= 5_000 && Number(v) <= 90_000), "5000 to 90000 ms"),
+  webdlSourceSelfChallengeMs: z.string().trim().regex(/^\d*$/, "A whole number of ms").refine((v) => !v || (Number(v) >= 5_000 && Number(v) <= 90_000), "5000 to 90000 ms"),
+  webdlHandoffSeconds: z.string().trim().regex(/^\d*$/, "A whole number of seconds").refine((v) => !v || (Number(v) >= 30 && Number(v) <= 600), "30 to 600 seconds"),
+  webdlBrowserConcurrency: z.string().trim().regex(/^\d*$/, "A whole number").refine((v) => !v || (Number(v) >= 1 && Number(v) <= 4), "1 to 4"),
+  webdlHeadless: z.enum(["", "true", "false"]),
+  webdlSourceTtlMs: z.string().trim().regex(/^\d*$/, "A whole number of ms").refine((v) => !v || (Number(v) >= 60_000 && Number(v) <= 2_592_000_000), "60000 to 2592000000 ms"),
+  webdlProxy: z.string().trim().max(500).refine((v) => !v || /^(https?|socks5):\/\//.test(v), "Must start with http://, https:// or socks5://"),
+  nopechaKey: z.string().trim().max(500),
+  nopechaExtPath: z.string().trim().max(500).refine((v) => !v || path.isAbsolute(v), "Must be an absolute folder path"),
 }).partial();
 
-export const GET = route("admin", async () => ({ settings: publicSettings(await getSettings()), ffmpeg: await probeFfmpeg() }));
+export const GET = route("admin", async () => ({
+  settings: publicSettings(await getSettings()),
+  ffmpeg: await probeFfmpeg(),
+  // Which downloader value is in force for each setting (database, environment or built-in), with the secrets masked.
+  webdl: webdlEffective(),
+}));
 
 export const PUT = route("admin", async ({ req }) => {
   const d = await body(req, schema);
@@ -53,11 +70,21 @@ export const PUT = route("admin", async ({ req }) => {
   if (d.opensubtitlesApiKey?.startsWith("••••")) delete patch.opensubtitlesApiKey;
   if (d.opensubtitlesPassword?.startsWith("••••")) delete patch.opensubtitlesPassword;
   if (d.webdlClearance?.startsWith("••••")) delete patch.webdlClearance;
+  // A masked secret from the page means "keep the stored value"; an empty field clears it and the env var applies again.
+  if (d.webdlProxy?.includes("••••")) delete patch.webdlProxy;
+  if (d.nopechaKey?.startsWith("••••")) delete patch.nopechaKey;
   // The Clear button sends an empty cookie: drop the user agent with it.
   if (d.webdlClearance !== undefined && !d.webdlClearance) patch.webdlClearanceUA = "";
   for (const dir of [...(d.libraryDirs ?? []), d.downloadDir, d.uploadDir].filter(Boolean) as string[]) {
     await mkdir(dir, { recursive: true }).catch((e) => { throw new HttpError(400, `Cannot create ${dir}: ${e.message}`); });
   }
   if (d.transcodeLadder) patch.transcodeLadder = [...new Set(d.transcodeLadder)].sort((a, b) => b - a);
-  return { settings: publicSettings(await updateSettings(patch)) };
+  const saved = await updateSettings(patch);
+  // Apply the downloader settings at once: the next row reads them, so no container recreate is needed. The log names
+  // where the NopeCHA key came from, never the key itself.
+  applyWebdlSettings(saved);
+  if (patch.nopechaKey !== undefined || patch.webdlProxy !== undefined) {
+    console.log(`[webdl] settings saved: ${nopechaKeyOrigin()} · proxy ${webdlConfig().proxy ? "set" : "not set"} · ${webdlConfig().browserConcurrency} browser(s) at once`);
+  }
+  return { settings: publicSettings(saved), webdl: webdlEffective() };
 });

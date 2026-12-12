@@ -20,6 +20,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { HttpError } from "@/server/api";
 import { db } from "@/server/db";
+import { webdlConfig } from "./config";
 import { camoufoxPython, capturePage, engineStatus, nopechaStatus } from "./engine";
 import { boxSummary, readBoxSize } from "./resources";
 import { resolveHostUrl } from "./resolve";
@@ -120,9 +121,11 @@ const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(
 const capLabel = (ms: number): string => (ms >= 60_000 ? `${Math.round(ms / 60_000)} minute cap` : `${ms} ms cap`);
 const sha256Of = (buffer: Buffer) => createHash("sha256").update(buffer).digest("hex");
 
-/** Which browser path this container is set up for. `WEB_DL_HEADLESS=false` means headed under Xvfb. */
+/**
+ * Which browser path this container is set up for. `WEB_DL_HEADLESS=false` (or the admin setting) means headed under Xvfb.
+ */
 export function selfCheckPath(): SelfCheckPath {
-  return process.env.WEB_DL_HEADLESS === "false" ? "headed" : "headless";
+  return webdlConfig().headless ? "headless" : "headed";
 }
 
 /** Everything the owner needs when he reports a problem. Each line answers "what did it run?" or "what is missing?". */

@@ -151,14 +151,35 @@ function sourceChallengePage(apiPath, origin, gate) {
   // presses the box twice, so a browser that clicks once, or only one round, stays stuck.
   const selfOnly = gate === "self";
   const twoRounds = gate === "rounds";
+  // `late` is the page the owner met on his own box: a spinner with no widget first, and the Turnstile box mounted about
+  // 5 s later, inside a cross-origin frame. Only a click inside that frame clears it.
+  const lateBox = gate === "late" || gate === "later";
+  // `late` mounts the box after 5 s (the owner's own page). `later` mounts it after 12 s, which is after the browser's
+  // first look, so only a wait that looks again can ever click it.
+  const lateDelay = gate === "later" ? 12000 : 5000;
+  const frameSrc = `${origin.replace("127.0.0.1", "localhost")}/turnstile/tick`;
   const clear =
     gate === "1"
       ? "hot.addEventListener('click', clearIt);"
       : selfOnly
         ? "setTimeout(clearIt, 8000);"
-        : twoRounds
+        : twoRounds || lateBox
           ? ""
           : "setTimeout(clearIt, 900);";
+  const late = lateBox
+    ? `
+setTimeout(function () {
+  var stage = document.getElementById('stage');
+  var f = document.createElement('iframe');
+  f.title = 'Challenge';
+  f.src = ${JSON.stringify(frameSrc)};
+  f.style.cssText = 'position:absolute;left:540px;top:300px;width:300px;height:100px;border:0';
+  stage.appendChild(f);
+}, ${lateDelay});
+addEventListener('message', function (e) {
+  if (e.data === 'fixture-tick') clearIt();
+});`
+    : "";
   const rounds = twoRounds
     ? `
 var presses = 0, note = document.getElementById('note');
@@ -168,7 +189,7 @@ hot.addEventListener('click', function () {
   if (note) note.textContent = 'Still verifying... (' + presses + ' click(s))';
 });`
     : "";
-  const widget = selfOnly
+  const widget = selfOnly || lateBox
     ? `<div id="checking" style="align-items:center;justify-content:center;flex-direction:column;gap:18px">
     <div id="ring" style="width:44px;height:44px;border:3px solid #555;border-top-color:#e6e6ee;border-radius:50%"></div>
     <div>Performing security verification</div>
@@ -193,7 +214,7 @@ function clearIt() {
   document.cookie = 'fixture_clear=1; path=/';
   location.replace('${apiPath}');
 }
-${clear}${rounds}
+${clear}${rounds}${late}
 </script>
 </body></html>`;
 }
@@ -226,6 +247,26 @@ document.getElementById('tick').addEventListener('click', function () {
 window.__fixtureChallengeFor = ${JSON.stringify(to)};
 </script>
 </body></html>`;
+}
+
+/** `/blocked/<id>`: the challenge text never goes away and no player ever appears. */
+  /**
+ * `/turnstile/tick`: the box inside the cross-origin frame of the `late` challenge. It clears the parent challenge with
+ * a message, because a cross-origin frame cannot touch the page around it. Its checkbox sits at 34 x, 44 y of the frame.
+ */
+function turnstileTickPage() {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Turnstile</title>
+<style>html,body{margin:0;background:#17171f;color:#ddd;font:13px system-ui,sans-serif}
+#tick{position:absolute;left:34px;top:44px;width:24px;height:24px;border:2px solid #555;border-radius:4px;background:#0b0b0f;cursor:pointer}
+#label{position:absolute;left:68px;top:46px}</style></head><body>
+<div id="tick" role="checkbox" aria-label="Verify you are human"></div>
+<div id="label">Verify you are human</div>
+<script>
+document.getElementById('tick').addEventListener('click', function () {
+  this.style.background = '#2e7d32';
+  parent.postMessage('fixture-tick', '*');
+});
+</script></body></html>`;
 }
 
 /** `/blocked/<id>`: the challenge text never goes away and no player ever appears. */
@@ -318,7 +359,11 @@ export async function startFixtureHost(opts = {}) {
               ? "self"
               : /^round/i.test(key)
                 ? "rounds"
-                : "";
+                : /^later/i.test(key)
+                  ? "later"
+                  : /^late/i.test(key)
+                    ? "late"
+                    : "";
         const body = Buffer.from(sourceChallengePage(apiPath, origin, gate), "utf8");
         res.writeHead(403, {
           "Content-Type": "text/html; charset=utf-8",
@@ -331,6 +376,12 @@ export async function startFixtureHost(opts = {}) {
       const wanted = (key || "abZBM").replace(/[^a-z0-9_-]/gi, "") || "abZBM";
       const body = JSON.stringify([{ link: `${origin}/v/${wanted}`, host: "luluvdoo.com", host_id: 68 }]);
       res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      return res.end(body);
+    }
+
+    if (kind === "turnstile" && segments[1] === "tick") {
+      const body = Buffer.from(turnstileTickPage(), "utf8");
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store" });
       return res.end(body);
     }
 
@@ -400,6 +451,13 @@ export async function startFixtureHost(opts = {}) {
     selfLinkUrl: (key = "self1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     /** The link call whose first round of clicks does nothing: only a later round (8 s on) clears it. */
     twoRoundLinkUrl: (key = "round2") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
+    /**
+     * The link call that shows a spinner first and mounts its tick box about 5 s later, inside a cross-origin frame: the
+     * page the owner met on his own box, where the row never clicked.
+     */
+    lateLinkUrl: (key = "late1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
+    /** The same page, but the box arrives after the browser's first look: only a wait that looks again clicks it. */
+    laterLinkUrl: (key = "later1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     /** The link call that 302s to the site root, where a click-only challenge waits: the redirected-endpoint case. */
     redirectedLinkUrl: (key = "redir1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     close: () =>

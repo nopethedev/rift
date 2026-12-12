@@ -24,6 +24,8 @@ const TICK = { x: 614 / 1280, y: 344 / 720, width: 1280, height: 720 };
 const SELF_NOTE = "challenge: waiting for cloudflare to clear itself (no checkbox on the page)";
 /** The words the row must show for a page with something to click. */
 const WIDGET_NOTE = "challenge: a tick box is on the page";
+/** The words the row must show while a spinner page is still looking for a tick box. */
+const WATCH_NOTE = "challenge: no tick box yet, the spinner page is still checking — watching";
 
 interface Host {
   origin: string;
@@ -86,7 +88,17 @@ describe.skipIf(!LIVE)("a spinner-only interstitial and a tick box, on the sourc
       45_000,
     );
     console.log(`[live] spinner row: ${namedWhileWaiting || naming?.note}`);
-    expect(namedWhileWaiting).toBe(SELF_NOTE);
+    // The first sentence names the spinner page; the wait then says in plain words that it is still looking for a box.
+    expect(namedWhileWaiting).toMatch(
+      /^(challenge: waiting for cloudflare to clear itself \(no checkbox on the page\)|challenge: no tick box yet, the spinner page is still checking — watching)$/,
+    );
+    const watching = await until(
+      "row says it is still watching for a tick box",
+      () => db.download.findUnique({ where: { id: job.id } }),
+      (r) => (r?.note ?? "").includes(WATCH_NOTE),
+      45_000,
+    );
+    console.log(`[live] spinner row while watching: ${watching?.note}`);
     // 2. There is nothing to click, so no waiting card is opened for it.
     expect(handoffFor(job.id)).toBeNull();
 
@@ -128,6 +140,48 @@ describe.skipIf(!LIVE)("a spinner-only interstitial and a tick box, on the sourc
     console.log(`[live] tick box row: ${row?.note}`);
     expect(row?.note ?? "").toContain(`${WIDGET_NOTE} — the browser's humanizer clicked it`);
     await deleteCalibration(saved.id);
+    await cancelHostDownload(job.id, { deleteFiles: true }).catch(() => {});
+  }, 400_000);
+
+  it("clicks the tick box that appears on the spinner page seconds later, inside its own frame", async () => {
+    // The page the owner met on his own box: a spinner with no widget first, the Turnstile box mounted after about 5 s
+    // inside a cross-origin frame. The row must not settle on "no widget" and wait forever: it clicks the box when it
+    // appears, at page coordinates taken through the frame, and the page clears.
+    forgetSourceSessions();
+    const job = await startHostDownload({ source: { key: "late1" }, allowLocalHosts: true, name: "late tick box challenge" });
+    const moved = await until(
+      "row reaches the host page",
+      () => db.download.findUnique({ where: { id: job.id } }),
+      (r) => r?.magnet === `webdl:${host.origin}/v/late1` || r?.status === "downloading" || r?.status === "imported",
+      240_000,
+    );
+    expect(["metadata", "downloading", "queued", "completed", "imported"]).toContain(moved?.status ?? "");
+    const row = await db.download.findUnique({ where: { id: job.id } });
+    console.log(`[live] late tick box row: ${row?.note}`);
+    // The box was on the page by the time the browser looked, so it is named as a tick-box page, and it was clicked.
+    expect(row?.note ?? "").toContain("challenge: a tick box is on the page — the browser's humanizer clicked it");
+    expect(row?.note ?? "").toContain("cleared after");
+    await cancelHostDownload(job.id, { deleteFiles: true }).catch(() => {});
+  }, 400_000);
+
+  it("keeps looking after the first look, and clicks a box that arrives later", async () => {
+    // Same page, but the box is mounted after the browser's first look. A wait that decides "no widget" once and settles
+    // never clicks it: this is the bug the owner saw. The row must say the box appeared, then that it was clicked.
+    forgetSourceSessions();
+    const job = await startHostDownload({ source: { key: "later1" }, allowLocalHosts: true, name: "late arrived box" });
+    const moved = await until(
+      "row reaches the host page",
+      () => db.download.findUnique({ where: { id: job.id } }),
+      (r) => r?.magnet === `webdl:${host.origin}/v/later1` || r?.status === "downloading" || r?.status === "imported",
+      240_000,
+    );
+    expect(["metadata", "downloading", "queued", "completed", "imported"]).toContain(moved?.status ?? "");
+    const row = await db.download.findUnique({ where: { id: job.id } });
+    console.log(`[live] late arrived row: ${row?.note}`);
+    expect(row?.note ?? "").toContain(
+      "challenge: the tick box appeared on the spinner page — the browser's humanizer clicked it",
+    );
+    expect(row?.note ?? "").toContain("cleared after");
     await cancelHostDownload(job.id, { deleteFiles: true }).catch(() => {});
   }, 400_000);
 

@@ -14,8 +14,32 @@ type S = {
   opensubtitlesApiKey: string; opensubtitlesUsername: string; opensubtitlesPassword: string; subtitleLanguages: string[];
   whisperEnabled: boolean; whisperAuto: boolean; whisperModel: string; whisperLanguage: string; whisperTranslate: boolean; whisperAccess: "admins" | "everyone"; discordClientId: string;
   webdlClearance: string; webdlClearanceUA: string; webdlClearanceSet?: boolean;
+  // Downloader settings the owner edits here: "" means "use the env var of the same name".
+  webdlSourceChallengeMs: string; webdlSourceSelfChallengeMs: string; webdlHandoffSeconds: string;
+  webdlBrowserConcurrency: string; webdlHeadless: string; webdlSourceTtlMs: string;
+  webdlProxy: string; webdlProxySet?: boolean; nopechaKey: string; nopechaKeySet?: boolean; nopechaExtPath: string;
 };
-interface Resp { settings: S; ffmpeg: { ffmpeg: string | null; ffprobe: string | null; worker: { hwaccels: string[] } | null } }
+/** Which downloader setting key belongs to which field on this page. */
+const WEBDL_FIELD: Record<string, keyof S> = {
+  sourceChallengeMs: "webdlSourceChallengeMs",
+  sourceSelfChallengeMs: "webdlSourceSelfChallengeMs",
+  handoffSeconds: "webdlHandoffSeconds",
+  browserConcurrency: "webdlBrowserConcurrency",
+  headless: "webdlHeadless",
+  sourceTtlMs: "webdlSourceTtlMs",
+  proxy: "webdlProxy",
+  nopechaKey: "nopechaKey",
+  nopechaExtPath: "nopechaExtPath",
+};
+/** The value in force, in the words the owner reads. */
+const WEBDL_ORIGIN: Record<string, string> = { database: "database value", environment: "environment value", default: "built-in default" };
+interface WebdlEffective { key: string; label: string; hint: string; env: string; value: string; source: string; secret: boolean }
+interface Resp {
+  settings: S;
+  ffmpeg: { ffmpeg: string | null; ffprobe: string | null; worker: { hwaccels: string[] } | null };
+  /** One row per downloader setting: the value in force, and whether it came from the database, the env or the default. */
+  webdl?: WebdlEffective[];
+}
 
 const WHISPER_LANGS: [string, string][] = [["en", "English"], ["es", "Spanish"], ["fr", "French"], ["de", "German"], ["it", "Italian"], ["pt", "Portuguese"], ["nl", "Dutch"], ["ru", "Russian"], ["pl", "Polish"], ["tr", "Turkish"], ["ar", "Arabic"], ["hi", "Hindi"], ["ja", "Japanese"], ["ko", "Korean"], ["zh", "Chinese"], ["sv", "Swedish"], ["uk", "Ukrainian"], ["id", "Indonesian"]];
 
@@ -241,6 +265,56 @@ export default function SettingsPage() {
             <Button variant="secondary" size="sm" onClick={clearClearance} disabled={!s.webdlClearanceSet && !s.webdlClearanceUA}>Clear cookie</Button>
             <span className="text-xs text-muted">{s.webdlClearanceSet || s.webdlClearanceUA ? "A clearance pair is stored." : "No clearance pair stored."}</span>
           </div>
+        </Card>
+
+        <Card className="space-y-4 xl:col-span-2">
+          <h2 className="font-semibold">Video-host downloader (Cloudflare)</h2>
+          <p className="text-xs text-muted">
+            These apply to the next row, without a container recreate. A value saved here wins over the environment
+            variable of the same name; an empty field means &ldquo;use the environment variable, else the built-in
+            default&rdquo;. The badge says which value is in force now.
+          </p>
+          <div className="grid gap-4 md:grid-cols-2">
+            {(data?.webdl ?? []).map((w) => {
+              const field = WEBDL_FIELD[w.key];
+              if (!field) return null;
+              const badge = <Badge tone={w.source === "database" ? "green" : w.source === "environment" ? "amber" : "default"}>{WEBDL_ORIGIN[w.source] ?? w.source}</Badge>;
+              if (w.key === "headless") {
+                return (
+                  <div key={w.key}>
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <span className="text-sm font-medium text-white/80">{w.label}</span>{badge}
+                    </div>
+                    <Select label="" aria-label={w.label} value={String(s[field])} onChange={(e) => set(field, e.target.value as never)}>
+                      <option value="">Use the environment value</option>
+                      <option value="true">Headless (no window)</option>
+                      <option value="false">Headed window (needs Xvfb)</option>
+                    </Select>
+                    <p className="mt-1 text-xs text-muted">{w.hint} Environment variable: <span className="font-mono">{w.env}</span>.</p>
+                  </div>
+                );
+              }
+              return (
+                <div key={w.key}>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="text-sm font-medium text-white/80">{w.label}</span>{badge}
+                  </div>
+                  <Input
+                    aria-label={w.label}
+                    type={w.secret ? "password" : "text"}
+                    autoComplete="off"
+                    value={String(s[field] ?? "")}
+                    onChange={(e) => set(field, e.target.value as never)}
+                  />
+                  <p className="mt-1 text-xs text-muted">{w.hint} Environment variable: <span className="font-mono">{w.env}</span>.</p>
+                </div>
+              );
+            })}
+          </div>
+          <p className="text-xs text-muted">
+            A masked value is kept as it is when you save. Clear a field to fall back to the environment variable. The
+            NopeCHA key is never shown again and never written to a log or a row.
+          </p>
         </Card>
 
         <Card className="space-y-4">
