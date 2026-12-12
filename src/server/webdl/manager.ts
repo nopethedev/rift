@@ -551,8 +551,7 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
               console.error(`[webdl] calibration not saved for ${r.stream.host}: ${err instanceof Error ? err.message : String(err)}`);
             });
           }
-          const view = ctx.handle.view();
-          if (view.state === "cleared") await note(view.note);
+          // The cleared note was already written by the hand-off event: do not repeat the same line twice.
         }
         await finish();
       } catch (e) {

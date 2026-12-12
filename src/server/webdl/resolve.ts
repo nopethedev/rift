@@ -4,7 +4,7 @@
  */
 import { findAdapter, adapterIds, noAdapterReason } from "./hosts";
 import { getClearance } from "./clearance";
-import { calibrationPurposeFor, findCalibration, markCalibrationUsed } from "./calibration";
+import { calibrationPurposeFor, findCalibration, markCalibrationUsed, type SavedCalibration } from "./calibration";
 import { capturePage, type CaptureOptions, type CaptureResult, type CaptureSession, type HandoffEvent } from "./engine";
 import { fetchPlaylist, isLivePlaylist, isMasterPlaylist, isMediaPlaylist, parseMasterPlaylist, playlistDuration } from "./media";
 import { WebdlError, challengeSentence, type HostAdapter, type ResolvedStream } from "./types";
@@ -67,6 +67,33 @@ export function assertPublicUrl(raw: string, opts: { allowLocalHosts?: boolean }
     throw new WebdlError("Local and private network addresses are not allowed.", 400);
   }
   return u;
+}
+
+/**
+ * One rule for the host name of a saved click: the page's host name, and an older row saved under the adapter id still
+ * matches. The pattern decides the page, the purpose decides the use, and the newest matching row wins.
+ */
+export async function savedClickFor(
+  adapter: { id: string },
+  pageUrl: string,
+): Promise<SavedCalibration | null> {
+  const host = pageHostName(pageUrl);
+  for (const purpose of ["challenge", "extract"] as const) {
+    for (const name of host === adapter.id ? [host] : [host, adapter.id]) {
+      const hit = await findCalibration({ host: name, url: pageUrl, purpose });
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+/** The host name of a page, or the raw text when it is not a URL. */
+function pageHostName(pageUrl: string): string {
+  try {
+    return new URL(pageUrl).hostname;
+  } catch {
+    return pageUrl;
+  }
 }
 
 export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}): Promise<ResolveResult> {
@@ -137,10 +164,7 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
   // The owner's saved click for this host and page. The sidecar puts it down only where the page needs a click (a
   // challenge up, or no player and no challenge), so a healthy page ignores it, and a page he cleared by hand opens
   // straight away on the next row instead of waiting again.
-  const savedClick = opts.capture
-    ? null
-    : (await findCalibration({ host: adapter.id, url: pageUrl, purpose: "challenge" })) ??
-      (await findCalibration({ host: adapter.id, url: pageUrl, purpose: "extract" }));
+  const savedClick = opts.capture ? null : await savedClickFor(adapter, pageUrl);
   let capture: CaptureResult = opts.capture
     ? await opts.capture(pageUrl, adapter)
     : await runCapture(savedClick ? { calibration: { x: savedClick.x, y: savedClick.y, purpose: "challenge" } } : {});
@@ -175,7 +199,9 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
   const calibrationPurpose = calibrationPurposeFor({ found: !!stream, challenge: capture.challenge });
   if (!opts.capture && calibrationPurpose && !capture.calibrationUsed) {
     const purpose = calibrationPurpose;
-    const saved = await findCalibration({ host: adapter.id, url: pageUrl, purpose });
+    const saved =
+      (await findCalibration({ host: pageHostName(pageUrl), url: pageUrl, purpose })) ??
+      (await findCalibration({ host: adapter.id, url: pageUrl, purpose }));
     if (saved) {
       console.log(`[webdl] ${adapter.label}: automatic attempt failed, using the saved ${purpose} calibration for ${saved.domain}`);
       const again = await runCapture({ calibration: { x: saved.x, y: saved.y, purpose } });

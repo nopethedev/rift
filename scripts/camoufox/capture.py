@@ -935,25 +935,24 @@ async def watch_page(
     deadline = time.monotonic() + budget_s
     # A positive content signal, bounded by the budget: an empty page must not eat the whole attempt.
     content_budget = min(CONTENT_SIGNAL_MAX_S, max(1.0, deadline - time.monotonic()))
-    signal, waited = await wait_for_content(page, content_budget)
+    # The click the owner saved for this host and page goes down first, before any automatic attempt and before any
+    # hand-off: one saved click that matches must never cost him a second wait.
+    signal, waited = "", 0.0
+    saved_point = JOB.get("calibration") or {}
+    if saved_point.get("purpose") in ("challenge", "extract") and await apply_point(page, saved_point):
+        signal, waited = await wait_for_content(page, min(10.0, content_budget))
+        if signal:
+            emit({"type": "calibration", "used": "challenge", "url": page.url})
+            log(f"the saved click opened the page after {waited} s: no automatic attempt, no hand-off")
+    if not signal:
+        signal, waited = await wait_for_content(page, content_budget)
     if not signal:
         # A bare page with no player and no challenge can still be one the owner opens with a click. A real job asks him
         # before it gives up; a capture with no handoff (self check, test mode) keeps the old, fast answer.
         if JOB.get("handoffMs") and not JOB.get("calibrate"):
-            # A click the owner made on this host before: put it on the same spot of this page, in this browser.
-            saved_point = JOB.get("calibration") or {}
-            if saved_point.get("purpose") in ("challenge", "extract") and await apply_point(page, saved_point):
-                await extra_media_wait(page, requests, (settle_ms / 1000) + 12, rng)
-                if requests:
-                    emit({"type": "calibration", "used": "challenge", "url": page.url})
-                    signal = "saved click"
-                    log("the saved click opened the player: no click needed this time")
-            if signal == "saved click":
-                pass
-            else:
-                emit_stage("extraction", page.url, "page had no player and no challenge: waiting for your click")
-                log(f"stage extraction ({page.url}): no content signal after {waited} s, asking the owner for a click")
-                state = await handoff(page, requests, rng, state)
+            emit_stage("extraction", page.url, "page had no player and no challenge: waiting for your click")
+            log(f"stage extraction ({page.url}): no content signal after {waited} s, asking the owner for a click")
+            state = await handoff(page, requests, rng, state)
             if not requests:
                 reason = "page had no player and no challenge"
                 emit_stage("extraction", page.url, reason)

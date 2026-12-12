@@ -153,10 +153,22 @@ The browser build is needed only by the sidecar. The app does not use it, and th
 
 CI builds `docker/webdl/Dockerfile` on every push to main and pushes it to `ghcr.io/nopethedev/rift-webdl` with `:main`
 and `:sha-<short>` tags (the `webdl` job in `.github/workflows/docker.yml`; amd64 only, skipped on pull requests, and
-docs-only pushes are ignored by the trigger). That job has not been run yet: no Actions runner here, so the first real
-build is still to come. Pull it after CI has built it once, and either run the whole app from it:
+docs-only pushes are ignored by the trigger). Both packages are public. The video-host image has no `latest` tag by
+design; only the app image has one. Pull it after CI has built the commit, and either run the whole app from it:
 
 ```bash
+# Both tags of a commit, with the sha- prefix the registry uses. A bare short sha answers 404 and looks like a missing
+# image, so use the script (or add sha- by hand).
+scripts/check-image-tags.sh ba3f926
+# rift      ghcr.io/nopethedev/rift:sha-ba3f926         200
+# rift      ghcr.io/nopethedev/rift:latest             200
+# rift-webdl ghcr.io/nopethedev/rift-webdl:sha-ba3f926  200
+# rift-webdl ghcr.io/nopethedev/rift-webdl:main        200
+
+A 404 here is usually the request, not the registry. The tag name needs the `sha-` prefix, and the video-host image is a
+single OCI manifest, so the `Accept` header must include `application/vnd.oci.image.manifest.v1+json`; without it the
+registry answers 404 `MANIFEST_UNKNOWN`. The script sends both.
+
 docker pull ghcr.io/nopethedev/rift-webdl:main
 docker run -d --name rift -p 3000:3000 -p 4100:4100 \
   -v rift-data:/app/data -v rift-media:/media ghcr.io/nopethedev/rift-webdl:main
@@ -576,9 +588,13 @@ When the page opens, the same job goes on from that page and the row says `clear
 
 ![Cleared by hand: the same row finishes with the real file](images/admin-downloads-handoff-cleared.png)
 
-The click is saved for that host and page pattern. A later job puts it down by itself and says `used saved calibration for <host>`.
+The click is saved for that host and the page's first path segment. The next job on the same host puts it down before any
+automatic attempt: it never enters `waiting`, and the row says `used saved calibration for <host>`.
 
 ![The next job: the saved click is used, no waiting](images/admin-downloads-handoff-second-job.png)
+
+The two rows above are from one run: the first was cleared by hand after 2 s, the second used that saved click with no
+waiting, and both finished at 8 388 608 bytes with sha256 `13f08f59e8cc…`.
 
 Nobody clicks in the time left: the row fails with `challenge: unsolved after N s — no click came`, the queue carries on
 and the browser closes. The waiting state lives on the server, so a page reload shows the same row and a fresh frame.
