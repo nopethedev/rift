@@ -1141,6 +1141,13 @@ media URL, and the headers needed to replay it.
   Only one step is running at a time; when the run ends no step stays running.
 - **The clearance step** is `pass` only when a `cf_clearance` cookie is saved and this run replayed it. Without one the
   step is `info` with the sentence "no clearance saved: the browser must pass the challenge", never a green pass.
+- **A failed request is never just "fetch failed".** Every network failure names the URL that was called, the HTTP status
+  when there was one, the real cause (DNS, connection refused, connection reset, timeout, TLS, proxy, Cloudflare block),
+  how long it waited and how many attempts it made, and then one thing to do next. A row adds the request it made:
+  `… (request: https://primesrc.me/api/v1/l?key=…)`. The same sentence goes to the server log, so `docker logs rift`
+  shows it too. Transient failures (connection reset, timeout, HTTP 5xx) are retried three times with a short backoff;
+  a 4xx is never retried. When `WEB_DL_PROXY` or `WEB_DL_PROXY_<HOST>` is set, the plain Node request to the source is
+  skipped: only the browser path runs, because a Node request cannot use the proxy and must not go out direct.
 - **Servers tried:** every row carries its own state, drawn as that state's badge: `pending` (not started yet),
   `running` (its browser is open), `resolved`, or `failed` (with the real reason). A row can never show `failed` before
   it started, and the badge always matches its sentence. The summary line counts resolved, failed and not reached from

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetSourceSessions, fetchSourceJson, type SessionDeps } from "./session";
 import type { CaptureResult } from "../engine";
 import { CHALLENGE_HTML, MOVIE_LINK } from "./fixtures";
@@ -36,6 +36,7 @@ function deps(overrides: Partial<SessionDeps> = {}) {
 
 describe("source session strategies", () => {
   beforeEach(() => forgetSourceSessions());
+  afterEach(() => vi.unstubAllEnvs());
 
   it("strategy 1: uses the cleared context and never starts a plain request", async () => {
     const { d } = deps();
@@ -93,6 +94,57 @@ describe("source session strategies", () => {
     expect(again.strategy).toBe("cached-clearance");
     expect(d.capture).toHaveBeenCalledTimes(1);
     expect(d.http).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the cause when the plain request throws, and still lets the browser finish the call", async () => {
+    const reset = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+    });
+    const captureMock = vi
+      .fn()
+      .mockResolvedValueOnce(capture({ json: [{ url: URL_L, ...challenge, strategy: "same-context" }] }))
+      .mockResolvedValueOnce(capture({ json: [{ url: URL_L, ...json, strategy: "navigate" }] }));
+    const { d } = deps({
+      capture: captureMock,
+      http: vi.fn(async () => {
+        throw reset;
+      }),
+    });
+    const res = await fetchSourceJson(URL_L, d);
+    expect(res.strategy).toBe("navigate");
+  });
+
+  it("names the URL and the socket cause when every strategy fails, never a bare 'fetch failed'", async () => {
+    const reset = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+    });
+    const { d, persist } = deps({
+      capture: vi.fn(async () => capture({ json: [{ url: URL_L, ...challenge, strategy: "same-context" }] })),
+      http: vi.fn(async () => {
+        throw reset;
+      }),
+    });
+    const error = (await fetchSourceJson(URL_L, d).catch((e: unknown) => e)) as Error;
+    expect(error.message).toContain(URL_L);
+    expect(error.message).toContain("read ECONNRESET");
+    expect(error.message).not.toMatch(/^fetch failed$/);
+    expect(persist).toHaveBeenCalledTimes(1);
+  });
+
+  it("never sends the plain request when a proxy is set for the source", async () => {
+    vi.stubEnv("WEB_DL_PROXY", "http://proxy.local:8080");
+    try {
+      const { d } = deps({
+        capture: vi.fn(async () => capture({ json: [{ url: URL_L, ...challenge, strategy: "same-context" }] })),
+        http: vi.fn(async () => json),
+      });
+      const error = (await fetchSourceJson(URL_L, d).catch((e: unknown) => e)) as Error;
+      // The browser path (which honours the proxy) is the only one used.
+      expect(d.http).not.toHaveBeenCalled();
+      expect(error.message).toMatch(/a proxy is set for the source/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("never turns a challenge into JSON", async () => {

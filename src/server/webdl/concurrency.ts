@@ -42,9 +42,15 @@ export async function runWithConcurrency<T, R>(
 
 const NOT_REACHED = "not reached:";
 
-/** Drop the clearance tag and keep the first clause, so equal failures group together. */
+/**
+ * Drop the clearance tag, the request URL and keep the first clause, so equal failures group together: two rows stopped
+ * by the same stop are one reason, not one reason per host link.
+ */
 export function reasonKey(reason: string): string {
-  const text = reason.replace(/^(with|no) clearance · /, "").trim();
+  const text = reason
+    .replace(/\s*\(request: [^)]*\)\s*$/, "")
+    .replace(/^(with|no) clearance · /, "")
+    .trim();
   const first = text.split(/ · |\. /)[0].trim().replace(/\.$/, "");
   // Keep the whole line on one screen at 1280 px: the page shows it as a single line under the run.
   return first.length > 60 ? `${first.slice(0, 57)}…` : first;

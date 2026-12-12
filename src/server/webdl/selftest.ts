@@ -14,9 +14,10 @@ import { capturePage, type CaptureResult } from "./engine";
 import { assertPublicUrl } from "./resolve";
 import { clearanceStatus, getClearance } from "./clearance";
 import { notReachedReason, runWithConcurrency, summarizeRows, testConcurrency, waitingReason } from "./concurrency";
-import { primesrcProvider } from "./sources/primesrc";
+import { primesrcLinkUrl, primesrcProvider, primesrcSearchUrl } from "./sources/primesrc";
+import { describeRequestFailure } from "./sources/errors";
 import type { SourceServer } from "./sources/types";
-import { WebdlError, type HostAdapter, type ResolvedStream } from "./types";
+import { WebdlError, isWebdlError, type HostAdapter, type ResolvedStream } from "./types";
 import {
   defaultStore,
   fmtAge,
@@ -297,6 +298,16 @@ export function blockedReason(capture: CaptureResult, label: string): string {
   return `${label} loaded "${title}" but the player never asked for a video file (the link is dead or the player changed).`;
 }
 
+/**
+ * One sentence for a request that failed: the URL that was called, the cause and what to do next. A bare "fetch failed"
+ * is never shown: when the error carries no detail, it is classified here (DNS, refused, reset, timeout, TLS, HTTP).
+ */
+export function requestFailure(what: string, url: string, e: unknown): string {
+  // A sourceFetch failure already carries the URL, the status, the wait and the next step: print it as it is.
+  if (isWebdlError(e)) return e.message;
+  return describeRequestFailure({ what, url, error: e });
+}
+
 /** One short sentence for a step, no file paths and no class names: the admin reads the reason, not a trace. */
 export function plainReason(message: string): string {
   const first = message
@@ -328,8 +339,14 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   const sourceKey = keys.source(query, primesrcProvider.baseUrl());
   const sourceHit = await getEntry<SourceServer[]>(sourceKey, store);
   setStep(state, "source", { cache: cacheLabel(sourceHit), detail: cacheDetail(sourceHit) });
-  const servers = await lookup(query, { store });
-  if (!servers.length) return fail(state, "The source returned no servers for this id.");
+  let servers: SourceServer[];
+  try {
+    servers = await lookup(query, { store });
+  } catch (e) {
+    // Name the request and its real cause: the URL, the answer or the socket error, and the next step.
+    return fail(state, requestFailure("Source lookup", primesrcSearchUrl(query), e));
+  }
+  if (!servers.length) return fail(state, `Source lookup ${primesrcSearchUrl(query)} returned no servers for this id.`);
   setStep(state, "source", {
     state: "pass",
     detail: `${servers.length} server(s): ${servers.map((s) => s.name).join(", ")} · ${cacheDetail(sourceHit)}`,
@@ -442,7 +459,15 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
       winners.push({ index, adapter, stream: picked, pageUrl, linkHit: null });
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      state.servers[index] = { name: row.name, adapter: adapter.id, outcome: "failed", reason: `${clearanceTag} · ${plainReason(message)}`, mediaHost: null };
+      // The row also names the request that failed, so "fetch failed" alone can never be the whole story.
+      const request = override ? `the host page ${override}` : primesrcLinkUrl(row.key);
+      state.servers[index] = {
+        name: row.name,
+        adapter: adapter.id,
+        outcome: "failed",
+        reason: `${clearanceTag} · ${plainReason(message)} (request: ${request})`,
+        mediaHost: null,
+      };
     }
     return null;
   });
@@ -499,7 +524,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
     redirect: "follow",
     signal: AbortSignal.any([state.abort.signal, AbortSignal.timeout(20_000)]),
   }).catch((e: unknown) => {
-    throw new Error(`The media request failed: ${e instanceof Error ? e.message : String(e)}`);
+    throw new Error(requestFailure("Media request", stream.url, e));
   });
   // Read a bounded sample: a host that ignores Range must not push a whole film through memory.
   const MAX_PROBE_BYTES = 64 * 1024;
@@ -520,7 +545,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   const contentRange = probe.headers.get("content-range") ?? "";
   const rangeTotal = /\/\s*(\d+)\s*$/.exec(contentRange);
   if (probe.status !== 200 && probe.status !== 206) {
-    return fail(state, `The media URL answered HTTP ${probe.status}, so this is not a playable stream.`);
+    return fail(state, `The media URL ${stream.url} answered HTTP ${probe.status}, so this is not a playable stream.`);
   }
   if (first.length < 16) {
     return fail(state, `The media URL answered HTTP ${probe.status} but sent ${first.length} byte(s), so the stream is empty.`);

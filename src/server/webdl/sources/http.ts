@@ -8,12 +8,15 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { JsonResponse } from "./types";
+import { proxyForSource, sourceFetch } from "./errors";
 
 export interface ClearanceOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   /** Page the request pretends to come from (the API origin root by default). */
   referer?: string;
+  /** Log line for every retry and for the final failure (`docker logs`). */
+  log?: (line: string) => void;
 }
 
 /** Browser-like headers for a same-origin fetch from the source page. */
@@ -35,20 +38,26 @@ export function clearanceHeaders(url: string, cookies: string, userAgent: string
   };
 }
 
-/** One GET with the exported clearance. No redirect following: a redirect here means a challenge, not a new page. */
+/**
+ * One GET with the exported clearance. No redirect following: a redirect here means a challenge, not a new page.
+ * A network failure is retried when it is transient and always reported with its URL, cause and wait, never as the bare
+ * "fetch failed" Node prints.
+ */
 export async function fetchWithClearance(
   url: string,
   cookies: string,
   userAgent: string,
   opts: ClearanceOptions = {},
 ): Promise<JsonResponse> {
-  const fetchImpl = opts.fetchImpl ?? fetch;
-  const res = await fetchImpl(url, {
-    method: "GET",
-    redirect: "manual",
-    headers: clearanceHeaders(url, cookies, userAgent, opts.referer),
-    signal: AbortSignal.timeout(opts.timeoutMs ?? 20_000),
-  });
+  const { response: res } = await sourceFetch(
+    url,
+    {
+      method: "GET",
+      redirect: "manual",
+      headers: clearanceHeaders(url, cookies, userAgent, opts.referer),
+    },
+    { fetchImpl: opts.fetchImpl, timeoutMs: opts.timeoutMs ?? 20_000, log: opts.log, proxied: !!proxyForSource(url) },
+  );
   const body = await res.text();
   return { status: res.status, body, contentType: res.headers.get("content-type") ?? undefined };
 }

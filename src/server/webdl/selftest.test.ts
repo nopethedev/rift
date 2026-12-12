@@ -239,4 +239,49 @@ describe("test mode", () => {
     expect(final.servers.map((s) => s.outcome)).toEqual(["resolved", "failed"]);
     expect(final.summary).toContain("2 row(s) · 1 resolved · 1 failed · 0 not reached");
   });
+
+  it("names the source request, its real cause and the next step, never a bare 'fetch failed'", async () => {
+    const dns = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("getaddrinfo ENOTFOUND primesrc.me"), { code: "ENOTFOUND" }),
+    });
+    startSelfTest(
+      { id: "tt0241527", type: "movie" },
+      deps({
+        lookup: async () => {
+          throw dns;
+        },
+      }),
+    );
+    await selfTestSettled();
+    const final = selfTestView(0).run!;
+    expect(final.outcome).toBe("failed");
+    expect(final.steps[0].state).toBe("fail");
+    const detail = final.steps[0].detail;
+    // The URL that was called, the cause, and what the admin can do about it.
+    expect(detail).toContain("https://primesrc.me/api/v1/s?imdb=tt0241527&type=movie");
+    expect(detail).toContain("the DNS lookup failed");
+    expect(detail).toContain("ENOTFOUND");
+    expect(detail).toContain("1.1.1.1");
+    expect(detail).not.toBe("fetch failed");
+    // The step keeps its cache line and then the honest failure sentence; the run error is the sentence alone.
+    expect(detail).toContain("cache miss — ");
+    expect(final.error).toContain("the DNS lookup failed");
+    expect(final.error).not.toBe("fetch failed");
+  });
+
+  it("names the link request in the row when the source link call fails", async () => {
+    startSelfTest(
+      { id: "tt0241527", type: "movie" },
+      deps({
+        link: async () => {
+          throw new Error("the page never answered");
+        },
+      }),
+    );
+    await selfTestSettled();
+    const final = selfTestView(0).run!;
+    expect(final.servers[0].outcome).toBe("failed");
+    expect(final.servers[0].reason).toContain("the page never answered");
+    expect(final.servers[0].reason).toContain("request: https://primesrc.me/api/v1/l?key=k1");
+  });
 });

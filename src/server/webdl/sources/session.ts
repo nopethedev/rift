@@ -15,8 +15,9 @@
  */
 import { capturePage, type CaptureResult } from "../engine";
 import { clearanceRejected, getClearance, type Clearance } from "../clearance";
-import { WebdlError } from "../types";
+import { WebdlError, isWebdlError } from "../types";
 import { fetchWithClearance, persistSourceFailure } from "./http";
+import { describeRequestFailure, proxyForSource } from "./errors";
 import { isChallengeBody, type JsonResponse, type PageJson } from "./types";
 
 export type StrategyName = "same-context" | "clearance-http" | "navigate" | "cached-clearance";
@@ -157,8 +158,9 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   const log: string[] = [];
   if (preset) log.push(`saved clearance: ${preset.source === "env" ? "WEB_DL_CLEARANCE" : "Settings"}`);
 
-  // A previous call on this origin proved that the plain request works: do not start a browser again.
-  if (known?.plainHttp && seedCookie) {
+  // A previous call on this origin proved that the plain request works: do not start a browser again. (Not when a proxy
+  // is set: that cached answer came from a direct request this deployment may not allow.)
+  if (known?.plainHttp && seedCookie && !proxyForSource(url)) {
     log.push("cached clearance: plain HTTP request, no browser");
     const hit = await d.http(url, seedCookie, seedUa);
     if (!challenged(hit)) return { ...hit, strategy: "cached-clearance", clearance: usedPreset };
@@ -180,19 +182,37 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   log.push(`strategy 1 (same context) failed: ${reason1}`);
   if (usedPreset && (hit1?.status === 401 || hit1?.status === 403)) await dropClearance(d, hit1.status, url);
 
-  // 2. the clearance as a plain HTTP request
+  // 2. the clearance as a plain HTTP request — only when the request may go out the way the browser does. A Node request
+  // cannot use WEB_DL_PROXY, so a deployment that needs a proxy must never send this one direct.
   const session = sessions.get(origin)!;
+  const proxy = proxyForSource(url);
   let reason2 = "skipped (the browser exported no cookies)";
-  if (session.cookies) {
-    const hit2 = await d.http(url, session.cookies, session.userAgent);
-    reason2 = describe(hit2);
-    if (!challenged(hit2)) {
+  if (proxy) {
+    reason2 = "skipped (a proxy is set for the source and a plain request would bypass it)";
+    log.push(`strategy 2: ${reason2}`);
+    console.log(`[webdl] source ${origin}: strategy 2 (plain HTTP) ${reason2}`);
+  } else if (session.cookies) {
+    let hit2: JsonResponse | null = null;
+    try {
+      hit2 = await d.http(url, session.cookies, session.userAgent);
+      reason2 = describe(hit2);
+    } catch (e) {
+      // The sentence names the URL, the cause and the wait. A raw TypeError is classified here, never printed as
+      // "fetch failed".
+      reason2 = isWebdlError(e)
+        ? e.message
+        : describeRequestFailure({ what: "The plain source request", url, error: e });
+      log.push(`strategy 2 (clearance + plain HTTP) could not run: ${reason2}`);
+    }
+    if (hit2 && !challenged(hit2)) {
       session.plainHttp = true;
       log.push(`strategy 2 (clearance + plain HTTP): ${reason2}`);
       return { ...hit2, strategy: "clearance-http", clearance: usedPreset };
     }
-    log.push(`strategy 2 (clearance + plain HTTP) failed: ${reason2}`);
-    if (usedPreset && (hit2.status === 401 || hit2.status === 403)) await dropClearance(d, hit2.status, url);
+    if (hit2) {
+      log.push(`strategy 2 (clearance + plain HTTP) failed: ${reason2}`);
+      if (usedPreset && (hit2.status === 401 || hit2.status === 403)) await dropClearance(d, hit2.status, url);
+    }
   } else {
     log.push(`strategy 2: ${reason2}`);
   }
