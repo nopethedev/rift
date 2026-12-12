@@ -1,11 +1,11 @@
 import { route } from "@/server/api";
-import { selfCheckView, startSelfCheck, stopSelfCheck } from "@/server/webdl/selfcheck";
+import { selfCheckViewWithEnv, startSelfCheck, stopSelfCheck } from "@/server/webdl/selfcheck";
 
 /**
  * The self check of /admin/test: the button starts it, the page polls it.
  * GET is safe to poll; POST starts one run (409 while one is running); DELETE stops it.
  */
-export const GET = route("admin", async () => ({ selfCheck: selfCheckView() }));
+export const GET = route("admin", async () => ({ selfCheck: await selfCheckViewWithEnv() }));
 
 export const POST = route("admin", async () => ({ selfCheck: startSelfCheck() }));
 

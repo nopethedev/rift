@@ -9,6 +9,15 @@ export const maxJobsFrom = (raw: string | undefined = process.env.WEB_DL_MAX_JOB
   return Number.isFinite(n) && n >= 1 ? n : 2;
 };
 
+/**
+ * `WEB_DL_BROWSER_CONCURRENCY`, default 1, never above 4. How many rows may hold a browser at the same time: a second
+ * Camoufox on a small box is the fastest way to get both killed for memory.
+ */
+export const browserConcurrencyFrom = (raw: string | undefined = process.env.WEB_DL_BROWSER_CONCURRENCY): number => {
+  const n = Math.floor(Number(raw));
+  return Number.isFinite(n) && n >= 1 ? Math.min(4, n) : 1;
+};
+
 /** A row in one of these states is the same job; starting the page again returns it instead of a second copy. */
 export const isReusableStatus = (status: string): boolean => status === "queued" || status === "downloading" || status === "metadata";
 

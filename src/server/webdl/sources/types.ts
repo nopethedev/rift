@@ -10,6 +10,7 @@
 import { WebdlError } from "../types";
 import type { ChallengeInfo } from "../types";
 import type { HandoffEvent } from "../engine";
+import { maskSourceUrl } from "../mask";
 
 /**
  * The hand-off the source API shares with the host pages: pause a stalled challenge for the owner's click. A provider
@@ -139,21 +140,41 @@ export function bodySnippet(body: string, max = 200): string {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
-/** `text/html`, `application/json`, or a plain word when the source sent no content type. */
-const contentTypeOf = (res: JsonResponse): string => res.contentType?.split(";")[0]?.trim() || "no content type";
+/**
+ * The one sentence a failed source call gives. It always names what came back, in this order: the cause, the endpoint
+ * URL (key masked), the HTTP status, the content type and the first 200 characters of the body. A challenge page says so
+ * in the owner's words and is never called a JSON error. The row appends the Calibrations line.
+ */
+export function sourceFailureText(input: {
+  /** `challenge` when the body is a challenge page, `not-json` when the endpoint answered something else. */
+  kind: "challenge" | "not-json";
+  url?: string;
+  status: number;
+  contentType?: string;
+  body: string;
+  /** What the browser did about the challenge, when it tried: `no checkbox could be clicked`. */
+  cause?: string;
+}): string {
+  const at = input.url ? maskSourceUrl(input.url) : "the source endpoint";
+  const type = input.contentType?.split(";")[0]?.trim() || "no content type";
+  const snippet = bodySnippet(input.body) || "(empty body)";
+  const why = input.cause?.trim() ? ` (${input.cause.trim()})` : "";
+  const head =
+    input.kind === "challenge"
+      ? `cloudflare challenge on the source endpoint — click to clear${why}`
+      : "the source endpoint did not answer JSON";
+  return `${head} · ${at} · HTTP ${input.status} · ${type} · ${snippet}`;
+}
 
 /**
  * Parse a provider response, with one clear error for a challenge and one for anything else. The content type is not
- * checked: the body decides. A body that is not JSON reports its content type and the first 200 characters, because the
- * source can answer HTML, plain text or a partial error page and the owner needs to see which.
+ * checked: the body decides. Every failure names the endpoint (key masked), the status, the content type and the first
+ * 200 characters, because the source can answer HTML, plain text or a partial error page and the owner needs to see which.
  */
-export function parseProviderJson<T>(res: JsonResponse, what: string): T {
-  const type = contentTypeOf(res);
-  const snippet = bodySnippet(res.body);
+export function parseProviderJson<T>(res: JsonResponse, what: string, url?: string): T {
   if (isChallengeBody(res.body, res.status)) {
     throw new WebdlError(
-      `${what}: the source answered with a challenge page (HTTP ${res.status}) instead of the data we asked for. ` +
-        `The browser session did not pass Cloudflare. It answered ${type}: ${snippet || "(empty body)"}`,
+      `${what}: ${sourceFailureText({ kind: "challenge", url, status: res.status, contentType: res.contentType, body: res.body })}`,
       502,
       "source-challenge",
     );
@@ -162,7 +183,7 @@ export function parseProviderJson<T>(res: JsonResponse, what: string): T {
     return JSON.parse(res.body) as T;
   } catch {
     throw new WebdlError(
-      `${what}: the source answered ${type}, not JSON: ${snippet || "(empty body)"}`,
+      `${what}: ${sourceFailureText({ kind: "not-json", url, status: res.status, contentType: res.contentType, body: res.body })}`,
       502,
       "source-bad-json",
     );

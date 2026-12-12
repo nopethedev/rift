@@ -18,6 +18,7 @@ export function envRows(env: SelfCheckEnv | null): Array<{ label: string; value:
     { label: "display", value: env.display ?? "not set" },
     { label: "browser", value: env.browser },
     { label: "ffmpeg", value: env.ffmpeg },
+    ...(env.box ? [{ label: "container", value: env.box }] : []),
     { label: "nopecha", value: env.nopecha },
     { label: "commit", value: env.commit },
     { label: "image", value: env.image },

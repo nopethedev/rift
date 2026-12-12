@@ -39,7 +39,35 @@ import re
 import sys
 import threading
 import time
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlparse, urlsplit, urlunsplit
+
+# Query names that carry a credential. A source URL is shown to the owner (row, frame label, error, log), so the value
+# becomes `***`: the endpoint stays readable and the key never lands in a screenshot.
+SECRET_PARAMS = ("key", "token", "api_key", "apikey", "auth", "password", "secret", "sig", "signature", "session")
+
+
+def mask_url(url: str) -> str:
+    """The URL with every credential in its query replaced by `***`. Not a URL: returned unchanged."""
+    text = str(url or "")
+    try:
+        parts = urlsplit(text)
+    except Exception:  # noqa: BLE001
+        return text
+    if not parts.query:
+        return text
+    pairs = []
+    for pair in parts.query.split("&"):
+        name = pair.split("=", 1)[0]
+        if "=" in pair and name.lower() in SECRET_PARAMS:
+            pairs.append(f"{name}=***")
+        else:
+            pairs.append(pair)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "&".join(pairs), parts.fragment))
+
+
+# In API mode this is the endpoint the call asks for, masked. Every frame and the waiting card show it, so the owner sees
+# `/api/v1/l?key=***` and not the site root a redirect happened to land on.
+API_ENDPOINT = ""
 
 MEDIA_RE = re.compile(r"\.(m3u8|mpd|mp4|m4v|webm|ts)(?:$|[?#])", re.I)
 PLAYLIST_RE = re.compile(r"\.(m3u8|mpd)(?:$|[?#])", re.I)
@@ -896,8 +924,11 @@ async def wait_for_content(page, bound_s: float) -> tuple[str, float]:
 
 
 def safe_url(page) -> str:
+    """The URL to show for this page: the API endpoint in API mode, else the page's own URL. Always masked."""
+    if API_ENDPOINT:
+        return API_ENDPOINT
     try:
-        return page.url
+        return mask_url(page.url)
     except Exception:  # noqa: BLE001 - a closed page has no URL
         return ""
 
@@ -1189,22 +1220,6 @@ async ([urls, referrer]) => {
 }
 """
 
-# Fallback for navigation: same origin, cookies and clearance as the browser session.
-FETCH_JS = """
-async (urls) => {
-  const out = [];
-  for (const u of urls) {
-    try {
-      const r = await fetch(u, { credentials: "include", headers: { accept: "application/json" } });
-      out.push({ url: u, status: r.status, body: (await r.text()).slice(0, 300000), type: r.headers.get("content-type") || "" });
-    } catch (e) {
-      out.push({ url: u, status: 0, body: String(e), type: "" });
-    }
-  }
-  return out;
-}
-"""
-
 
 async def wait_challenge_cleared(page, seconds: float) -> bool:
     """Give a managed challenge time to pass on its own. True when the challenge page is gone."""
@@ -1221,64 +1236,85 @@ def looks_like_json(text: str) -> bool:
     return head in ("{", "[")
 
 
-async def fetch_json_in_page(page, url: str, rng: random.Random, deadline: float) -> dict:
-    """Ask for one API URL inside the browser.
+def browser_died_hard(error: Exception) -> bool:
+    """Did the browser itself die (crash, SIGKILL, out of memory)?
 
-    A plain in-page `fetch` looks like an XHR to the WAF, so the link endpoint answers it with a challenge. A normal
-    navigation is treated as a page request and can be let through, so navigate first, read the rendered body, and if the
-    endpoint answers with a challenge page, solve that challenge on the spot and ask again. Only then fall back to `fetch`.
+    A retry after that only doubles the memory the first one lost, so the sidecar stops and says so instead of starting a
+    second browser on the box that just failed. A navigation timeout or a challenge that stayed up is retried.
     """
-    short = url.split("?")[0]
-    for attempt in (1, 2):
-        try:
-            response = await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
-            status = response.status if response else 0
-            content_type = (response.headers.get("content-type") if response else "") or ""
-            text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
-            if looks_like_json(text) or (200 <= status < 300 and "json" in content_type.lower()):
-                return {"url": url, "status": status, "body": text[:300000], "type": content_type}
+    text = f"{type(error).__name__}: {error}".lower()
+    marks = (
+        "targetclosed",
+        "target closed",
+        "crashed",
+        "sigkill",
+        "signal 9",
+        "out of memory",
+        "browser has been closed",
+        "has been closed",
+        "browser closed",
+    )
+    return any(mark in text for mark in marks)
 
-            if await challenge_present(page):
-                # A managed challenge often passes by itself once its JavaScript has run: wait before clicking anything.
-                if await wait_challenge_cleared(page, min(12.0, max(3.0, deadline - time.monotonic()))):
-                    log(f"{short}: the challenge cleared itself; asking again")
-                    if attempt == 1:
-                        continue
-                else:
-                    state, reason = "unsolved", ""
-                    # The owner already proved where the tick box is: his saved click goes first, and this job never waits.
-                    if JOB.get("calibration"):
-                        state, reason, _how, _secs = await solve_challenge(page, rng, deadline)
-                        log(f"{short}: challenge {state} with the saved click ({reason or 'no click needed'})")
-                        if attempt == 1 and state != "unsolved":
-                            continue
-                    log(f"{short}: saved click for this page: {'yes' if JOB.get('calibration') else 'no'}")
-                    # A real job with no click on file: the owner gets the waiting card, and his click goes into THIS page.
-                    if state == "unsolved" and JOB.get("handoffMs") and not JOB.get("calibrate"):
-                        log(f"{short} answered with a challenge (HTTP {status}): asking the owner for one click")
-                        await handoff(page, [], rng, "unsolved")
-                        if not await challenge_present(page):
-                            state = "solved"
-                        # The click cleared it: that page has the JSON now. One more pass reads it.
-                        if attempt == 1 and state == "solved":
-                            continue
-                    if state == "unsolved":
-                        log(f"{short} answered with a challenge (HTTP {status}); clicking it and retrying")
-                        state, reason, _how, _secs = await solve_challenge(page, rng, deadline)
-                        log(f"{short}: challenge {state} ({reason or 'no click needed'})")
-                        if attempt == 1 and state != "unsolved":
-                            continue
-            log(f"navigation to {short} gave HTTP {status} ({content_type or 'no type'}); trying fetch")
-            break
-        except Exception as e:  # noqa: BLE001
-            log(f"navigation to {short} failed: {type(e).__name__}: {e}")
-            break
 
+async def navigate_endpoint(page, target: str, rng: random.Random, deadline: float) -> dict:
+    """Ask one endpoint for its answer: the exact URL, path and query included.
+
+    A WAF can answer the endpoint with a redirect to the site root and a challenge there. The root is never treated as the
+    answer: the endpoint URL is kept, and it is requested again once the page is cleared.
+    """
+    short = mask_url(target)
+    before = page.url
+    response = await page.goto(target, wait_until="domcontentloaded", timeout=45_000)
+    landed = page.url
+    if landed.rstrip("/") != target.rstrip("/"):
+        log(f"the endpoint {short} sent the browser to {mask_url(landed)}; the endpoint is kept")
+    status = response.status if response else 0
+    content_type = (response.headers.get("content-type") if response else "") or ""
+    text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
+    if looks_like_json(text) or (200 <= status < 300 and "json" in content_type.lower()):
+        return {"url": target, "status": status, "body": text[:MAX_BODY], "type": content_type}
+
+    if await challenge_present(page):
+        # A managed challenge often passes by itself once its JavaScript has run: wait before clicking anything.
+        if await wait_challenge_cleared(page, min(12.0, max(3.0, deadline - time.monotonic()))):
+            log(f"{short}: the challenge cleared itself; asking the endpoint again")
+        else:
+            state, reason = "unsolved", ""
+            # The owner already proved where the tick box is: his saved click goes first, and this job never waits.
+            if JOB.get("calibration"):
+                state, reason, _how, _secs = await solve_challenge(page, rng, deadline)
+                log(f"{short}: challenge {state} with the saved click ({reason or 'no click needed'})")
+            # A real job with no click on file: the owner gets the waiting card, and his click goes into THIS page.
+            if state == "unsolved" and JOB.get("handoffMs") and not JOB.get("calibrate"):
+                log(f"{short} answered with a challenge (HTTP {status}): asking the owner for one click")
+                await handoff(page, [], rng, "unsolved")
+                state = "solved" if not await challenge_present(page) else "unsolved"
+            if state == "unsolved":
+                log(f"{short} answered with a challenge (HTTP {status}); clicking it and asking again")
+                state, reason, _how, _secs = await solve_challenge(page, rng, deadline)
+                log(f"{short}: challenge {state} ({reason or 'no click needed'})")
+        # The endpoint is asked again, never the root the challenge bounced us to.
+        if page.url.rstrip("/") != target.rstrip("/"):
+            log(f"{short}: back to the endpoint, not {mask_url(page.url)}")
+        response = await page.goto(target, wait_until="domcontentloaded", timeout=45_000)
+        status = response.status if response else 0
+        content_type = (response.headers.get("content-type") if response else "") or ""
+        text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
+        if looks_like_json(text) or (200 <= status < 300 and "json" in content_type.lower()):
+            return {"url": target, "status": status, "body": text[:MAX_BODY], "type": content_type}
+        log(f"{short}: the endpoint answered HTTP {status} ({content_type or 'no type'}) after the challenge")
+
+    # Not JSON in the document: ask again from inside the cleared page (same cookies and clearance), from the endpoint.
+    if page.url.rstrip("/") != before.rstrip("/"):
+        log(f"{short}: asking the endpoint from the page at {mask_url(page.url)}")
     try:
-        results = await page.evaluate(FETCH_JS, [url])
-        return results[0]
+        results = await page.evaluate(FETCH_SAME_ORIGIN_JS, [[target], page.url])
+        item = results[0]
+        item["strategy"] = "same-context"
+        return item
     except Exception as e:  # noqa: BLE001
-        return {"url": url, "status": 0, "body": f"{type(e).__name__}: {e}", "type": ""}
+        return {"url": target, "status": 0, "body": f"{type(e).__name__}: {e}", "type": ""}
 
 
 def judge_api_answer(results: list[dict]) -> tuple[bool, str]:
@@ -1311,8 +1347,16 @@ async def run_api_main(
     deadline_ms: int = 0,
     frames: bool = False,
 ) -> int:
-    """Source API mode: pass the challenge once, then run the JSON GETs inside that cleared page."""
+    """Source API mode: open the exact endpoint, pass the challenge, then ask the endpoint again for its answer.
+
+    The browser is never parked on the origin root: `urls[0]` is the endpoint (path and query included), a redirect to the
+    root is only the challenge's address, and the endpoint is requested again once the page is clear.
+    """
+    global API_ENDPOINT
     from camoufox.async_api import AsyncCamoufox
+
+    # The row, the waiting card and every frame show this endpoint, masked, whatever the page does on the way.
+    API_ENDPOINT = mask_url(urls[0]) if urls else ""
 
     # The whole link call has one budget (deadline_ms, the source challenge budget). Attempts split what is left of it,
     # so a blocked challenge answers in seconds and never multiplies the wait by the number of attempts.
@@ -1341,33 +1385,29 @@ async def run_api_main(
                 # by itself when this page closes, so a finished attempt leaves no frame task behind.
                 if frames:
                     asyncio.create_task(pump_frames(page, asyncio.Event()))
-                nav_ms = int(max(5_000, min(60_000, (hard_end - time.monotonic()) * 1000)))
-                await page.goto(origin_url, wait_until="domcontentloaded", timeout=nav_ms)
                 await place_pointer(page)
-                log(f"api session on {page.url}")
-                state, reason, _how, _secs = await solve_challenge(page, rng, time.monotonic() + budget_s)
-                log(f"api session: challenge {state} ({reason or 'no challenge'})")
-                if frames:
-                    await emit_frame(page, "source")
                 results: list[dict] = []
+                state, reason = "none", ""
                 api_deadline = min(hard_end, time.monotonic() + budget_s)
-                for name in strategies or ["same-context"]:
-                    if name == "same-context":
-                        log("strategy 1: in-page fetch from the page that passed the challenge")
+                for name in strategies or ["navigate"]:
+                    if name == "navigate":
+                        log(f"strategy 1: navigate the tab to the endpoint {API_ENDPOINT}")
+                        data = []
+                        for target in urls:
+                            item = await navigate_endpoint(page, target, rng, api_deadline)
+                            item["strategy"] = "navigate"
+                            data.append(item)
+                        worked, reason = judge_api_answer(data)
+                        results = data
+                        state = "solved" if worked else "unsolved"
+                    elif name == "same-context":
+                        log(f"strategy 2: in-page fetch from the page at {mask_url(page.url)}")
                         data = await page.evaluate(FETCH_SAME_ORIGIN_JS, [urls, page.url])
                         for item in data:
                             item["strategy"] = "same-context"
                         worked, reason = judge_api_answer(data)
                         results = data
-                    elif name == "navigate":
-                        log("strategy 3: navigate the tab to the API URL")
-                        data = []
-                        for target in urls:
-                            item = await fetch_json_in_page(page, target, rng, api_deadline)
-                            item["strategy"] = "navigate"
-                            data.append(item)
-                        worked, reason = judge_api_answer(data)
-                        results = data
+                        state = "solved" if worked else "unsolved"
                     else:
                         worked, reason = False, f"unknown strategy {name}"
                         log(f"strategy {name}: {reason}")
@@ -1406,6 +1446,16 @@ async def run_api_main(
                     return 0
         except Exception as e:  # noqa: BLE001
             log(f"api attempt {n} failed: {type(e).__name__}: {e}")
+            if browser_died_hard(e):
+                log("not retrying: the browser was killed (SIGKILL — out of memory); a second browser would die the same way")
+                emit(
+                    {
+                        "type": "error",
+                        "message": "the browser was killed before the source endpoint answered; not retried: a second "
+                        + f"browser would need the same memory again: {type(e).__name__}: {str(e).splitlines()[0][:200]}",
+                    }
+                )
+                return 1
     emit({"type": "error", "message": "the source API never returned JSON from a cleared session"})
     return 1
 
@@ -1475,6 +1525,17 @@ async def main() -> int:
     # The first line of the run: which display the browser will use. The Node side repeats it if the sidecar dies.
     emit_start(headless)
     launch: dict = {"headless": headless, "humanize": humanize, "locale": locale}
+    # A small box must still hold one browser: no GPU work, no /dev/shm for shared surfaces, and a cache with a hard cap.
+    # Without these a headed Camoufox grows until the container kills it (SIGKILL — "out of memory").
+    launch["args"] = ["--disable-dev-shm-usage", "--disable-gpu"]
+    launch["firefox_user_prefs"] = {
+        "browser.cache.disk.enable": False,
+        "browser.cache.disk.capacity": 51_200,
+        "browser.cache.memory.capacity": 32_768,
+        "media.memory_cache_max_size": 16_384,
+        "browser.sessionhistory.max_total_viewers": 0,
+        "browser.tabs.unloadOnLowMemory": True,
+    }
     if not headless:
         # A real desktop window, not a fixed viewport: Camoufox then leaves the page at the window size it draws.
         launch["window"] = (1280, 800)
@@ -1520,6 +1581,15 @@ async def main() -> int:
             reason = f"{type(e).__name__}: {e}"
             reasons.append(f"attempt {n}: {reason}")
             log(f"attempt {n} failed: {reason}")
+            if browser_died_hard(e):
+                log("not retrying: the browser was killed (SIGKILL — out of memory); a second browser would die the same way")
+                emit(
+                    {
+                        "type": "error",
+                        "message": f"the browser was killed; not retried: a second browser would need the same memory again: {reason}",
+                    }
+                )
+                return 1
             continue
         reasons.append(f"attempt {n}: {result['reason']}")
         log(f"attempt {n}: {result['reason']}")

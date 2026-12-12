@@ -58,7 +58,10 @@ describe("PrimeSrc provider", () => {
       [movieSearchUrl]: { status: 403, body: CHALLENGE_HTML, contentType: "text/html" },
     });
     const error = (await primesrcProvider.lookup({ type: "movie", imdbId: "tt0110357" }, { fetchJson }).catch((e: unknown) => e)) as Error & { code?: string };
-    expect(error.message).toMatch(/challenge page \(HTTP 403\)/);
+    // A challenge page is named as one, with the endpoint (key masked) and the status, never a JSON error.
+    expect(error.message).toContain("cloudflare challenge on the source endpoint — click to clear");
+    expect(error.message).toContain("HTTP 403");
+    expect(error.message).toContain("/api/v1/s?imdb=tt0110357&type=movie");
     expect(error.code).toBe("source-challenge");
   });
 

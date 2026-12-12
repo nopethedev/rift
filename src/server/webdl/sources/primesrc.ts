@@ -102,7 +102,7 @@ export const primesrcProvider: SourceProvider = {
       produce: async () => {
         const res = await fetchJson(url);
         // `{ servers: [...] }` is what it answers today; a bare array of server rows is accepted too.
-        const data = parseProviderJson<{ servers?: RawServer[] } | RawServer[]>(res, `source lookup (${query.type})`);
+        const data = parseProviderJson<{ servers?: RawServer[] } | RawServer[]>(res, `source lookup (${query.type})`, url);
         const raw = Array.isArray(data) ? data : Array.isArray(data?.servers) ? data.servers : [];
         const servers: SourceServer[] = [];
         for (const s of raw) {
@@ -145,7 +145,7 @@ export const primesrcProvider: SourceProvider = {
             // The row's own live browser: a stalled source call pauses in the session the owner's click goes back into.
             session: opts.session,
           });
-    const payload = parseLinkPayload(parseProviderJson<unknown>(res, "source link"));
+    const payload = parseLinkPayload(parseProviderJson<unknown>(res, "source link", url));
     const link = payload.link;
     if (!link || !/^https?:\/\//i.test(link)) {
       throw new WebdlError("The source returned no host page for that key (dead key or region block).", 502, "source-no-link");

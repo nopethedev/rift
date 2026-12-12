@@ -16,3 +16,6 @@ next-env.d.ts
 
 # Python sidecar bytecode
 __pycache__/
+
+# Local UI proof media (seeded download folder)
+data-ui4

@@ -159,7 +159,7 @@ describe("source session strategies", () => {
     });
     const { d } = deps({ capture, http: vi.fn(async () => challenge), timeoutMs: 50 });
     await expect(fetchSourceJson(URL_L, d)).rejects.toThrow(
-      /^challenge: unsolved after [\d.]+ s: the source blocked the request: every strategy got a Cloudflare challenge/,
+      /^challenge: unsolved after [\d.]+ s: the source blocked the request on https:\/\/primesrc\.test\/api\/v1\/l\?key=\*\*\*: every strategy got a Cloudflare challenge/,
     );
     expect(capture).toHaveBeenCalledTimes(1);
   });

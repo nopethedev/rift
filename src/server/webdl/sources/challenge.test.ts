@@ -104,8 +104,9 @@ describe("a challenge on the source API", () => {
     const err = (await primesrcProvider
       .link("abc", { page: async () => ({ status: 403, body: CHALLENGE_HTML }) })
       .catch((e: Error) => e)) as Error;
-    expect(err.message).toContain("challenge page");
+    expect(err.message).toContain("cloudflare challenge on the source endpoint — click to clear");
     expect(err.message).toContain("HTTP 403");
+    expect(err.message).toContain("key=***");
     expect(err.message).not.toContain("not JSON");
   });
 

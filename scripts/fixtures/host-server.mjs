@@ -169,6 +169,36 @@ ${clear}
 </body></html>`;
 }
 
+/**
+ * `/?challenge=1&to=…`: the site root behind a click-only challenge. A 302 from the endpoint lands here, and the click
+ * clears the challenge in place. The page never navigates back: only the downloader can ask the endpoint again, which is
+ * exactly the behaviour a redirect to root must not lose.
+ */
+function rootChallengePage(to) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Fixture source</title>
+<style>${STAGE_CSS}
+#tick{position:absolute;left:600px;top:330px;width:28px;height:28px;border:2px solid #555;border-radius:4px;background:#17171f;cursor:pointer}
+#ticklabel{position:absolute;left:640px;top:334px;font-size:15px;color:#ddd}
+</style></head><body>
+<div id="stage">
+  <div id="challenge">
+    <div id="tick" role="checkbox" aria-label="Verify you are human"></div>
+    <div id="ticklabel">Verify you are human</div>
+  </div>
+</div>
+<script>
+document.getElementById('tick').addEventListener('click', function () {
+  document.cookie = 'fixture_clear=1; path=/';
+  var box = document.getElementById('challenge');
+  if (box) box.remove();
+  var stage = document.getElementById('stage');
+  if (stage) stage.textContent = 'Verified. The endpoint may be asked again.';
+});
+window.__fixtureChallengeFor = ${JSON.stringify(to)};
+</script>
+</body></html>`;
+}
+
 /** `/blocked/<id>`: the challenge text never goes away and no player ever appears. */
 function blockedPage(id) {
   return `<!doctype html><html><head><meta charset="utf-8"><title>Fixture blocked ${escapeHtml(id)}</title>
@@ -218,12 +248,15 @@ export async function startFixtureHost(opts = {}) {
     // `/file/<id>` and `/file/<id>.mp4` are the same file: the pages ask for the .mp4 name a real host would use.
     const id = (segments[1] ?? "abc").replace(/\.mp4$/i, "");
 
-    // The source site's own landing page: the browser opens it first, the way it opens primesrc.me.
+    // The source site's own landing page. With `challenge=1` it carries a click-only challenge: the endpoint answered
+    // 302 to here, and only a click in the tick box clears it.
     if (!kind) {
-      const body = Buffer.from(
-        '<!doctype html><html><head><meta charset="utf-8"><title>Fixture source</title></head><body><h1>Fixture source</h1></body></html>',
-        "utf8",
-      );
+      const to = url.searchParams.get("to") ?? "/";
+      const html =
+        url.searchParams.get("challenge") === "1"
+          ? rootChallengePage(to)
+          : '<!doctype html><html><head><meta charset="utf-8"><title>Fixture source</title></head><body><h1>Fixture source</h1></body></html>';
+      const body = Buffer.from(html, "utf8");
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": body.length });
       return res.end(body);
     }
@@ -238,6 +271,12 @@ export async function startFixtureHost(opts = {}) {
     // The source link call behind a challenge: a challenge page until the session clears it, then the link JSON.
     if (kind === "api" && segments[1] === "l") {
       const origin = `http://${req.headers.host ?? "127.0.0.1"}`;
+      const key = url.searchParams.get("key") ?? "";
+      // A key that starts with "redir": the endpoint answers 302 to the site root, whose challenge clears only on a click.
+      if (/^redir/i.test(key) && !/(?:^|;\s*)fixture_clear=1/.test(req.headers.cookie ?? "")) {
+        res.writeHead(302, { Location: `/?challenge=1&to=${encodeURIComponent(req.url ?? "/api/l")}`, "Cache-Control": "no-store" });
+        return res.end();
+      }
       if (!/(?:^|;\s*)fixture_clear=1/.test(req.headers.cookie ?? "")) {
         const apiPath = `${req.url ?? "/api/l"}`;
         // `gate=1`, or a key that starts with "gate": the challenge clears only on a click (the row waited for it).
@@ -252,8 +291,8 @@ export async function startFixtureHost(opts = {}) {
         });
         return res.end(body);
       }
-      const key = (url.searchParams.get("key") ?? "abZBM").replace(/[^a-z0-9_-]/gi, "") || "abZBM";
-      const body = JSON.stringify([{ link: `${origin}/v/${key}`, host: "luluvdoo.com", host_id: 68 }]);
+      const wanted = (key || "abZBM").replace(/[^a-z0-9_-]/gi, "") || "abZBM";
+      const body = JSON.stringify([{ link: `${origin}/v/${wanted}`, host: "luluvdoo.com", host_id: 68 }]);
       res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
       return res.end(body);
     }
@@ -320,6 +359,8 @@ export async function startFixtureHost(opts = {}) {
     linkUrl: (key = "abZBM") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     /** The link call whose challenge clears ONLY on a click: the source call that must pause a row. */
     gatedLinkUrl: (key = "abZBM") => `${origin}/api/l?gate=1&key=${encodeURIComponent(key)}`,
+    /** The link call that 302s to the site root, where a click-only challenge waits: the redirected-endpoint case. */
+    redirectedLinkUrl: (key = "redir1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     close: () =>
       new Promise((resolve) => {
         server.closeAllConnections?.();

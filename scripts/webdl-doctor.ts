@@ -53,6 +53,8 @@ async function main(): Promise<void> {
   const { adapters } = await import("../src/server/webdl/hosts");
   const { resolveConnections } = await import("../src/server/webdl/transfer");
   const { stateFileFor } = await import("../src/server/webdl/resume");
+  const { boxProblem, readBoxSize } = await import("../src/server/webdl/resources");
+  const { browserConcurrencyFrom } = await import("../src/server/webdl/queue");
 
   // Download folder: the setting when the database answers, else the same default the app uses.
   let downloadDir = process.env.DOWNLOAD_DIR || path.join(process.env.MEDIA_DIR || "./media", "downloads");
@@ -80,6 +82,15 @@ async function main(): Promise<void> {
 
   const engine = process.env.WEB_DL_ENGINE ?? "on";
   add(engine !== "off", `engine: ${engine}`, "WEB_DL_ENGINE=off: host downloads are disabled");
+
+  // The box the browser must fit in: the same check the first browser start uses.
+  const headless = (process.env.WEB_DL_HEADLESS ?? "").trim().toLowerCase() !== "false";
+  const box = readBoxSize();
+  const small = boxProblem(box, headless);
+  console.log(`memory limit: ${box.memoryMb === null ? "unknown" : `${box.memoryMb} MB`}`);
+  console.log(`/dev/shm: ${box.shmMb === null ? "unknown" : `${box.shmMb} MB`}`);
+  add(!small, `box for one ${headless ? "headless" : "headed"} browser: ${small ?? "big enough"}`, small ?? undefined);
+  console.log(`browsers at once: ${browserConcurrencyFrom()} (WEB_DL_BROWSER_CONCURRENCY)`);
 
   // Camoufox: the python package and the browser build it fetched.
   const python = process.env.CAMOUFOX_PYTHON || "python3";

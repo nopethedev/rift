@@ -13,6 +13,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { CapturedRequest, ChallengeInfo } from "./types";
 import { WebdlError } from "./types";
+import { boxProblem, readBoxSize } from "./resources";
 
 export interface CaptureOptions {
   pageUrl: string;
@@ -191,6 +192,16 @@ export function captureFailureText(ending: SidecarEnding, url: string, stageReas
   return sidecarFailureText({ ending, url, stageReason });
 }
 
+/**
+ * The signal that ended this capture, when one did (`SIGKILL` = the kernel or the container killed it, usually memory).
+ * A capture killed this way is never retried: a second browser needs the same memory the first one lost.
+ */
+export function killedBySignal(e: unknown): string | null {
+  const ending = (e as { ending?: SidecarEnding } | null | undefined)?.ending;
+  if (!ending) return null;
+  return exitSignal(ending.code, ending.signal);
+}
+
 /** The sidecar's own report of the display it will use, and of the moment the browser process is up. */
 interface SidecarStart {
   display: string | null;
@@ -304,6 +315,9 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
   const headless = opts.headless ?? headlessFrom(process.env.WEB_DL_HEADLESS);
   const noDisplay = headedDisplayError(headless);
   if (noDisplay) throw new WebdlError(noDisplay, 503, "no-display");
+  // The browser-start guard: a box that cannot hold one browser fails here, in one sentence, before anything is spawned.
+  const small = boxProblem(readBoxSize(), headless);
+  if (small) throw new WebdlError(small, 507, "box-too-small");
   const job = {
     url: opts.pageUrl,
     host: opts.host,

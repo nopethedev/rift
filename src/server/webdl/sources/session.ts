@@ -24,7 +24,8 @@ import { defaultStore, getEntry, keys, putEntry, ttlFor, type CacheStore } from 
 import { WebdlError, isWebdlError, type FrameSink } from "../types";
 import { fetchWithClearance, persistSourceFailure } from "./http";
 import { describeRequestFailure, proxyForSource } from "./errors";
-import { isChallengeBody, type JsonResponse, type PageJson } from "./types";
+import { isChallengeBody, sourceFailureText, type JsonResponse, type PageJson } from "./types";
+import { maskSourceUrl } from "../mask";
 
 export type StrategyName = "same-context" | "clearance-http" | "navigate" | "cached-clearance";
 
@@ -146,27 +147,37 @@ export function sourceChallengeBudgetMs(raw: string | undefined = process.env.WE
   return Math.min(90_000, Math.max(5_000, n));
 }
 
-/** The capture options for one source call, with the row's live session when the caller passed one down. */
+/**
+ * The capture options for one source call, with the row's live session when the caller passed one down.
+ *
+ * `pageUrl` is the endpoint itself, path and query included: the browser was once sent to the origin root to pass the
+ * challenge, so the owner watched `primesrc.me/` while the request was `/api/v1/l?key=…`. One attempt, because a second
+ * browser after a kill needs the memory the first one lost.
+ */
+export function sourceCaptureOptions(opts: SourceCaptureOptions): CaptureOptions {
+  return {
+    pageUrl: opts.url,
+    host: "source",
+    json: [opts.url],
+    strategies: opts.strategies,
+    cookies: opts.cookies,
+    userAgent: opts.userAgent,
+    timeoutMs: opts.timeoutMs ?? sourceChallengeBudgetMs(),
+    deadlineMs: opts.timeoutMs ?? sourceChallengeBudgetMs(),
+    attempts: 1,
+    frames: opts.frames,
+    onFrame: opts.onFrame,
+    onFrameError: opts.onFrameError,
+    handoffMs: opts.handoffMs,
+    onHandoff: opts.onHandoff,
+    calibration: opts.calibration,
+  };
+}
+
 const captureFor = (deps: { capture?: SessionDeps["capture"]; session?: SessionDeps["session"] }): SessionDeps["capture"] =>
   deps.capture ??
   ((opts) => {
-    const options: CaptureOptions = {
-      pageUrl: `${opts.origin}/`,
-      host: "source",
-      json: [opts.url],
-      strategies: opts.strategies,
-      cookies: opts.cookies,
-      userAgent: opts.userAgent,
-      timeoutMs: opts.timeoutMs ?? sourceChallengeBudgetMs(),
-      deadlineMs: opts.timeoutMs ?? sourceChallengeBudgetMs(),
-      attempts: 2,
-      frames: opts.frames,
-      onFrame: opts.onFrame,
-      onFrameError: opts.onFrameError,
-      handoffMs: opts.handoffMs,
-      onHandoff: opts.onHandoff,
-      calibration: opts.calibration,
-    };
+    const options = sourceCaptureOptions(opts);
     // A row keeps this handle: its click goes into the page that is already waiting, never a fresh one.
     const live = deps.session?.(options);
     return live ? live.result : capturePage(options);
@@ -339,11 +350,17 @@ export async function fetchJsonFromPage(
   const click = cap.challengeClicked ? "the checkbox was clicked once and the page did not move on" : "no checkbox could be clicked";
   const withPair = preset ? " with the saved clearance" : "";
   // The measured time when the browser reported one, the budget otherwise. The sentence starts with the phrase the page
-  // and the rows show, so a blocked source is never a mystery and never a two-minute wait.
+  // and the rows show, so a blocked source is never a mystery and never a two-minute wait. It ends with the facts the
+  // owner needs to report the failure: the endpoint (key masked), the status, the content type and the first 200 chars.
   const took = cap.challengeInfo?.seconds;
   const seconds = (took && took > 0 ? took : Math.round(budgetMs / 1000)).toFixed(1);
+  const hit = cap.json[0];
+  const facts = hit
+    ? { status: hit.status, contentType: hit.contentType ?? undefined, body: hit.body }
+    : { status: cap.bodyText ? 200 : 0, contentType: "text/html", body: cap.bodyText ?? "" };
   throw new WebdlError(
-    `challenge: unsolved after ${seconds} s: the source's link page stayed behind a Cloudflare challenge (${click}${withPair}).`,
+    `challenge: unsolved after ${seconds} s — ` +
+      sourceFailureText({ kind: "challenge", url, ...facts, cause: `${click}${withPair}` }),
     502,
     "source-challenge",
   );
@@ -445,7 +462,7 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   if (!three) {
     const dir = await d.persist({ url, status: hit1?.status ?? 0, body: hit1?.body ?? "", log: log.filter((line) => !!line) });
     throw new WebdlError(
-      `challenge: unsolved after ${tookSeconds()} s: the source blocked the request: every strategy got a Cloudflare challenge instead of JSON ` +
+      `challenge: unsolved after ${tookSeconds()} s: the source blocked the request on ${maskSourceUrl(url)}: every strategy got a Cloudflare challenge instead of JSON ` +
         `(strategy 1: ${reason1}; strategy 2: ${reason2}; strategy 3: skipped, the challenge budget ran out). ` +
         `The last answer and the log are in ${dir}/l-failure.html.`,
       502,
@@ -473,7 +490,7 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   });
   const reason = [`strategy 1: ${reason1}`, `strategy 2: ${reason2}`, `strategy 3: ${reason3}`].join("; ");
   throw new WebdlError(
-    `challenge: unsolved after ${tookSeconds()} s: the source blocked the request: every strategy got a Cloudflare challenge instead of JSON (${reason}). ` +
+    `challenge: unsolved after ${tookSeconds()} s: the source blocked the request on ${maskSourceUrl(url)}: every strategy got a Cloudflare challenge instead of JSON (${reason}). ` +
       `The last answer and the log are in ${dir}/l-failure.html.`,
     502,
     "source-challenge",

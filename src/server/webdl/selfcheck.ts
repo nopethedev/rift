@@ -21,6 +21,7 @@ import { pathToFileURL } from "node:url";
 import { HttpError } from "@/server/api";
 import { db } from "@/server/db";
 import { camoufoxPython, capturePage, engineStatus, nopechaStatus } from "./engine";
+import { boxSummary, readBoxSize } from "./resources";
 import { resolveHostUrl } from "./resolve";
 import { downloadFile } from "./transfer";
 import { startHostDownload } from "./manager";
@@ -41,6 +42,8 @@ export interface SelfCheckEnv {
   ffmpeg: string;
   /** Is the NopeCHA addon in the browser profile: "loaded from <path>" or "not loaded (<why>)". */
   nopecha: string;
+  /** The container's memory and /dev/shm, and the one sentence when it cannot hold a browser. */
+  box?: string;
   /** Short git sha of the code in this image, or "unknown". */
   commit: string;
   /** The image tag the person deployed, when it was passed in as a variable, or "unknown". */
@@ -162,6 +165,8 @@ export async function detectEnvironment(): Promise<SelfCheckEnv> {
       const st = nopechaStatus();
       return st.loaded ? `loaded · ${st.detail}` : `not loaded · ${st.detail}`;
     })(),
+    // The same guard the browser start uses: a small box is named here, before a check wastes a browser on it.
+    box: boxSummary(readBoxSize(), selfCheckPath() !== "headed"),
     commit,
     image:
       process.env.IMAGE_TAG ||
@@ -171,6 +176,20 @@ export async function detectEnvironment(): Promise<SelfCheckEnv> {
       "unknown",
     node: process.version,
   };
+}
+
+/** The environment, read once a minute: the page polls, and the box does not change between two polls. */
+let envCache: { at: number; env: SelfCheckEnv } | null = null;
+
+/**
+ * The view with the environment filled in even when no run has happened yet: /admin/test then shows the container size
+ * and the guard sentence before a check wastes a browser on a box that cannot hold one.
+ */
+export async function selfCheckViewWithEnv(): Promise<SelfCheckView> {
+  const view = selfCheckView();
+  if (view.env) return view;
+  if (!envCache || Date.now() - envCache.at > 60_000) envCache = { at: Date.now(), env: await detectEnvironment() };
+  return { ...view, env: envCache.env };
 }
 
 /** The run as the admin page sees it: a plain copy, no timers or controllers. */

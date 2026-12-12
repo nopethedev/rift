@@ -56,7 +56,8 @@ describe("fetchJsonFromPage", () => {
         capture: capture({ bodyText: "Just a moment...", challenge: "unsolved", challengeClicked: true, cookies: "" }),
       }),
     ).rejects.toThrow(
-      /^challenge: unsolved after 90\.0 s: the source's link page stayed behind a Cloudflare challenge \(the checkbox was clicked once and the page did not move on\)\.$/,
+      // The cause first, then the endpoint (key masked), the status, the content type and the body.
+      /^challenge: unsolved after 90\.0 s — cloudflare challenge on the source endpoint — click to clear \(the checkbox was clicked once and the page did not move on\) · https:\/\/primesrc\.me\/api\/v1\/l\?key=\*\*\* · HTTP 200 · text\/html · Just a moment\.\.\.$/,
     );
   });
 
@@ -71,7 +72,7 @@ describe("fetchJsonFromPage", () => {
           challengeInfo: { state: "unsolved", how: "unsolved", seconds: 11.4 },
         }),
       }),
-    ).rejects.toThrow(/^challenge: unsolved after 11\.4 s: /);
+    ).rejects.toThrow(/^challenge: unsolved after 11\.4 s — cloudflare challenge on the source endpoint — click to clear/);
   });
 
   it("names that no checkbox could be clicked", async () => {
@@ -101,7 +102,7 @@ describe("the source challenge budget", () => {
         pageOf({ bodyText: "Just a moment...", challenge: "unsolved", challengeClicked: false, cookies: "" }),
     ) as unknown as SessionDeps["capture"];
     await expect(fetchJsonFromPage("https://primesrc.me/api/v1/l?key=abc", { capture })).rejects.toThrow(
-      /^challenge: unsolved after 25\.0 s: /,
+      /^challenge: unsolved after 25\.0 s — cloudflare challenge on the source endpoint/,
     );
     expect(capture).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 25_000 }));
   });

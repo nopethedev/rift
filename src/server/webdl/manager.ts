@@ -23,13 +23,14 @@ import { titleFromTmdb, type TmdbTitleData } from "./titles";
 import { listStates, readState, redactedHeaders, removeState, stateFileFor, type TransferState } from "./resume";
 import { cleanHlsTemp, downloadHls } from "./hls";
 import { resolveHostUrl, type ResolveResult } from "./resolve";
-import { startCaptureSession, type CaptureOptions, type CaptureSession, type HandoffEvent } from "./engine";
+import { killedBySignal, startCaptureSession, type CaptureOptions, type CaptureSession, type HandoffEvent } from "./engine";
+import { maskSourceUrl } from "./mask";
 import { clickHandoff, handoffSeconds, openHandoff, type HandoffHandle } from "./handoff";
 import { findCalibration, saveCalibration } from "./calibration";
 import { challengeSentence } from "./types";
 import { adapterForSourceName, mapSourceServers, type SourceServerView } from "./hosts";
 import { downloadFile } from "./transfer";
-import { JobQueue, maxJobsFrom, planSweep } from "./queue";
+import { JobQueue, browserConcurrencyFrom, maxJobsFrom, planSweep } from "./queue";
 import { hasJobFiles, removeJobTemp } from "./cleanup";
 import { primesrcProvider } from "./sources";
 import { primesrcLinkUrl } from "./sources/primesrc";
@@ -77,11 +78,24 @@ const g = globalThis as unknown as {
     queue: JobQueue;
     /** How to start a queued job when its slot comes. */
     runners: Map<string, () => void>;
+    /** The browser line: one browser per row, and only WEB_DL_BROWSER_CONCURRENCY rows at a time. */
+    browsers: JobQueue;
+    /** How to start a row that is waiting for a browser. */
+    browserRunners: Map<string, () => void>;
     /** Bytes per second, measured from progress updates. */
     speeds: Map<string, { bytes: number; at: number; bps: number }>;
   };
 };
-const state = (g.__riftWebdl ??= { resolutions: new Map(), byPage: new Map(), jobs: new Map(), queue: new JobQueue(maxJobsFrom()), runners: new Map(), speeds: new Map() });
+const state = (g.__riftWebdl ??= {
+  resolutions: new Map(),
+  byPage: new Map(),
+  jobs: new Map(),
+  queue: new JobQueue(maxJobsFrom()),
+  runners: new Map(),
+  browsers: new JobQueue(browserConcurrencyFrom()),
+  browserRunners: new Map(),
+  speeds: new Map(),
+});
 
 const maxJobs = () => maxJobsFrom();
 
@@ -101,6 +115,55 @@ export function hostDownloadSpeeds(): Record<string, number> {
   const out: Record<string, number> = {};
   for (const [id, s] of state.speeds) out[id] = Math.round(s.bps);
   return out;
+}
+
+/**
+ * Take a browser slot for a row, or put the row in line. One browser per row: the source call and the host page share it,
+ * and the row releases it in its `finally`, so a finished or failed row never keeps one alive.
+ */
+function startRowBrowser(id: string, run: () => void): boolean {
+  state.browserRunners.set(id, run);
+  const started = state.browsers.add(id);
+  if (!started) {
+    const where = `${state.browsers.size}/${state.browsers.limitValue} in use`;
+    console.log(`[webdl] ${id}: waiting for a free browser (#${state.browsers.position(id)}, ${where})`);
+    void db.download
+      .update({ where: { id }, data: { status: "queued", note: `waiting for a free browser · ${where}` } })
+      .catch(() => {});
+    return false;
+  }
+  run();
+  return true;
+}
+
+/** A row lost its browser: free the slot and start the next row in line. */
+function releaseBrowser(id: string): void {
+  state.browsers.finish(id);
+  state.browserRunners.delete(id);
+  pumpBrowsers();
+}
+
+/** Start the rows that waited for a browser while a slot is free. */
+function pumpBrowsers(): void {
+  for (;;) {
+    if (state.browsers.size >= state.browsers.limitValue) return;
+    const next = state.browsers.next();
+    if (!next) return;
+    const run = state.browserRunners.get(next);
+    state.browserRunners.delete(next);
+    if (!run) {
+      state.browsers.finish(next);
+      continue;
+    }
+    console.log(`[webdl] ${next}: starting with the free browser (${state.browsers.size}/${state.browsers.limitValue} in use)`);
+    try {
+      run();
+    } catch (e) {
+      console.error(`[webdl] could not start ${next}: ${errMsg(e)}`);
+      state.browsers.finish(next);
+      void db.download.update({ where: { id: next }, data: { status: "error", error: `Could not start: ${errMsg(e)}` } }).catch(() => {});
+    }
+  }
 }
 
 /** A job left a slot: forget it, then start the next one in line. */
@@ -349,6 +412,19 @@ function resolveNote(r: ResolveResult): string | undefined {
   return challengeSentence(info);
 }
 
+/** The row note from its parts: no repeats, no empty pieces, at most one line. */
+export function joinNotes(parts: Array<string | null | undefined>): string | null {
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const part of parts) {
+    const text = (part ?? "").trim();
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    kept.push(text);
+  }
+  return kept.length ? kept.join(" · ") : null;
+}
+
 /** A cached stream for the same page or URL, when one is still fresh (the "skip resolution" path). */
 export function cachedStream(key: string): ResolvedStream | undefined {
   const hit = state.byPage.get(key);
@@ -452,6 +528,10 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
 
   /** How the page was passed, when a hand came in: the row says it in place of the plain challenge line. */
   let handoffNote: string | null = null;
+  /** The source endpoint this row really asked (key masked), kept on the note so no browser is needed to see it. */
+  let sourceNote: string | null = null;
+  /** A saved click the row used on its own: the owner sees that the automatic path had his click. */
+  let calibrationNote: string | null = null;
 
   /** The rest of the job once the stream is known: the title, the folder, the row and the queue. */
   const finish = async (): Promise<HostDownloadView> => {
@@ -505,7 +585,7 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
       selectedFiles: null,
       files,
       error: null,
-      note: handoffNote ?? saved.note ?? null,
+      note: joinNotes([sourceNote, calibrationNote, handoffNote, saved.note]),
       tmdbId: input.tmdbId ?? null,
       mediaType: input.mediaType ?? null,
       season: input.season ?? null,
@@ -553,7 +633,9 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
         .update({ where: { id: jobId }, data: status ? { note: text, status } : { note: text } })
         .catch(() => {});
     };
-    void (async () => {
+    /** The whole resolve: the source call, then the host page, in this row's own browser. */
+    const runRow = (): void => {
+      void (async () => {
       try {
         const onHandoff = (e: HandoffEvent) => {
             if (e.phase === "waiting") {
@@ -623,10 +705,14 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
           ? await (async () => {
               // The source call runs in this row's own browser: it can pause, and the click goes into that page.
               const link = await linkFromSourceRow(input.source!.key, { ...shared, ...liveFrames });
-              if (link.calibrationUsed) {
-                handoffNote = `used saved calibration for ${pageHost(primesrcLinkUrl(input.source!.key))}`;
-                await note(handoffNote);
-              }
+              // One browser per row: the source browser is finished with, so it closes before the host page opens.
+              ctx.live?.stop();
+              ctx.live = null;
+              // The row says which URL it really asked, with the key masked: no need to open a browser to find out.
+              const endpoint = maskSourceUrl(primesrcLinkUrl(input.source!.key));
+              if (link.calibrationUsed) calibrationNote = `used saved calibration for ${pageHost(primesrcLinkUrl(input.source!.key))}`;
+              sourceNote = `source endpoint ${endpoint} answered a host page`;
+              await note(joinNotes([sourceNote, calibrationNote, handoffNote]) ?? sourceNote);
               const res = await resolveHostUrl(link.link, {
                 allowLocalHosts: input.allowLocalHosts,
                 linkSession: link,
@@ -639,7 +725,7 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
         saved = { at: Date.now(), stream: r.stream, title: r.capture.title, note: resolveNote(r) };
         // A click the owner made earlier on this host: the row says so, so he knows the automatic path used it.
         const usedSaved = r.stream.notes.find((n) => n.includes("used saved calibration"));
-        if (usedSaved) handoffNote = usedSaved;
+        if (usedSaved) calibrationNote = usedSaved;
         if (ctx.handle) {
           const point = ctx.handle.lastPoint();
           if (point) {
@@ -656,14 +742,17 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
         await finish();
       } catch (e) {
         // The row says what really stopped it: the stage the browser named, or the challenge that timed out.
-        // A challenge failure ends with the one thing the owner can do: open Calibrations. The real ending stays in front.
-        const reason = rowErrorText(
+        // A browser the container killed for memory is never retried, and the row says why.
+        const killed = ctx.timedOut ? null : killedBySignal(e);
+        const base =
           ctx.timedOut
             ? handoffNotes.noClick(handoffSeconds())
             : e instanceof Error
               ? e.message
-              : String(e),
-        );
+              : String(e);
+        const retry = killed === "SIGKILL" ? " — not retried: the container killed the browser for memory, and one retry would need the same memory again" : "";
+        // A challenge failure ends with the one thing the owner can do: open Calibrations. The real ending stays in front.
+        const reason = rowErrorText(`${base}${retry}`);
         // A long stderr tail goes into the note, so nothing the sidecar said is dropped.
         const tail = ctx.timedOut ? null : stderrTailOf(e);
         await db.download
@@ -672,17 +761,22 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
         console.log(`[webdl] handoff row ${jobId} failed: ${reason}`);
       } finally {
         ctx.handle?.close();
+        // One browser per row: whatever happened above, this row holds no browser when it ends.
         ctx.live?.stop();
+        ctx.live = null;
         // The row ended: the watch stops with it, and its two small files go.
         await rm(frameFileFor(s.downloadDir, jobId), { force: true }).catch(() => {});
         await rm(frameMetaFileFor(s.downloadDir, jobId), { force: true }).catch(() => {});
+        releaseBrowser(jobId);
       }
-    })();
+      })();
+    };
+    const started = startRowBrowser(jobId, runRow);
     return {
       id: jobId,
       name: (input.name ?? "host page").slice(0, 120),
-      // The row is real and already visible: the page shows it as `metadata` until the browser answers or asks for a click.
-      status: "metadata",
+      // The row is real and already visible: `queued` while it waits for a free browser, else `metadata` until it answers.
+      status: started ? "metadata" : "queued",
       savePath: "",
       tempPath: tempFileFor(s.downloadDir, jobId),
     };
@@ -981,9 +1075,11 @@ function runFfmpegJob(input: TransferJobInput): void {
 
 /** Pause = stop the transfer (or leave the queue) and delete the partial files. A resume resolves the page again. */
 export async function pauseHostDownload(id: string): Promise<void> {
-  if (state.queue.waitingIds.includes(id)) {
+  if (state.queue.waitingIds.includes(id) || state.browsers.waitingIds.includes(id)) {
     state.queue.remove(id);
+    state.browsers.remove(id);
     state.runners.delete(id);
+    state.browserRunners.delete(id);
     const s = await getSettings();
     await removeJobTemp({ temp: tempFileFor(s.downloadDir, id) }).catch(() => {});
     await db.download.update({ where: { id }, data: { status: "paused", error: null } }).catch(() => {});
@@ -1033,6 +1129,9 @@ export async function resumeHostDownload(id: string): Promise<void> {
 export async function cancelHostDownload(id: string, opts: { deleteFiles: boolean }): Promise<void> {
   state.queue.remove(id);
   state.runners.delete(id);
+  state.browsers.remove(id);
+  state.browserRunners.delete(id);
+  pumpBrowsers();
   const job = state.jobs.get(id);
   if (job) {
     job.stopping = "cancelled";

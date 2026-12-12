@@ -202,6 +202,124 @@ page with `cleared by hand after 13 s` as its note.
 
 ![The Calibrations page at 430 px with one saved click](images/webdl-calibrations-430.png)
 
+## The box must fit the browser, and the endpoint is the page (2026-12-12)
+
+Two causes were behind the owner's row. One killed the browser; the other sent it to the wrong URL.
+
+### What killed it
+
+A headed Camoufox under Xvfb needs about 1.5 GB of memory and 512 MB of `/dev/shm`. Docker gives `/dev/shm` **64 MB** by
+default, and the browser then dies with `SIGKILL` in the middle of a resolve. The row said only that the browser did not
+finish, and the second attempt made it worse: it needed the same memory again.
+
+What changed:
+
+- The browser gets `--disable-dev-shm-usage`, `--disable-gpu` and a bounded disk cache, so one browser fits a small box.
+- One browser per row. A row holds it from the source call to the host page, and always closes it at the end.
+- `WEB_DL_BROWSER_CONCURRENCY` (default **1**) caps the rows that may hold a browser; the rest wait in line with
+  `waiting for a free browser · 1/1 in use`. `WEB_DL_MAX_JOBS` still caps the transfers.
+- A browser start that died by `SIGKILL` is **never retried**; the row says why. Only a navigation or challenge timeout is
+  retried.
+- Before the first browser, the container's memory limit and `/dev/shm` are read. If the box is too small, the row fails at
+  once with:
+
+```
+container too small: memory 7936 MB, /dev/shm 64 MB — a headed browser needs about 1.5 GB and --shm-size=1g. Run with --shm-size=1g --memory=2g
+```
+
+The same check is on `/admin/test` (the `container` row of the Environment block, shown before any run) and in
+`npm run webdl:doctor`:
+
+```
+memory limit: 7936 MB
+/dev/shm: 64 MB
+box for one headed browser: container too small: memory 7936 MB, /dev/shm 64 MB — a headed browser needs about 1.5 GB and --shm-size=1g. Run with --shm-size=1g --memory=2g
+browsers at once: 1 (WEB_DL_BROWSER_CONCURRENCY)
+```
+
+`docker run` needs both flags:
+
+```bash
+docker run -d --name rift \
+  -p 3000:3000 -p 4100:4100 \
+  --shm-size=1g --memory=2g \
+  -v rift-data:/app/data -v rift-media:/media \
+  ghcr.io/nopethedev/rift-webdl:main
+```
+
+`docker compose` needs the same two lines on the `web` service (both compose files in this repo have them):
+
+```yaml
+services:
+  web:
+    image: ghcr.io/nopethedev/rift-webdl:main
+    shm_size: 1gb
+    mem_limit: 2g
+```
+
+### Why the browser sat on the root
+
+`src/server/webdl/sources/session.ts` opened `origin + "/"` as the page and then ran the endpoint as a fetch inside it, so
+the live frame showed `primesrc.me/` while the request was `/api/v1/l?key=…`. A redirect to the root was treated as the
+address the browser was on, and the retry could stay there.
+
+Now:
+
+- The browser page **is** the endpoint, path and query included. The frame label, the waiting card and every error show it
+  with the key masked: `https://primesrc.me/api/v1/l?key=***`.
+- A `302` to the root with a challenge is only the challenge's address. The endpoint URL is kept, and it is requested again
+  once the page clears. The root is never the request.
+- The row note for a source call says which URL it asked:
+  `source endpoint https://primesrc.me/api/v1/l?key=*** answered a host page · cleared by hand after 5 s`.
+- The row error ends with the facts a person can report: cause, endpoint (key masked), HTTP status, content type and the
+  first 200 characters of the body. A challenge page is named as one:
+
+```
+challenge: unsolved after 25.0 s — cloudflare challenge on the source endpoint — click to clear (no checkbox could be clicked) · https://primesrc.me/api/v1/l?key=*** · HTTP 403 · text/html · <title>Just a moment...</title> … · open Calibrations to fix this host
+```
+
+A browser the container killed says so, and says that the retry was skipped:
+
+```
+sidecar exited no code (SIGKILL — likely out of memory: the container killed it) before stage nav at http://127.0.0.1:8899/blocked/abc — display: :98 (headed); the browser did not start — stderr: (no stderr) — not retried: the container killed the browser for memory, and one retry would need the same memory again
+```
+
+### Proof on the fixture host, with a real headed browser
+
+The fixture's `/api/l?key=redir…` answers `302` to `/`, whose challenge clears **only** on a click in its tick box and then
+stays there. The endpoint answers JSON only after that click, so the row can only continue if it asks the endpoint again.
+
+```
+✓ keeps the endpoint through the root challenge, then continues to the host page
+   the endpoint http://127.0.0.1:8899/api/l?key=*** sent the browser to http://127.0.0.1:8899/?challenge=1&to=…; the endpoint is kept
+   handoff: the page needs a click: waiting up to 600 s (challenge)
+   handoff: cleared by hand after 5 s; the same page goes on
+   api attempt 1: 1/1 JSON answer(s)
+   row: source endpoint http://127.0.0.1:8899/api/l?key=*** answered a host page · cleared by hand after 5 s
+   row: webdl:http://127.0.0.1:8899/v/redir1 → imported (8.0 MB, probe ok)
+```
+
+Run it yourself:
+
+```bash
+WEB_DL_HEADLESS=false DISPLAY=:99 WEB_DL_LIVE=1 CAMOUFOX_PYTHON=/opt/camoufox/bin/python \
+  npx vitest run src/server/webdl/source-endpoint.live.test.ts
+```
+
+The same row through the app (seeded admin, fixture host, headed browser under Xvfb):
+
+![The waiting row: the live frame label shows the masked endpoint, the root challenge is on screen, and the Send this click panel is open](images/webdl-source-endpoint-waiting.png)
+
+![After the click: the row note names the masked endpoint it fetched, and the frame label still shows it](images/webdl-source-endpoint-note.png)
+
+![The row finished: the source list parsed, the host page downloaded, and the file imported](images/webdl-source-endpoint-done.png)
+
+![A sidecar killed with SIGKILL: the row names the signal and says the retry was skipped](images/webdl-browser-killed.png)
+
+![The container guard on the Test mode page: the Environment block names the 64 MB /dev/shm and the exact fix](images/webdl-box-guard-test.png)
+
+![The container guard on a row: the row fails at once, before any browser starts](images/webdl-box-guard-row.png)
+
 ## Small pulls: the base image (2026-12-12)
 
 Every small patch used to pull about 3 GB, because the Camoufox browser sat in the same image layer as the code. The image
@@ -309,8 +427,12 @@ rest of the app is the same.
 ```bash
 docker build -f docker/webdl/Dockerfile -t rift-webdl .
 docker run -d --name rift-webdl -p 3000:3000 -p 4100:4100 \
+  --shm-size=1g --memory=2g \
   -v rift-data:/app/data -v rift-media:/media rift-webdl
 ```
+
+`--shm-size=1g --memory=2g` is required for the browser, not a preference. See
+[The box must fit the browser](#the-box-must-fit-the-browser-and-the-endpoint-is-the-page-2026-12-12).
 
 The image sets `CAMOUFOX_PYTHON=/opt/camoufox/bin/python`, `CAMOUFOX_SCRIPT=/app/scripts/camoufox/capture.py`,
 `WEB_DL_HEADLESS=true` and `XDG_CACHE_HOME=/opt/camoufox-cache`. The build runs `python -m camoufox fetch`, so the
@@ -345,6 +467,7 @@ registry answers 404 `MANIFEST_UNKNOWN`. The script sends both.
 
 docker pull ghcr.io/nopethedev/rift-webdl:main
 docker run -d --name rift -p 3000:3000 -p 4100:4100 \
+  --shm-size=1g --memory=2g \
   -v rift-data:/app/data -v rift-media:/media ghcr.io/nopethedev/rift-webdl:main
 ```
 
@@ -384,6 +507,7 @@ All settings are environment variables. No secrets are committed.
 | `WEB_DL_HUMANIZE` | `true` | Human-like mouse/scroll before the challenge click. |
 | `WEB_DL_TIMEOUT_MS` | `90000` | Budget for one page: load, challenge, first media request. |
 | `WEB_DL_MAX_JOBS` | `1` | Parallel host downloads. Each job uses one browser and one FFmpeg. |
+| `WEB_DL_BROWSER_CONCURRENCY` | `1` | Rows that may hold a browser at the same time (1–4). The rest wait with `waiting for a free browser`. One browser per row, always closed at the end. A too-small box fails the row before the browser starts; see [The box must fit the browser](#the-box-must-fit-the-browser-and-the-endpoint-is-the-page-2026-12-12). |
 | `WEB_DL_CHALLENGE_ATTEMPTS` | `3` | Fresh browser contexts per resolve when the challenge click does not take (1–4). |
 | `WEB_DL_CONNECTIONS` | `8` | Ranged segments downloaded at the same time, clamped to 1–16. `1` uses one connection (no parallel path). |
 | `WEB_DL_LOCALE` | `en-US` | Browser locale. |
@@ -415,6 +539,7 @@ for a headed run:
 ```bash
 docker run -d --name rift \
   -p 3000:3000 -p 4100:4100 \
+  --shm-size=1g --memory=2g \
   -v rift-data:/data -v rift-media:/media \
   -e WEB_DL_HEADLESS=false \
   ghcr.io/nopethedev/rift-webdl:main
