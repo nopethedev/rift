@@ -1007,8 +1007,8 @@ Five runs, each with a real Camoufox browser:
    sha256.
 2. **A seek.** `Range: bytes=<60%>-<+9>` answers `206` with `bytes 5033164-5033173/8388608`, and the same ten bytes are
    at that offset in the finished file. The transfer itself asked four segments, all `206`.
-3. **The page that never clears.** The sidecar spends its click budget and reports `challenge: unsolved` — 37.0 s in a
-   30 s attempt, no second browser, no endless wait.
+3. **The page that never clears.** The sidecar spends its click budget and reports `challenge: unsolved` — 36.4 / 37.0 / 38.9 s in a
+   30 s attempt over three runs, no second browser, no endless wait.
 4. **A saved calibration, then a second run.** On `?gate=1` the automatic search finds no media. A click at 10% / 20%
    (`calibration: { x: 0.1, y: 0.2, purpose: "extract" }`) opens the player and the capture says `calibrationUsed:
    "extract"`. The row is saved per host (`fixture`, domain `127.0.0.1`), a run for another host does not find it, and the
