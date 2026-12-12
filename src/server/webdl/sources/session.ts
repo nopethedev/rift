@@ -111,12 +111,30 @@ export async function fetchJsonFromPage(
     const text = (cap.bodyText ?? "").trim();
     // Navigating straight to the endpoint puts the JSON in the document itself.
     if ((text.startsWith("{") || text.startsWith("[")) && !isChallengeBody(text, 200)) {
-      return { status: 200, body: text, cookies: cap.cookies, userAgent: cap.userAgent, challengeClicked: cap.challengeClicked, strategy: "page", clearance: used };
+      return {
+        status: 200,
+        body: text,
+        cookies: cap.cookies,
+        userAgent: cap.userAgent,
+        challengeClicked: cap.challengeClicked,
+        challenge: cap.challengeInfo,
+        strategy: "page",
+        clearance: used,
+      };
     }
     // Otherwise the in-page fetch (same context, credentials included) is the answer.
     const hit = cap.json[0];
     if (hit && hit.status >= 200 && hit.status < 300 && !isChallengeBody(hit.body, hit.status)) {
-      return { status: hit.status, body: hit.body, cookies: cap.cookies, userAgent: cap.userAgent, challengeClicked: cap.challengeClicked, strategy: "page-fetch", clearance: used };
+      return {
+        status: hit.status,
+        body: hit.body,
+        cookies: cap.cookies,
+        userAgent: cap.userAgent,
+        challengeClicked: cap.challengeClicked,
+        challenge: cap.challengeInfo,
+        strategy: "page-fetch",
+        clearance: used,
+      };
     }
     return null;
   };

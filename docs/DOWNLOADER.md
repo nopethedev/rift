@@ -339,13 +339,34 @@ Helpers in `src/server/webdl/media.ts`: `classifyUrl`, `classifyByContentType`, 
 
 ## The hosts
 
-| Host | Adapter | State |
-| --- | --- | --- |
-| Streamtape | `streamtape` | **Proven live** (2026-12-11): page URL in, real MP4 out, 16 bytes fetched, `ftyp` header. |
-| Voe | `voe` | **Blocked** from this cloud IP: DDoS-Guard with hCaptcha. Fixture tests only. |
-| DoodStream | `dood` | **Fixture only.** Live domain step works (it found `doodstream.com` → `my3cloud.com`), but no live file code was tested. |
-| Mixdrop | `mixdrop` | **Fixture only.** Never run live. |
-| Vidhide / Filemoon | `vidhide` | **Fixture only.** Never run live. |
+| Host | Adapter | Page loaded | Video link out | First bytes | State on this machine (2026-12-12) |
+| --- | --- | --- | --- | --- | --- |
+| Streamtape | `streamtape` | yes | yes (mp4) | `HTTP 206 video/mp4`, 65,536 byte(s), `bytes 0-65535/1526089411`, first 8 bytes `00 00 00 20 66 74 79 70` | **live**: the whole chain, against the real page |
+| Mixdrop | `mixdrop` | yes (redirected to `mxdrop.click`, "File not found") | no | none | **partially live**: the browser reached the page, but the turnstile there stayed up (unsolved after 78.4 s) and the sample link is dead |
+| Vidhide | `vidhide` | yes (`vidhide.com`, "404 Not Found") | no | none | **partially live**: page loaded with no challenge; the sample link is dead, so no player ran |
+| Dood | `dood` | no (`dood.to` did not answer: navigation timeout after 60 s) | no | none | **never run live**: the host did not answer this machine, and the old sample code is dead |
+| Voe | `voe` | yes (`voe.sx`, "404 - Not found") | no | none | **partially live**: page loaded with no challenge; the sample link is dead, so no player ran |
+
+The known good sample is the one Streamtape served: **1,526,089,411 byte** MP4, first bytes
+`00 00 00 20 66 74 79 70 69 73 6f 6d` (`ftyp` + `isom`). Only Streamtape matched it on this run.
+
+Two more facts from the same run, and they are the honest limit of this machine:
+
+- The **source lookup** works live: `https://primesrc.me/api/v1/s?imdb=tt0241527&type=movie` returned 21 servers
+  (Streamtape ×3, Dood ×3, Filemoon ×4, Voe, PrimeVid ×2, Luluvdoo ×2, Vidmoly ×2, Vinovo ×2, Vidara, Streamplay).
+- The **source link call** (`/l?key=…`) is blocked from this datacenter IP: the page shows a Cloudflare turnstile that
+  never draws its checkbox in a headless browser. The run says so in one sentence:
+  `challenge: unsolved after 123.4 s`. That is why the host pages above were opened by URL, not through the source.
+
+Run the same sweep yourself (it needs the sidecar and a real network):
+
+```bash
+WEB_DL_LIVE=1 CAMOUFOX_PYTHON=/tmp/cfvenv/bin/python npx vitest run src/server/webdl/hosts/live.test.ts
+```
+
+Without `WEB_DL_LIVE=1` every test in that file is **skipped**, so `npm test` stays green on CI. A host that is blocked,
+unreachable or out of sample links is reported as skipped with its reason; the file writes what it saw to
+`perf/webdl-live/hosts.json` (gitignored) and never claims a host works that it did not see work.
 
 **Voe** (`voe.sx`, `.to`, `.cx`, `.lol`, `.si`). The player page carries an obfuscated `source` value. The adapter runs
 the same chain as the yt-dlp plugin: ROT13 → remove the junk pairs `@$ ^^ ~@ %? *~ !! #&` → Base64 → shift every code
@@ -406,6 +427,29 @@ If the host blocks the cloud IP, set a residential proxy first. It is per host, 
 ```bash
 WEB_DL_PROXY_VOE=http://user:pass@host:port npx tsx scripts/webdl-resolve.ts https://voe.sx/e/CODE --probe
 ```
+
+## When a host fails: click it yourself (manual calibration)
+
+Some pages cannot be passed automatically: an image captcha, a player that needs a real click, a consent box. The owner can
+fix such a host himself, without a new release.
+
+1. Run the test on `/admin/test`. A row that failed **offers `calibrate`** when a click could help.
+2. `calibrate` opens **the same host page in the same browser**, paused, and shows the frame in the panel.
+3. Click the frame: the captcha tick box for `challenge`, or the element that makes the player ask for the video for
+   `extract`. The page sends the point as a fraction of the frame (plus the frame size and the URL).
+4. The server clicks that point in the live Camoufox session and the run continues from there.
+5. When the click worked (the challenge cleared, or a video request appeared), the point is saved for that host:
+   **host, domain, URL pattern** (for example `voe.sx/e/*`), **point, purpose, when it was saved, how many times it has
+   been used**. The table at the bottom of `/admin/test` shows them, with `delete` on each row.
+
+Rules, and they are enforced in code and in tests:
+
+- A saved click is used **only after** the automatic attempt failed. It never overrides a success.
+- It is used **only for its own host** and its own URL pattern: another host, another path or another purpose never gets it.
+- It is used **only while it exists**: a delete removes it at once, and nothing is cached on the side.
+- The use counter goes up **only when a live browser really applied the click**, not when the row is merely looked up.
+
+The test page names it when it happens: the row says `used saved calibration for voe.sx`.
 
 ## End to end
 
@@ -1012,6 +1056,27 @@ the idle sweep deleted 180 MB of cache. **Stubbed / not exercised:** the TMDb lo
 torrent step of the Play call always fails first and the web page is the fallback; the screenshot comparison uses a
 library file (same `Player`, direct play) because no torrent can be started here. The 20 s idle limit is a test value, not
 the 10 min default.
+
+## Prove the Cloudflare challenge on your own home connection
+
+This build machine sits in a datacenter, and Cloudflare treats that IP with suspicion: the source link call and some hosts
+answer with a turnstile that never shows a checkbox to a headless browser. A home connection is normally treated as a
+person. Prove it there like this:
+
+1. On the machine at home, start the app with the sidecar installed (`python3 -m pip install 'camoufox[geoip]' &&
+   python3 -m camoufox fetch`), then open `/admin/test` as an admin.
+2. **Headless first.** Run `tt0241527`. The clearance step now says in one sentence what the challenge did and how long it
+   took, for example `challenge cleared itself in 3.2 s`, `challenge cleared after the click in 5.8 s` or
+   `challenge: unsolved after 20.0 s`. No `docker logs` needed.
+3. **If it is unsolved**, run again with a real window: `WEB_DL_HEADLESS=false` and a desktop session (or `Xvfb`, which the
+   `-webdl` image starts for you when `XVFB_DISPLAY` is set). A visible window renders the turnstile checkbox that a
+   headless one often misses.
+4. **Still unsolved?** Use the manual path: press `calibrate` on the failed row and click the tick box yourself. If the
+   click clears it, the point is saved for that host and the next run applies it automatically.
+5. **Save the clearance instead**, when you want no browser at all: pass the `cf_clearance` cookie of your own browser in
+   Settings, or `WEB_DL_CLEARANCE=cf_clearance=…` plus the matching `WEB_DL_CLEARANCE_UA`. Cloudflare checks the pair.
+6. Write down the result in this file: host, date, the clearance sentence, and the probe line. A host counts as proven only
+   when the probe shows `HTTP 200/206`, a media content type and the first bytes of a real file.
 
 ## Getting past Cloudflare with your own browser (no proxy)
 

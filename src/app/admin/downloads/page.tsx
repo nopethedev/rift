@@ -9,7 +9,7 @@ import { FileSelector, type Preview, defaultSelection, fmtEta, fmtSpeed } from "
 
 interface D {
   id: string; infoHash: string; name: string; status: string; progress: number; size: number; downloaded: number; downloadSpeed: number; uploadSpeed: number;
-  peers: number; ratio: number; eta: number | null; error?: string | null; savePath: string; mediaType?: string | null; tmdbId?: number | null;
+  peers: number; ratio: number; eta: number | null; error?: string | null; note?: string | null; savePath: string; mediaType?: string | null; tmdbId?: number | null;
   files: { index: number; path: string; size: number; selected: boolean; progress: number }[]; art?: string | null;
   /** A video-host download (webdl): no peers, no ratio, its own speed. */
   host?: boolean;
@@ -99,6 +99,7 @@ function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => P
         )}
         {d.host ? <span>web host · no peers</span> : <><span>↑ {fmtSpeed(d.uploadSpeed)}</span><span>{d.peers} peers</span><span>ratio {d.ratio.toFixed(2)}</span></>}
       </div>
+      {d.note && <p className="text-xs text-muted">{d.note}</p>}
       {d.error && <ErrorNote msg={d.error} />}
       {open && (
         <div className="space-y-2 border-t border-line pt-3">

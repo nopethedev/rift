@@ -243,6 +243,7 @@ model Download {
   selectedFiles String? // JSON number[] of file indexes; null = all
   files         String? // JSON [{index,path,size}] after metadata
   error         String?
+  note          String? // one plain line about the resolve (for example what the challenge did)
   // optional hint so the importer can link files without guessing
   tmdbId        Int?
   mediaType     String? // movie | tv
@@ -253,6 +254,25 @@ model Download {
   importedAt    DateTime?
 
   @@index([status])
+}
+
+// A click the owner made by hand on a host page that the automatic path could not pass: a captcha tick box or the
+// element that makes the player ask for the video. Applied again on later runs, for that host only.
+model Calibration {
+  id         String    @id @default(cuid())
+  host       String // adapter id, for example "voe"
+  domain     String // hostname the click was made on, for example "voe.sx"
+  pattern    String // URL pattern it applies to, for example "voe.sx/e/*"
+  purpose    String // challenge | extract
+  x          Float // click point, as a fraction of the frame width (0..1)
+  y          Float // same, of the frame height
+  width      Int // frame size the point was made on, in pixels
+  height     Int
+  uses       Int       @default(0)
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+
+  @@index([host, purpose])
 }
 
 // Heartbeat table for the "active streams" view.

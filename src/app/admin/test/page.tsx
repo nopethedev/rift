@@ -1,18 +1,20 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { FlaskConical, Play, Square } from "lucide-react";
+import { Crosshair, FlaskConical, Play, Square, Trash2 } from "lucide-react";
 import { Badge, Button, Card, Input, Select, api } from "@/components/ui";
 import { ErrorNote, PageHeader } from "../parts";
 
 interface Step { id: string; title: string; state: "pending" | "running" | "pass" | "fail" | "info"; detail: string; cache: "hit" | "miss" | null }
 interface Frame { seq: number; url: string; data: string; stepId: string }
-interface ServerTry { name: string; adapter: string | null; outcome: "pending" | "running" | "resolved" | "failed"; reason: string; mediaHost: string | null }
+interface ServerTry { name: string; adapter: string | null; outcome: "pending" | "running" | "resolved" | "failed"; reason: string; mediaHost: string | null; pageUrl: string | null; calibration: "challenge" | "extract" | null }
 interface Run {
   id: string; input: { id: string; type: "movie" | "tv"; season?: number; episode?: number };
   running: boolean; startedAt: number; finishedAt: number | null; steps: Step[]; servers: ServerTry[];
   outcome: string | null; error: string | null; frames: number; stepFrames: Frame[]; summary: string | null;
 }
-interface Resp { run: Run | null; frames: Frame[] }
+interface SavedCalibration { id: string; host: string; domain: string; pattern: string; purpose: "challenge" | "extract"; x: number; y: number; width: number; height: number; uses: number; createdAt: string; lastUsedAt: string | null }
+interface Calibration { active: boolean; host: string | null; pageUrl: string | null; purpose: "challenge" | "extract" | null; waiting: boolean; clicked: boolean; frame: { data: string; url: string } | null; outcome: "running" | "saved" | "failed" | "stopped" | null; note: string | null; error: string | null; saved: SavedCalibration | null }
+interface Resp { run: Run | null; frames: Frame[]; calibration: Calibration | null }
 
 const TONE = { pass: "green", fail: "red", running: "accent", pending: "default", info: "default" } as const;
 const LABEL = { pass: "pass", fail: "fail", running: "running", pending: "pending", info: "info" } as const;
@@ -30,8 +32,10 @@ export default function TestModePage() {
   const [frame, setFrame] = useState<Frame | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [calib, setCalib] = useState<Calibration | null>(null);
+  const [saved, setSaved] = useState<SavedCalibration[]>([]);
   const seq = useRef(0);
-  const running = !!run?.running;
+  const running = !!run?.running || !!calib?.active;
   // The step that owns the browser right now; after the run, the step that owns the newest kept frame.
   const active = run?.steps.find((s) => s.state === "running") ?? null;
   const stepFrames = run?.stepFrames ?? [];
@@ -46,6 +50,7 @@ export default function TestModePage() {
       const j = (await r.json()) as Resp & { error?: string };
       if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
       setRun(j.run);
+      setCalib(j.calibration ?? null);
       const last = j.frames.at(-1);
       if (last) {
         seq.current = last.seq;
@@ -70,6 +75,81 @@ export default function TestModePage() {
       clearTimeout(timer);
     };
   }, [load, running]);
+
+  const loadSaved = useCallback(async () => {
+    try {
+      const r = await fetch("/api/admin/calibrations", { cache: "no-store" });
+      const j = (await r.json()) as { calibrations?: SavedCalibration[] };
+      if (r.ok) setSaved(j.calibrations ?? []);
+    } catch {
+      // The list is a convenience: a failed fetch must not break the test page.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSaved();
+  }, [loadSaved]);
+
+  // A calibration that was just saved belongs in the list at once.
+  useEffect(() => {
+    if (calib?.outcome === "saved") void loadSaved();
+  }, [calib?.outcome, calib?.saved?.id, loadSaved]);
+
+  // The click on the frame, as a fraction of it: the server sends it into the live browser at the same spot.
+  const clickFrame = async (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!calib?.active || !calib.waiting) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width;
+    const y = (e.clientY - rect.top) / rect.height;
+    try {
+      const r = await fetch("/api/admin/webdl-test/calibrate", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ x, y, width: Math.round(rect.width), height: Math.round(rect.height) }),
+      });
+      const j = (await r.json()) as Calibration & { error?: string };
+      if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
+      setCalib(j);
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  };
+
+  const calibrate = async (host: string, url: string, purpose: "challenge" | "extract") => {
+    setErr("");
+    try {
+      const r = await fetch("/api/admin/webdl-test/calibrate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ host, pageUrl: url, purpose }),
+      });
+      const j = (await r.json()) as Calibration & { error?: string };
+      if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
+      setCalib(j);
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  };
+
+  const stopCalibration = async () => {
+    try {
+      const r = await fetch("/api/admin/webdl-test/calibrate", { method: "DELETE" });
+      setCalib((await r.json()) as Calibration);
+      await loadSaved();
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  };
+
+  const removeCalibration = async (id: string) => {
+    try {
+      const r = await fetch(`/api/admin/calibrations?id=${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      await loadSaved();
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  };
 
   const start = async () => {
     setErr("");
@@ -167,7 +247,19 @@ export default function TestModePage() {
                   <div key={`${s.name}-${i}`} className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 px-3 py-2 text-xs sm:grid-cols-[minmax(0,9rem)_5rem_minmax(0,1fr)]">
                     <span className="truncate font-medium" title={s.name}>{s.name}{s.adapter ? <span className="text-muted"> · {s.adapter}</span> : null}</span>
                     <Badge tone={ROW_TONE[s.outcome]} className="justify-self-start">{s.outcome}</Badge>
-                    <span className="col-span-2 break-words text-muted sm:col-span-1">{s.mediaHost ? `${s.mediaHost} · ` : ""}{s.reason}</span>
+                    <div className="col-span-2 flex flex-wrap items-center gap-2 sm:col-span-1">
+                      <span className="min-w-0 break-words text-muted">{s.mediaHost ? `${s.mediaHost} · ` : ""}{s.reason}</span>
+                      {s.outcome === "failed" && s.pageUrl && s.calibration ? (
+                        <Button
+                          variant="secondary"
+                          onClick={() => calibrate(s.adapter ?? "", s.pageUrl!, s.calibration!)}
+                          disabled={!!calib?.active}
+                          title="Open this host page, paused, and click the frame yourself"
+                        >
+                          <Crosshair className="size-3.5" /> calibrate
+                        </Button>
+                      ) : null}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -186,7 +278,15 @@ export default function TestModePage() {
             <Badge tone={running ? "accent" : "default"}>{running ? "live" : run ? "last frame" : "idle"}</Badge>
           </div>
           <div className="aspect-video border-y border-line bg-black/50">
-            {shown ? (
+            {calib?.active && calib.frame ? (
+              <div
+                onClick={clickFrame}
+                title={calib.waiting ? "Click the captcha tick box, or the element that starts the video" : "The browser is working"}
+                className={`size-full ${calib.waiting ? "cursor-crosshair" : "cursor-default"}`}
+              >
+                <img alt="Calibration frame" src={`data:image/jpeg;base64,${calib.frame.data}`} className="size-full object-contain" />
+              </div>
+            ) : shown ? (
               <img alt="Browser frame" src={`data:image/jpeg;base64,${shown.data}`} className="size-full object-contain" />
             ) : (
               <div className="flex size-full items-center justify-center px-6 text-center text-sm text-muted">
@@ -200,12 +300,48 @@ export default function TestModePage() {
               </div>
             )}
           </div>
-          <p className="truncate px-4 py-2 text-xs text-muted" title={shown?.url}>{shown?.url ?? "No page open"}</p>
+          <p className="truncate px-4 py-2 text-xs text-muted" title={calib?.pageUrl ?? shown?.url}>
+            {calib?.active ? `${calib.pageUrl} · ${calib.purpose}` : shown?.url ?? "No page open"}
+          </p>
+          {calib?.active && (
+            <div className="border-t border-line px-4 py-3 text-xs text-muted">
+              <p className="flex flex-wrap items-center gap-2">
+                <Badge tone={calib.waiting ? "accent" : "default"}>{calib.waiting ? "waiting for your click" : calib.outcome ?? "running"}</Badge>
+                {calib.note}
+              </p>
+              {calib.error && <p className="mt-1 text-red-300">{calib.error}</p>}
+              {calib.saved && <p className="mt-1">Saved: {calib.saved.pattern} · {calib.saved.purpose}</p>}
+              <Button variant="secondary" className="mt-2" onClick={stopCalibration}><Square className="size-4" /> Stop</Button>
+            </div>
+          )}
+          {calib && !calib.active && (calib.note || calib.error) && (
+            <p className="border-t border-line px-4 py-3 text-xs text-muted">
+              {calib.error ? <span className="text-red-300">{calib.error}</span> : calib.note}
+              {calib.saved ? <span> · saved {calib.saved.pattern} ({calib.saved.purpose})</span> : null}
+            </p>
+          )}
         </Card>
       </div>
       {run && !run.running && run.summary && (
         <p className="mt-4 text-xs text-muted">{run.summary}</p>
       )}
+      <Card className="mt-4">
+        <h2 className="mb-3 flex items-center gap-2 font-semibold"><Crosshair className="size-4 text-accent" /> Saved calibrations</h2>
+        {saved.length === 0 ? (
+          <p className="text-sm text-muted">No saved clicks yet. When a host fails, press <span className="text-violet-300">calibrate</span> on its row and click the frame.</p>
+        ) : (
+          <div className="divide-y divide-line rounded-lg border border-line">
+            {saved.map((c) => (
+              <div key={c.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-3 py-2 text-xs sm:grid-cols-[minmax(0,10rem)_minmax(0,1fr)_6rem_auto]">
+                <span className="truncate font-medium" title={c.pattern}>{c.pattern}</span>
+                <span className="text-muted">{c.host} · {c.purpose} · ({c.x.toFixed(3)}, {c.y.toFixed(3)}) of {c.width}×{c.height}</span>
+                <span className="text-muted">{c.uses} use{c.uses === 1 ? "" : "s"}</span>
+                <Button variant="secondary" onClick={() => removeCalibration(c.id)} title="Delete this click"><Trash2 className="size-3.5" /> delete</Button>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
     </>
   );
 }

@@ -23,6 +23,7 @@ function captureOf(over: Partial<CaptureResult> = {}): CaptureResult {
     cookies: fixture.cookies,
     // The browser got through the challenge on its own: no cookie was handed to it.
     challenge: "solved",
+    challengeInfo: { state: "solved", how: "itself", seconds: 3.2 },
     log: [],
     json: [],
     ...over,
@@ -74,7 +75,9 @@ describe("test mode without a clearance cookie", () => {
 
     const clearance = run.steps.find((s) => s.id === "clearance")!;
     expect(clearance.state).toBe("info");
-    expect(clearance.detail).toBe("no clearance saved: the browser must pass the challenge");
+    // The step names the saved-cookie state and what the challenge did, so no log is needed.
+    expect(clearance.detail).toContain("no clearance saved: the browser must pass the challenge");
+    expect(clearance.detail).toContain("challenge");
 
     // Nothing failed: the browser does the challenge, so no step depends on the cookie.
     expect(run.steps.map((s) => s.state)).not.toContain("fail");

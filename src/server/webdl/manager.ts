@@ -23,6 +23,7 @@ import { titleFromTmdb, type TmdbTitleData } from "./titles";
 import { listStates, readState, redactedHeaders, removeState, stateFileFor, type TransferState } from "./resume";
 import { cleanHlsTemp, downloadHls } from "./hls";
 import { resolveHostUrl, type ResolveResult } from "./resolve";
+import { challengeSentence } from "./types";
 import { adapterForSourceName, mapSourceServers, type SourceServerView } from "./hosts";
 import { downloadFile } from "./transfer";
 import { JobQueue, maxJobsFrom, planSweep } from "./queue";
@@ -44,6 +45,8 @@ interface SavedResolution {
   at: number;
   stream: ResolvedStream;
   title?: string;
+  /** One plain line about the resolve (the challenge result), kept for the job detail. */
+  note?: string;
 }
 
 interface Job {
@@ -156,7 +159,7 @@ function remember(alias: string | undefined, saved: SavedResolution): void {
 export async function resolveForAdmin(rawUrl: string): Promise<HostResolutionView> {
   const r = await resolveHostUrl(rawUrl);
   const id = randomUUID();
-  const saved: SavedResolution = { at: Date.now(), stream: r.stream, title: r.capture.title };
+  const saved: SavedResolution = { at: Date.now(), stream: r.stream, title: r.capture.title, note: resolveNote(r) };
   state.resolutions.set(id, saved);
   remember(rawUrl, saved);
   for (const [k, v] of state.resolutions) if (Date.now() - v.at > RESOLUTION_TTL) state.resolutions.delete(k);
@@ -203,7 +206,7 @@ export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> 
   const link = await primesrcProvider.link(choice.key);
   const r = await resolveHostUrl(link.link, { linkSession: link });
   const id = randomUUID();
-  const saved: SavedResolution = { at: Date.now(), stream: r.stream, title: r.capture.title };
+  const saved: SavedResolution = { at: Date.now(), stream: r.stream, title: r.capture.title, note: resolveNote(r) };
   state.resolutions.set(id, saved);
   remember(link.link, saved);
   for (const [k, v] of state.resolutions) if (Date.now() - v.at > RESOLUTION_TTL) state.resolutions.delete(k);
@@ -237,6 +240,16 @@ export interface HostDownloadView {
   savePath: string;
   tempPath: string;
   size?: number;
+}
+
+/**
+ * One plain line for the job detail when the browser had to deal with a challenge page (cleared, clicked or unsolved).
+ * A page with no challenge says nothing: the job detail stays clean.
+ */
+function resolveNote(r: ResolveResult): string | undefined {
+  const info = r.capture.challengeInfo;
+  if (!info || info.how === "none") return undefined;
+  return challengeSentence(info);
 }
 
 /** A cached stream for the same page or URL, when one is still fresh (the "skip resolution" path). */
@@ -293,7 +306,7 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
   }
   if (!saved && input.url) {
     const r = await resolveHostUrl(input.url);
-    saved = { at: Date.now(), stream: r.stream, title: r.capture.title };
+    saved = { at: Date.now(), stream: r.stream, title: r.capture.title, note: resolveNote(r) };
   }
   if (!saved) throw new WebdlError("Resolve the link first (the saved resolution expired).", 400, "no-resolution");
 
@@ -344,6 +357,7 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
     selectedFiles: null,
     files,
     error: null,
+    note: saved.note ?? null,
     tmdbId: input.tmdbId ?? null,
     mediaType: input.mediaType ?? null,
     season: input.season ?? null,
@@ -525,7 +539,10 @@ function runTransfer(input: TransferJobInput): void {
       } catch (e) {
         if (!(e instanceof WebdlError) || e.code !== "expired-url" || !stream.pageUrl || job.stopping) throw e;
         console.log(`[webdl] ${name}: the stored media link expired (${errMsg(e)}) - resolving ${stream.pageUrl} once more`);
-        const fresh = (await resolveHostUrl(stream.pageUrl)).stream;
+        const again = await resolveHostUrl(stream.pageUrl);
+        const fresh = again.stream;
+        const note = resolveNote(again);
+        if (note) void persist({ note });
         const stored = (await readState(stateFileFor(temp))) ?? input.resume;
         // Keep the segment offsets, but hand over the fresh signed URL: the state's own URL is the expired one.
         const latest = stored ? { ...stored, url: fresh.url, headers: redactedHeaders(fresh.headers) } : undefined;

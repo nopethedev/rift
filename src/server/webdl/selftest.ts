@@ -13,11 +13,19 @@ import { adapterForSourceName, findAdapter, mapSourceServers } from "./hosts";
 import { capturePage, type CaptureResult } from "./engine";
 import { assertPublicUrl } from "./resolve";
 import { clearanceStatus, getClearance } from "./clearance";
+import { calibrationPurposeFor, findCalibration, markCalibrationUsed } from "./calibration";
 import { notReachedReason, runWithConcurrency, summarizeRows, testConcurrency, waitingReason } from "./concurrency";
 import { primesrcLinkUrl, primesrcProvider, primesrcSearchUrl } from "./sources/primesrc";
 import { describeRequestFailure } from "./sources/errors";
 import type { SourceServer } from "./sources/types";
-import { WebdlError, isWebdlError, type HostAdapter, type ResolvedStream } from "./types";
+import {
+  WebdlError,
+  challengeSentence,
+  isWebdlError,
+  type ChallengeInfo,
+  type HostAdapter,
+  type ResolvedStream,
+} from "./types";
 import {
   defaultStore,
   fmtAge,
@@ -54,6 +62,10 @@ export interface ServerTry {
   outcome: "pending" | "running" | "resolved" | "failed";
   reason: string;
   mediaHost: string | null;
+  /** The host page this row opened (a `calibrate` action needs it). */
+  pageUrl: string | null;
+  /** What a manual click would be for: `challenge` when the captcha stayed up, `extract` when no video link came out. */
+  calibration: "challenge" | "extract" | null;
 }
 
 export interface Frame {
@@ -99,7 +111,7 @@ export interface SelfTestDeps {
   role?: "ADMIN" | "USER";
   store?: CacheStore;
   lookup?: (q: { type: "movie" | "tv"; imdbId?: string; tmdbId?: number; season?: number; episode?: number }, o: { store: CacheStore }) => Promise<SourceServer[]>;
-  link?: (key: string) => Promise<{ link: string }>;
+  link?: (key: string) => Promise<{ link: string; challenge?: ChallengeInfo }>;
   capture?: (pageUrl: string, adapter: HostAdapter, opts: { onFrame: (f: { data: string; url: string }) => void; signal: AbortSignal }) => Promise<CaptureResult>;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -139,6 +151,10 @@ interface RunState {
   summary: string | null;
   /** Rows the source returned (the table is complete even when the run stops early). */
   totalRows: number;
+  /** How the browser got past the challenge, with its duration (null = no browser got that far). */
+  challenge: ChallengeInfo | null;
+  /** The clearance line written at the start: it stays, the challenge sentence is added to it. */
+  clearanceLine: string;
   abort: AbortController;
   timer: ReturnType<typeof setTimeout> | null;
   /** Settles when the whole run (steps and rows) is over, even after a Stop. */
@@ -205,6 +221,7 @@ function finish(state: RunState, outcome: string, error: string | null): void {
     row.outcome === "pending" || row.outcome === "running" ? { ...row, outcome: "pending", reason: notReachedReason() } : row,
   );
   state.summary = summarizeRows(state.servers, state.totalRows);
+  settleClearance(state);
   // In memory only: the last frame stays for the page, the rest is dropped.
   state.frames = state.frames.slice(-1);
   console.log(`[webdl] test mode ${state.id}: ${outcome}${error ? ` (${error})` : ""}`);
@@ -232,6 +249,8 @@ export function startSelfTest(input: SelfTestInput, deps: SelfTestDeps = {}): Ru
     error: null,
     summary: null,
     totalRows: 0,
+    challenge: null,
+    clearanceLine: "",
     abort: new AbortController(),
     timer: null,
     done: null,
@@ -308,6 +327,25 @@ export function requestFailure(what: string, url: string, e: unknown): string {
   return describeRequestFailure({ what, url, error: e });
 }
 
+/**
+ * The clearance step is never a pass. It says whether a cookie was saved and what the challenge did, with its duration, so
+ * a person can tell which of the three outcomes happened without the container log.
+ */
+function settleClearance(state: RunState): void {
+  const clearanceStep = step(state, "clearance");
+  if (clearanceStep.state === "pending") return;
+  clearanceStep.state = "info";
+  const line = challengeSentence(state.challenge);
+  clearanceStep.detail = state.clearanceLine ? `${state.clearanceLine} · ${line}` : line;
+}
+
+/** Keep the challenge result of the browser that saw one: the page then says what happened and how long it took. */
+function noteChallenge(state: RunState, info: ChallengeInfo | null | undefined): void {
+  if (!info) return;
+  if (state.challenge && state.challenge.how !== "unknown") return;
+  state.challenge = info;
+}
+
 /** One short sentence for a step, no file paths and no class names: the admin reads the reason, not a trace. */
 export function plainReason(message: string): string {
   const first = message
@@ -325,6 +363,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   const doFetch = deps.fetchImpl ?? fetch;
   const clearance = await getClearance();
   const clearanceLine = await clearanceStatus();
+  state.clearanceLine = clearanceLine;
   const clearanceTag = clearance ? "with clearance" : "no clearance";
   const query = {
     type: state.input.type,
@@ -355,7 +394,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
 
   // The saved cookie is not a step that can fail. It is only a pass when a cookie exists and this run replays it;
   // without one the step is neutral information, not a success.
-  setStep(state, "clearance", { state: clearance ? "pass" : "info", detail: clearanceLine });
+  setStep(state, "clearance", { state: "info", detail: clearanceLine });
 
   // 2 — try every server in order: link through the browser page, then its host page, until one resolves.
   setStep(state, "adapter", { state: "running" });
@@ -394,6 +433,8 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
     outcome: "pending" as const,
     reason: waitingReason(),
     mediaHost: null,
+    pageUrl: null,
+    calibration: null,
   }));
 
   type Winner = { index: number; adapter: HostAdapter; stream: ResolvedStream; pageUrl: string; linkHit: { ageMs: number } | null };
@@ -403,13 +444,25 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   const settled = await runWithConcurrency(queue, limit, async (row, index) => {
     const adapter = adapterOf(row);
     if (!adapter) {
-      state.servers[index] = { name: row.name, adapter: null, outcome: "failed", reason: "no host adapter for this server", mediaHost: null };
+      state.servers[index] = {
+        name: row.name,
+        adapter: null,
+        outcome: "failed",
+        reason: "no host adapter for this server",
+        mediaHost: null,
+        pageUrl: null,
+        calibration: null,
+      };
       return null;
     }
     if (state.abort.signal.aborted) return null;
     state.servers[index] = { ...state.servers[index], outcome: "running", reason: "opening the page in a browser" };
     try {
-      const pageUrl = override || (await link(row.key)).link;
+      const sourceLink = override ? null : await link(row.key);
+      noteChallenge(state, sourceLink?.challenge);
+      const pageUrl = override || sourceLink!.link;
+      // The page is known before the browser opens: a failed row can then offer a calibration on this page.
+      state.servers[index] = { ...state.servers[index], pageUrl };
       const linkHit = override ? null : await getEntry<CachedLink>(keys.link(pageUrl), store);
       if (linkHit) {
         const stream = linkHit.value.stream as ResolvedStream;
@@ -419,54 +472,89 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
           outcome: "resolved",
           reason: `link cache hit (${fmtAge(linkHit.ageMs)}): no browser started`,
           mediaHost: new URL(stream.url).hostname,
+          pageUrl,
+          calibration: null,
         };
         winners.push({ index, adapter, stream, pageUrl, linkHit });
         return null;
       }
       // No browser for the link itself is already behind us: this is the host page.
-      const capture = deps.capture
-        ? await deps.capture(pageUrl, adapter, { onFrame, signal: state.abort.signal })
-        : await capturePage({
-            pageUrl,
-            host: adapter.id,
-            clickText: adapter.clickText,
-            settleMs: adapter.settleMs,
-            frames: true,
-            onFrame,
-            signal: state.abort.signal,
-            timeoutMs: 120_000,
-            cookies: clearance?.cookie,
-            userAgent: clearance?.userAgent,
-          });
-      const picked = adapter.pick({
-        pageUrl,
-        finalUrl: capture.finalUrl || pageUrl,
-        html: capture.html,
-        title: capture.title,
-        requests: capture.requests,
-        userAgent: capture.userAgent,
-        cookies: capture.cookies,
-        challenge: capture.challenge,
-      });
-      if (!picked) throw new Error(blockedReason(capture, adapter.label));
+      const runCapture = (calibration?: { x: number; y: number; purpose: "challenge" | "extract" }) =>
+        deps.capture
+          ? deps.capture(pageUrl, adapter, { onFrame, signal: state.abort.signal })
+          : capturePage({
+              pageUrl,
+              host: adapter.id,
+              clickText: adapter.clickText,
+              settleMs: adapter.settleMs,
+              frames: true,
+              onFrame,
+              signal: state.abort.signal,
+              timeoutMs: 120_000,
+              cookies: clearance?.cookie,
+              userAgent: clearance?.userAgent,
+              calibration,
+            });
+      const pickOf = (c: CaptureResult) =>
+        adapter.pick({
+          pageUrl,
+          finalUrl: c.finalUrl || pageUrl,
+          html: c.html,
+          title: c.title,
+          requests: c.requests,
+          userAgent: c.userAgent,
+          cookies: c.cookies,
+          challenge: c.challenge,
+        });
+      let capture = await runCapture();
+      noteChallenge(state, capture.challengeInfo);
+      let picked = pickOf(capture);
+      // The automatic attempt failed: a click the owner saved for this host and page runs next. Never when the automatic
+      // attempt worked, and never for another host.
+      let calibrationNote = "";
+      const purpose = calibrationPurposeFor({ found: !!picked, challenge: capture.challenge });
+      if (!deps.capture && purpose) {
+        const saved = await findCalibration({ host: adapter.id, url: pageUrl, purpose });
+        if (saved) {
+          capture = await runCapture({ x: saved.x, y: saved.y, purpose });
+          noteChallenge(state, capture.challengeInfo);
+          if (capture.calibrationUsed) {
+            // A real use: the sidecar applied the saved click in a live browser.
+            await markCalibrationUsed(saved.id);
+            picked = pickOf(capture);
+            calibrationNote = ` · used saved calibration for ${saved.domain}`;
+          }
+        }
+      }
+      if (!picked) {
+        throw Object.assign(new Error(blockedReason(capture, adapter.label)), {
+          calibration: capture.challenge === "unsolved" ? "challenge" : "extract",
+        });
+      }
       state.servers[index] = {
         name: row.name,
         adapter: adapter.id,
         outcome: "resolved",
-        reason: `${clearanceTag} · ${picked.kind} · challenge ${capture.challenge}${capture.challengeClicked ? " · checkbox clicked" : ""}`,
+        reason: `${clearanceTag} · ${picked.kind} · challenge ${capture.challenge}${capture.challengeClicked ? " · checkbox clicked" : ""}${calibrationNote}`,
         mediaHost: new URL(picked.url).hostname,
+        pageUrl,
+        calibration: null,
       };
       winners.push({ index, adapter, stream: picked, pageUrl, linkHit: null });
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       // The row also names the request that failed, so "fetch failed" alone can never be the whole story.
       const request = override ? `the host page ${override}` : primesrcLinkUrl(row.key);
+      // A failure the owner can fix with a click offers `calibrate` on the page: the challenge stayed up, or no link came.
+      const suggest = (e as { calibration?: "challenge" | "extract" }).calibration ?? null;
       state.servers[index] = {
         name: row.name,
         adapter: adapter.id,
         outcome: "failed",
         reason: `${clearanceTag} · ${plainReason(message)} (request: ${request})`,
         mediaHost: null,
+        pageUrl: state.servers[index]?.pageUrl ?? null,
+        calibration: suggest,
       };
     }
     return null;
@@ -481,6 +569,8 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
       outcome: "failed",
       reason: `${clearanceTag} · ${plainReason(slot.error)}`,
       mediaHost: null,
+      pageUrl: state.servers[index]?.pageUrl ?? null,
+      calibration: null,
     };
   });
   // Stop already finished the run (and killed every browser process group): only refresh the summary, never the steps.
@@ -488,6 +578,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
     // Rows that never got a browser stay pending and say the run ended before they started.
     state.servers = state.servers.map((row) => (row.outcome === "pending" ? { ...row, reason: notReachedReason() } : row));
     state.summary = summarizeRows(state.servers, state.totalRows);
+  settleClearance(state);
     return;
   }
   winners.sort((a, b) => a.index - b.index);

@@ -18,6 +18,8 @@ is reported.
   {"type":"page","finalUrl":...,"title":...,"html":"...","challenge":"solved","userAgent":"..."}
   {"type":"cookies","value":"a=b; c=d"}
   {"type":"error","message":"..."}
+  {"type":"calibrate","phase":"waiting|clicked|rejected|timeout","url":...}   (live calibration session)
+  {"type":"calibration","used":"challenge|extract","url":...}                 (a saved click was applied)
 
 The browser is never given the user's real identity: this is a fresh, throwaway profile per run. Exit code 0 means the
 capture finished (a stream may still be missing); anything else is a sidecar failure.
@@ -35,6 +37,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 from urllib.parse import quote, urlparse
 
@@ -67,6 +70,12 @@ CLICK_SETTLE_S = 6.0
 NOPECHA_WAIT_S = 20.0
 # Live frames for the admin test mode: about two screenshots a second, in memory only.
 FRAME_INTERVAL_S = 0.3
+
+
+# The one job for this process, and the clicks the admin sends while it runs. A live calibration session keeps stdin open
+# after the job line, so the page can send a click point and the same browser continues from there.
+JOB: dict = {}
+CLICKS: "asyncio.Queue[dict]" = asyncio.Queue()
 
 
 def emit(event: dict) -> None:
@@ -445,28 +454,63 @@ async def click_texts(page, labels: list[str]) -> None:
             continue
 
 
-async def solve_challenge(page, rng: random.Random, deadline: float) -> tuple[str, str]:
-    """Let the challenge run, then click the checkbox when one is shown. Returns (state, last reason).
+async def solve_challenge(page, rng: random.Random, deadline: float) -> tuple[str, str, str, float]:
+    """Let the challenge run, then click the checkbox when one is shown.
+
+    Returns (state, last reason, how it ended, how many seconds it took). `how` is one of `none` (no challenge page),
+    `itself` (the challenge cleared without a click), `click` (it cleared after a click) or `unsolved`. The admin test
+    page shows that sentence, so a person can tell what happened without reading the container log.
 
     A Cloudflare managed challenge passes once its own JavaScript has run; a click before that does nothing. So the first
     step is the one a person takes: wait and see. Only then is the Turnstile clicked, and after a click the page is given
     time to clear instead of being abandoned.
     """
+    started = time.monotonic()
     state = "none"
     clicked = False
     reason = ""
+
+    def seconds() -> float:
+        return round(time.monotonic() - started, 1)
+
+    def finish(how: str) -> tuple[str, str, str, float]:
+        took = seconds()
+        log(f"challenge {how} in {took} s" + (f" ({reason})" if reason and how != "none" else ""))
+        emit({"type": "challenge", "state": state, "how": how, "seconds": took})
+        return state, reason, how, took
+
     if not await challenge_present(page):
-        emit({"type": "challenge", "state": "none"})
-        return state, reason
+        return finish("none")
 
     # 1. The page gets the time a person gives it: the challenge script has to run before a checkbox even appears.
     settle_s = min(SELF_CLEAR_WAIT_S, max(0.0, deadline - time.monotonic()))
     if await wait_challenge_cleared(page, settle_s):
         state = "solved"
-        log(f"challenge cleared itself in up to {int(settle_s)} s, no click needed")
-        emit({"type": "challenge", "state": state})
-        return state, "cleared by itself"
+        reason = "no click was needed"
+        return finish("itself")
     log(f"challenge still present after {int(settle_s)} s: clicking the checkbox")
+
+    # A saved calibration for this host goes first: the owner already proved where the tick box is.
+    saved = JOB.get("calibration") or {}
+    if saved.get("purpose") == "challenge":
+        if await apply_point(page, saved):
+            emit({"type": "calibration", "used": "challenge", "url": page.url})
+            if await wait_challenge_cleared(page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))):
+                state = "solved"
+                clicked = True
+                reason = "the saved calibration cleared it"
+                return finish("click")
+            log("the saved calibration did not clear the challenge: carrying on with the automatic click")
+
+    # A live session: the admin clicks the frame and the same browser continues from that click.
+    if JOB.get("calibrate") == "challenge":
+        if await live_click(page, deadline, "challenge") and await wait_challenge_cleared(
+            page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))
+        ):
+            state = "solved"
+            clicked = True
+            reason = "the admin clicked the tick box"
+            return finish("click")
 
     # 2. Click the checkbox-style challenge, and let every click play out before the next one.
     while time.monotonic() < deadline:
@@ -506,8 +550,64 @@ async def solve_challenge(page, rng: random.Random, deadline: float) -> tuple[st
     if state == "unsolved" and not await challenge_present(page):
         state = "solved"
         log("challenge page disappeared after the last click")
-    emit({"type": "challenge", "state": state})
-    return state, reason
+    return finish("click" if state == "solved" and clicked else ("none" if state == "none" else "unsolved"))
+
+
+def _viewport(page) -> tuple[float, float]:
+    size = page.viewport_size or {}
+    return float(size.get("width") or 1280), float(size.get("height") or 720)
+
+
+async def apply_point(page, point: dict) -> bool:
+    """Click a saved point, given as a fraction of the frame. False when the point is not usable."""
+    try:
+        x = float(point.get("x"))
+        y = float(point.get("y"))
+    except (TypeError, ValueError):
+        return False
+    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+        return False
+    width, height = _viewport(page)
+    await page.mouse.click(x * width, y * height)
+    log(f"clicked the saved point ({x:.3f}, {y:.3f}) of the frame")
+    return True
+
+
+async def wait_click(seconds: float) -> dict | None:
+    """Wait for one click command from the admin. None when the time runs out."""
+    if seconds <= 0:
+        return None
+    try:
+        return await asyncio.wait_for(CLICKS.get(), timeout=seconds)
+    except asyncio.TimeoutError:
+        return None
+
+
+async def live_click(page, deadline: float, purpose: str) -> bool:
+    """Pause, tell the admin to click the frame, apply the click, and say whether one arrived."""
+    emit({"type": "calibrate", "phase": "waiting", "url": page.url, "purpose": purpose})
+    log(f"waiting for the admin's click ({purpose})")
+    cmd = await wait_click(min(120.0, max(0.0, deadline - time.monotonic())))
+    if not cmd:
+        emit({"type": "calibrate", "phase": "timeout", "url": page.url, "purpose": purpose})
+        log("no click arrived: the calibration session ends")
+        return False
+    if not await apply_point(page, cmd):
+        emit({"type": "calibrate", "phase": "rejected", "url": page.url, "purpose": purpose, "reason": "the point is outside the frame"})
+        log("the click point was outside the frame: ignored")
+        return False
+    emit({"type": "calibrate", "phase": "clicked", "url": page.url, "purpose": purpose})
+    return True
+
+
+async def extra_media_wait(page, requests: list[dict], seconds: float, rng: random.Random) -> None:
+    """Listen a little longer for the media request a click is expected to trigger."""
+    end = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < end:
+        if requests:
+            return
+        await human_idle(page, rng)
+        await asyncio.sleep(rng.uniform(0.4, 1.0))
 
 
 async def pump_frames(page, stop: asyncio.Event) -> None:
@@ -605,7 +705,7 @@ async def watch_page(
     log(f"loaded {page.url}")
 
     deadline = time.monotonic() + budget_s
-    state, click_reason = await solve_challenge(page, rng, deadline)
+    state, click_reason, _how, _secs = await solve_challenge(page, rng, deadline)
 
     await click_texts(page, click_text)
     if play:
@@ -624,6 +724,17 @@ async def watch_page(
             break
         await human_idle(page, rng)
         await asyncio.sleep(rng.uniform(0.5, 1.2))
+
+    # No media request: a saved extraction click, a live one, or nothing. Both get the same extra wait afterwards.
+    if not requests:
+        saved = JOB.get("calibration") or {}
+        if saved.get("purpose") == "extract":
+            if await apply_point(page, saved):
+                emit({"type": "calibration", "used": "extract", "url": page.url})
+                await extra_media_wait(page, requests, (settle_ms / 1000) + 12, rng)
+        elif JOB.get("calibrate") == "extract":
+            if await live_click(page, deadline, "extract"):
+                await extra_media_wait(page, requests, (settle_ms / 1000) + 12, rng)
 
     try:
         html = (await page.content())[:MAX_HTML]
@@ -741,7 +852,7 @@ async def fetch_json_in_page(page, url: str, rng: random.Random, deadline: float
                         continue
                 else:
                     log(f"{short} answered with a challenge (HTTP {status}); clicking it and retrying")
-                    state, reason = await solve_challenge(page, rng, deadline)
+                    state, reason, _how, _secs = await solve_challenge(page, rng, deadline)
                     log(f"{short}: challenge {state} ({reason or 'no click needed'})")
                     if attempt == 1 and state != "unsolved":
                         continue
@@ -805,7 +916,7 @@ async def run_api_main(
                 page = await context.new_page()
                 await page.goto(origin_url, wait_until="domcontentloaded", timeout=60_000)
                 log(f"api session on {page.url}")
-                state, reason = await solve_challenge(page, rng, time.monotonic() + budget_s)
+                state, reason, _how, _secs = await solve_challenge(page, rng, time.monotonic() + budget_s)
                 log(f"api session: challenge {state} ({reason or 'no challenge'})")
                 results: list[dict] = []
                 api_deadline = time.monotonic() + budget_s
@@ -868,13 +979,36 @@ async def run_api_main(
     return 1
 
 
+def start_command_reader(loop) -> None:
+    """Read click commands on stdin while the browser runs. The job line came first; this thread takes what follows."""
+
+    def run() -> None:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                command = json.loads(line)
+            except json.JSONDecodeError:
+                log("ignored a stdin line that is not JSON")
+                continue
+            if command.get("type") == "click":
+                loop.call_soon_threadsafe(CLICKS.put_nowait, command)
+
+    threading.Thread(target=run, daemon=True, name="stdin-clicks").start()
+
+
 async def main() -> int:
-    raw = sys.stdin.read()
+    # One job per process, on one line. The pipe stays open after it so a calibration session can take clicks.
+    raw = sys.stdin.readline()
     try:
         job = json.loads(raw or "{}")
     except json.JSONDecodeError:
         emit({"type": "error", "message": "invalid job JSON on stdin"})
         return 2
+    JOB.clear()
+    JOB.update(job if isinstance(job, dict) else {})
+    start_command_reader(asyncio.get_running_loop())
 
     url = job.get("url") or ""
     if not url:
@@ -895,6 +1029,8 @@ async def main() -> int:
     cookie_header = str(job.get("cookies") or "")
     user_agent = str(job.get("userAgent") or "")
     attempts = min(MAX_ATTEMPTS, max(1, int(job.get("attempts") or 3)))
+    if job.get("calibrate"):
+        attempts = 1
     frames = bool(job.get("frames", False))
 
     try:

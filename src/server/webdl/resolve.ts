@@ -4,9 +4,10 @@
  */
 import { findAdapter, adapterIds } from "./hosts";
 import { getClearance } from "./clearance";
+import { calibrationPurposeFor, findCalibration, markCalibrationUsed } from "./calibration";
 import { capturePage, type CaptureResult } from "./engine";
 import { fetchPlaylist, isLivePlaylist, isMasterPlaylist, isMediaPlaylist, parseMasterPlaylist, playlistDuration } from "./media";
-import { WebdlError, type HostAdapter, type ResolvedStream } from "./types";
+import { WebdlError, challengeSentence, type HostAdapter, type ResolvedStream } from "./types";
 import {
   fmtAge,
   getEntry,
@@ -101,7 +102,7 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
 
   // The saved cf_clearance pair (Settings or env) goes into the host page too: it saves the whole challenge round trip.
   const clearance = opts.capture ? null : await getClearance();
-  const capture = opts.capture
+  let capture = opts.capture
     ? await opts.capture(pageUrl, adapter)
     : await capturePage({
         pageUrl,
@@ -113,16 +114,54 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
         userAgent: clearance?.userAgent,
       });
 
-  const stream = adapter.pick({
-    pageUrl,
-    finalUrl: capture.finalUrl || pageUrl,
-    html: capture.html,
-    title: capture.title,
-    requests: capture.requests,
-    userAgent: capture.userAgent,
-    cookies: capture.cookies,
-    challenge: capture.challenge,
-  });
+  const pickOf = (c: CaptureResult) =>
+    adapter.pick({
+      pageUrl,
+      finalUrl: c.finalUrl || pageUrl,
+      html: c.html,
+      title: c.title,
+      requests: c.requests,
+      userAgent: c.userAgent,
+      cookies: c.cookies,
+      challenge: c.challenge,
+    });
+
+  // The challenge result goes into the job detail and the log: a person should not need the log to know what happened.
+  let challengeLine = capture.challengeInfo ? challengeSentence(capture.challengeInfo) : null;
+  if (challengeLine && capture.challengeInfo?.how !== "none") console.log(`[webdl] ${adapter.label}: ${challengeLine}`);
+
+  let stream = pickOf(capture);
+
+  // The automatic attempt failed. A click the owner saved for this host and page runs next, in a fresh browser: the
+  // challenge stayed up (purpose `challenge`) or the player asked for no video file (purpose `extract`). A saved click is
+  // never used when the automatic attempt worked.
+  let calibrationNote: string | null = null;
+  const calibrationPurpose = calibrationPurposeFor({ found: !!stream, challenge: capture.challenge });
+  if (!opts.capture && calibrationPurpose) {
+    const purpose = calibrationPurpose;
+    const saved = await findCalibration({ host: adapter.id, url: pageUrl, purpose });
+    if (saved) {
+      console.log(`[webdl] ${adapter.label}: automatic attempt failed, using the saved ${purpose} calibration for ${saved.domain}`);
+      const again = await capturePage({
+        pageUrl,
+        host: adapter.id,
+        timeoutMs: opts.timeoutMs,
+        clickText: adapter.clickText,
+        settleMs: adapter.settleMs,
+        cookies: clearance?.cookie,
+        userAgent: clearance?.userAgent,
+        calibration: { x: saved.x, y: saved.y, purpose },
+      });
+      if (again.calibrationUsed) {
+        // A real use: the sidecar applied the saved click in a live browser.
+        await markCalibrationUsed(saved.id);
+        capture = again;
+        stream = pickOf(again);
+        challengeLine = capture.challengeInfo ? challengeSentence(capture.challengeInfo) : null;
+        calibrationNote = `used saved calibration for ${saved.domain}`;
+      }
+    }
+  }
 
   if (!stream) {
     const media = capture.requests.filter((r) => /\.(m3u8|mpd|mp4)(\?|$)/i.test(r.url)).length;
@@ -140,6 +179,8 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
     );
   }
 
+  if (calibrationNote) stream.notes.unshift(calibrationNote);
+  if (challengeLine && capture.challengeInfo?.how !== "none") stream.notes.unshift(challengeLine);
   stream.notes.unshift(...domainNotes);
   // The host checks the session that asked for the link: its cookies and UA go into the replay headers.
   if (opts.linkSession) {

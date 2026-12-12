@@ -15,7 +15,7 @@ import {
 import { memoryStore } from "./cache";
 import { streamtapeFixture } from "./fixtures";
 import type { CaptureResult } from "./engine";
-import type { HostAdapter } from "./types";
+import { challengeSentence, type HostAdapter } from "./types";
 
 const fixture = streamtapeFixture();
 
@@ -283,5 +283,32 @@ describe("test mode", () => {
     expect(final.servers[0].outcome).toBe("failed");
     expect(final.servers[0].reason).toContain("the page never answered");
     expect(final.servers[0].reason).toContain("request: https://primesrc.me/api/v1/l?key=k1");
+  });
+});
+
+describe("the challenge sentence on the page", () => {
+  it("says the three outcomes with the time they took", () => {
+    expect(challengeSentence({ state: "solved", how: "itself", seconds: 3.2 })).toBe("challenge cleared itself in 3.2 s");
+    expect(challengeSentence({ state: "solved", how: "click", seconds: 5.8 })).toBe("challenge cleared after the click in 5.8 s");
+    expect(challengeSentence({ state: "unsolved", how: "unsolved", seconds: 20 })).toBe("challenge: unsolved after 20.0 s");
+    expect(challengeSentence(null)).toBe("no challenge result yet");
+  });
+
+  it("shows the browser's own result on the clearance step, which stays info", async () => {
+    startSelfTest(
+      { id: "tt0241527", type: "movie" },
+      deps({
+        capture: async (_p: string, _a: HostAdapter, { onFrame }) => {
+          onFrame({ data: "AAAA", url: "https://streamtape.com/e/abc123" });
+          return captureOf({ challenge: "solved", challengeInfo: { state: "solved", how: "itself", seconds: 3.2 } });
+        },
+      }),
+    );
+    await selfTestSettled();
+    const final = selfTestView(0).run!;
+    const clearance = final.steps[5];
+    expect(clearance.state).toBe("info");
+    expect(clearance.detail).toContain("challenge cleared itself in 3.2 s");
+    expect(final.outcome).toBe("passed");
   });
 });

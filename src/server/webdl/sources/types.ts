@@ -8,6 +8,7 @@
  * Every provider returns plain data and takes an injectable fetch, so tests run offline.
  */
 import { WebdlError } from "../types";
+import type { ChallengeInfo } from "../types";
 
 export interface SourceQuery {
   type: "movie" | "tv";
@@ -39,6 +40,8 @@ export interface PageJson {
   strategy?: string;
   /** The saved `cf_clearance` pair was used for this call. */
   clearance?: boolean;
+  /** How the browser got past (or did not get past) the challenge page. */
+  challenge?: ChallengeInfo;
 }
 
 /** One JSON call through the browser page (the link endpoint is behind Cloudflare). */
@@ -55,6 +58,8 @@ export interface SourceLink {
   userAgent?: string;
   /** The saved `cf_clearance` pair was used for this call. */
   clearance?: boolean;
+  /** How the browser got past (or did not get past) the challenge page. */
+  challenge?: ChallengeInfo;
 }
 
 export interface JsonResponse {

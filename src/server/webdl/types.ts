@@ -105,6 +105,35 @@ export interface HostAdapter {
   pick(ctx: PickContext): ResolvedStream | null;
 }
 
+/**
+ * How the browser got past (or did not get past) the challenge page, with the seconds it took. The sidecar emits this with
+ * every capture, so the admin test page and the download job can say what happened without a look at the log.
+ */
+export interface ChallengeInfo {
+  state: "none" | "solved" | "unsolved" | "unknown";
+  /** `none` = no challenge page, `itself` = it cleared on its own, `click` = it cleared after a click, `unsolved`. */
+  how: "none" | "itself" | "click" | "unsolved" | "unknown";
+  seconds: number;
+}
+
+/** One plain sentence for the admin: what the challenge did and how long it took. */
+export function challengeSentence(info: ChallengeInfo | null | undefined): string {
+  if (!info) return "no challenge result yet";
+  const took = `${info.seconds.toFixed(1)} s`;
+  switch (info.how) {
+    case "itself":
+      return `challenge cleared itself in ${took}`;
+    case "click":
+      return `challenge cleared after the click in ${took}`;
+    case "none":
+      return `no challenge page: the browser went straight through in ${took}`;
+    case "unsolved":
+      return `challenge: unsolved after ${took}`;
+    default:
+      return `${info.state === "unsolved" ? "challenge: unsolved" : "challenge"} after ${took}`;
+  }
+}
+
 /** Status codes that map to HTTP responses in the admin API. */
 export class WebdlError extends Error {
   constructor(message: string, public status = 500, public code?: string) {

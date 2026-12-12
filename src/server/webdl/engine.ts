@@ -10,7 +10,7 @@
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import type { CapturedRequest } from "./types";
+import type { CapturedRequest, ChallengeInfo } from "./types";
 import { WebdlError } from "./types";
 
 export interface CaptureOptions {
@@ -44,6 +44,19 @@ export interface CaptureOptions {
   onFrame?: (frame: { data: string; url: string }) => void;
   /** Stop the browser now (admin Stop button, run timeout). */
   signal?: AbortSignal;
+  /**
+   * A click the owner saved for this host and page, as a fraction of the frame. The sidecar applies it only after its own
+   * attempt failed: after the challenge stayed up (purpose `challenge`), or when the player asked for no video file
+   * (purpose `extract`). It is never applied when the automatic path already worked.
+   */
+  calibration?: { x: number; y: number; purpose: "challenge" | "extract" };
+  /**
+   * Live calibration: pause at the point the owner must click (`challenge` on the challenge page, `extract` when no video
+   * link came out). The page sends the click point with `click()`; the same browser continues from it.
+   */
+  calibrate?: "challenge" | "extract";
+  /** A calibration session changed phase (waiting for a click, clicked, rejected, timed out). */
+  onCalibrate?: (event: { phase: string; url: string; purpose?: string; reason?: string }) => void;
 }
 
 export interface CapturedJson {
@@ -65,6 +78,8 @@ export interface CaptureResult {
   challenge: "none" | "solved" | "unsolved" | "unknown";
   /** Was a Turnstile / hCaptcha checkbox clicked, and did the page move on? */
   challengeClicked?: boolean;
+  /** How the challenge ended and how long it took (shown on the admin test page and in the download job). */
+  challengeInfo?: ChallengeInfo;
   /** `document.body.innerText` (a JSON endpoint navigated to directly puts its answer here). */
   bodyText?: string;
   log: string[];
@@ -72,6 +87,8 @@ export interface CaptureResult {
   json: CapturedJson[];
   /** NopeCHA addon state: was it in the browser, and did it take the key. */
   nopecha?: { loaded: boolean; keySet: string; detail?: string };
+  /** A saved click really ran in this capture, and what it was for. */
+  calibrationUsed?: "challenge" | "extract";
 }
 
 const DEFAULT_TIMEOUT = 90_000;
@@ -112,8 +129,34 @@ export function headedDisplayError(
 export const camoufoxPython = () => process.env.CAMOUFOX_PYTHON || "python3";
 export const camoufoxScript = () => process.env.CAMOUFOX_SCRIPT || path.join(process.cwd(), "scripts", "camoufox", "capture.py");
 
+/** A running capture: its result, and the way to send a click into the same browser. */
+export interface CaptureSession {
+  result: Promise<CaptureResult>;
+  /** Send a click point (fractions of the frame) to the paused calibration session. */
+  click: (point: { x: number; y: number }) => void;
+  /** Close the browser now. */
+  stop: () => void;
+}
+
+/**
+ * Run one capture and keep the stdin pipe open, so a calibration session can send clicks while the browser is paused.
+ * `result` resolves exactly like `capturePage`.
+ */
+export function startCaptureSession(opts: CaptureOptions): CaptureSession {
+  const inner = runCapture(opts);
+  return { result: inner.result, click: (point) => inner.send({ type: "click", ...point }), stop: inner.stop };
+}
+
 /** Run one capture. Rejects with WebdlError when the sidecar is missing or the browser could not start. */
 export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> {
+  return runCapture(opts).result;
+}
+
+/** One capture, wired to its sidecar process. */
+function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; send: (line: object) => void; stop: () => void } {
+  let send: (line: object) => void = () => {};
+  let stop: () => void = () => {};
+  const result = (async (): Promise<CaptureResult> => {
   const fixture = process.env.WEB_DL_FIXTURE;
   if (fixture) return readFixture(fixture);
 
@@ -140,6 +183,8 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
     userAgent: opts.userAgent ?? "",
     strategies: opts.strategies ?? [],
     frames: opts.frames ?? false,
+    calibration: opts.calibration ?? null,
+    calibrate: opts.calibrate ?? null,
     humanize: process.env.WEB_DL_HUMANIZE !== "false",
     locale: process.env.WEB_DL_LOCALE || "en-US",
   };
@@ -162,10 +207,12 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
   let cookies = "";
   let challenge: CaptureResult["challenge"] = "unknown";
   let challengeClicked = false;
+  let challengeInfo: ChallengeInfo | undefined;
   let bodyText = "";
   let nopecha: CaptureResult["nopecha"];
   let stderr = "";
   let failure: string | null = null;
+  let calibrationUsed: CaptureResult["calibrationUsed"];
   const json: CapturedJson[] = [];
 
   // One attempt can use the whole timeout; every retry needs its own time before this kill switch fires.
@@ -197,7 +244,12 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
     };
     child.once("error", onFail);
     child.stdin.on("error", () => {});
-    child.stdin.end(JSON.stringify(job));
+    // One line, then the pipe stays open: a calibration session sends its clicks on it. The sidecar exits when it is done.
+    child.stdin.write(`${JSON.stringify(job)}\n`);
+    send = (line: object) => {
+      if (!child.stdin.destroyed) child.stdin.write(`${JSON.stringify(line)}\n`);
+    };
+    stop = killTree;
 
     let buffer = "";
     child.stdout.on("data", (chunk: Buffer) => {
@@ -218,10 +270,21 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
           case "log":
             log.push(String(ev.message));
             break;
-          case "challenge":
+          case "challenge": {
             challenge = (ev.state as CaptureResult["challenge"]) ?? "unknown";
-            log.push(`challenge: ${challenge}`);
+            // The last event of a capture carries the outcome and its duration.
+            if (ev.how) {
+              challengeInfo = {
+                state: challenge,
+                how: ev.how as ChallengeInfo["how"],
+                seconds: Number(ev.seconds ?? 0),
+              };
+              log.push(`challenge: ${challengeInfo.how} in ${challengeInfo.seconds} s`);
+            } else {
+              log.push(`challenge: ${challenge}`);
+            }
             break;
+          }
           case "request":
             requests.push({
               url: String(ev.url),
@@ -257,6 +320,19 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
             break;
           case "strategy":
             log.push(`strategy ${ev.name}: ${ev.outcome}`);
+            break;
+          case "calibrate":
+            log.push(`calibration: ${String(ev.phase ?? "?")}`);
+            opts.onCalibrate?.({
+              phase: String(ev.phase ?? ""),
+              url: String(ev.url ?? ""),
+              purpose: ev.purpose ? String(ev.purpose) : undefined,
+              reason: ev.reason ? String(ev.reason) : undefined,
+            });
+            break;
+          case "calibration":
+            calibrationUsed = ev.used === "extract" ? "extract" : "challenge";
+            log.push(`a saved calibration was applied (${calibrationUsed})`);
             break;
           case "frame":
             if (ev.data) opts.onFrame?.({ data: String(ev.data), url: String(ev.url ?? "") });
@@ -297,7 +373,9 @@ export async function capturePage(opts: CaptureOptions): Promise<CaptureResult> 
     throw new WebdlError(`No page content came back (${failure ?? "empty capture"}).`, 502, "empty-capture");
   }
 
-  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, bodyText, log, json, nopecha };
+  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed };
+  })();
+  return { result, send: (line) => send(line), stop: () => stop() };
 }
 
 /** Read a saved capture (same shape capture.py emits) instead of driving a browser. Used by the CLI and live debugging. */
