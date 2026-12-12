@@ -107,10 +107,12 @@ export function startCalibration(input: {
   purpose: CalibrationPurpose;
   role?: "ADMIN" | "USER";
   timeoutMs?: number;
+  /** TEST ONLY: accept a page on 127.0.0.1/localhost, for the in-repo fixture host. Production never sets it. */
+  allowLocalHosts?: boolean;
 }): CalibrationView {
   if ((input.role ?? "ADMIN") !== "ADMIN") throw new HttpError(403, "Admin only");
   if (isCalibrationRunning()) throw new HttpError(409, "a calibration is already running");
-  assertPublicUrl(input.pageUrl);
+  assertPublicUrl(input.pageUrl, { allowLocalHosts: input.allowLocalHosts });
   const adapter = findAdapter(input.pageUrl);
   if (!adapter) throw new HttpError(400, `No host adapter handles ${new URL(input.pageUrl).hostname}.`);
   if (adapter.id !== input.host) {

@@ -27,6 +27,30 @@ export const adapters: HostAdapter[] = [
   streamplayAdapter,
 ];
 
+/**
+ * Test-only adapters (the local fixture host). Never part of `adapters`: the production list stays the real hosts, and
+ * `adapterIds()` never lists a test host. A test registers one for the length of its run and unregisters it after.
+ */
+const testAdapters: HostAdapter[] = [];
+
+export function registerTestAdapter(adapter: HostAdapter): () => void {
+  if (testAdapters.some((a) => a.id === adapter.id)) throw new Error(`test adapter "${adapter.id}" is already registered`);
+  testAdapters.push(adapter);
+  return () => clearTestAdapter(adapter.id);
+}
+
+export function clearTestAdapter(id: string): void {
+  const i = testAdapters.findIndex((a) => a.id === id);
+  if (i >= 0) testAdapters.splice(i, 1);
+}
+
+export const clearTestAdapters = (): void => {
+  testAdapters.length = 0;
+};
+
+/** Production adapters first, then the test-only ones. */
+const allAdapters = (): HostAdapter[] => (testAdapters.length ? [...adapters, ...testAdapters] : adapters);
+
 export function findAdapter(rawUrl: string | URL): HostAdapter | null {
   let url: URL;
   try {
@@ -34,7 +58,7 @@ export function findAdapter(rawUrl: string | URL): HostAdapter | null {
   } catch {
     return null;
   }
-  return adapters.find((a) => a.matches(url)) ?? null;
+  return allAdapters().find((a) => a.matches(url)) ?? null;
 }
 
 export const adapterIds = () => adapters.map((a) => a.id);
@@ -71,8 +95,8 @@ export function adapterForSourceName(name: string): HostAdapter | null {
   const s = slug(name);
   if (!s) return null;
   const alias = SOURCE_ALIASES[s];
-  if (alias) return adapters.find((a) => a.id === alias) ?? null;
-  return adapters.find((a) => s.includes(slug(a.id)) || slug(a.label).includes(s)) ?? null;
+  if (alias) return allAdapters().find((a) => a.id === alias) ?? null;
+  return allAdapters().find((a) => s.includes(slug(a.id)) || slug(a.label).includes(s)) ?? null;
 }
 
 export interface SourceServerView {

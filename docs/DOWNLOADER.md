@@ -971,6 +971,58 @@ These are not bugs in the code below; no code change fixes them from this side.
   an image challenge (hCaptcha, reCAPTCHA) cannot be clicked through.
 - **There is no live preview** in the editor; the file is downloaded, then played from the library.
 
+## Prove the chain on a machine the hosts block: the fixture host
+
+The real source and the real host domains sit behind Cloudflare. A cloud IP never passes them, and the source's `l?key=`
+call answers `challenge: unsolved`. That is not a gap in the code, but it hides the chain from a person who only has that
+machine. So the repo carries a small host of its own: `scripts/fixtures/host-server.mjs`.
+
+It is a real HTTP server, not a stub. Start it alone with `node scripts/fixtures/host-server.mjs` (port 8899) and it
+serves:
+
+- `/v/<id>` — a dark 1280x720 page that shows `Checking your browser...` for 900 ms, then clears it itself, adds the
+  player and asks for the file. A visible `Continue` button is there from the start.
+- `/v/<id>?gate=1` — the same page with the button removed and no automatic start. A 64x64 zone whose centre is 10% / 20%
+  of the frame opens the player; a click anywhere else does nothing. This is the page a saved click is proved on.
+- `/blocked/<id>` — the text never goes away, so the challenge budget is proved on a page that is not Cloudflare.
+- `/file/<id>.mp4` — a real 25 s test clip (ffmpeg), padded with an MP4 `free` box to 8 MiB, with `Accept-Ranges: bytes`,
+  `206` and a correct `Content-Range` for `a-b`, `a-` and `-n`, and `416` outside the file.
+- `/api/source?imdb=<id>` — a JSON server list, so the "pick the host" step comes from a real network answer.
+
+`src/server/webdl/hosts/fixture.ts` is the adapter for it. It is **not** in the production host list: `adapterIds()`
+never shows it, and a test registers it with `registerTestAdapter()` and unregisters it afterwards. The downloader also
+refuses local addresses by default; a test must pass `allowLocalHosts: true` to `resolveHostUrl` or `startCalibration`.
+
+The real-browser proof is opt-in, like the other live files:
+
+```
+WEB_DL_LIVE=1 CAMOUFOX_PYTHON=<python with camoufox> npx vitest run src/server/webdl/hosts/fixture.live.test.ts
+```
+
+Five runs, each with a real Camoufox browser:
+
+1. **The whole chain.** `/api/source` names one server, the browser opens the page, the overlay clears itself
+   (`challenge: solved · itself`), a frame comes back for the step, the adapter picks `/file/<id>.mp4`, the manager starts
+   a row, the transfer finishes, and the row ends `completed` then `imported` with 8 388 608 bytes and the fixture's own
+   sha256.
+2. **A seek.** `Range: bytes=<60%>-<+9>` answers `206` with `bytes 5033164-5033173/8388608`, and the same ten bytes are
+   at that offset in the finished file. The transfer itself asked four segments, all `206`.
+3. **The page that never clears.** The sidecar spends its click budget and reports `challenge: unsolved` — 37.0 s in a
+   30 s attempt, no second browser, no endless wait.
+4. **A saved calibration, then a second run.** On `?gate=1` the automatic search finds no media. A click at 10% / 20%
+   (`calibration: { x: 0.1, y: 0.2, purpose: "extract" }`) opens the player and the capture says `calibrationUsed:
+   "extract"`. The row is saved per host (`fixture`, domain `127.0.0.1`), a run for another host does not find it, and the
+   next `resolveHostUrl` on the same page reports `used saved calibration for 127.0.0.1` and returns the file. The row's
+   `uses` count goes to 1.
+5. **The file is a real video.** The transfer's own ffprobe accepts it.
+
+Checked on 2026-12-12 on this machine, two ways: **server Camoufox** (headless, `WEB_DL_HEADLESS` unset) and **headed with
+`WEB_DL_HEADLESS=false` under `Xvfb :99`** — five tests passed both times, with frames on the headed path too. Database:
+SQLite through better-sqlite3, `DATABASE_URL` unset (`data/rift.db`).
+
+What the fixture cannot prove: that the real hosts and the real source accept your IP, and that their own challenge
+pages look like this one. Those need the owner's home line.
+
 ## Running it on a real server: the queue and the panel
 
 **`WEB_DL_MAX_JOBS` (default 2).** At most this many host downloads transfer at the same time. A start that finds a free

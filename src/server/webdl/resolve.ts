@@ -30,6 +30,11 @@ export interface ResolveOptions {
   store?: CacheStore;
   /** Cookies and UA of the browser page that answered the source link call; they join the stored headers. */
   linkSession?: { cookies?: string; userAgent?: string };
+  /**
+   * TEST ONLY: accept a URL on 127.0.0.1/localhost, for the in-repo fixture host. Production never sets it, so a local or
+   * private address is still refused everywhere a real job runs.
+   */
+  allowLocalHosts?: boolean;
 }
 
 export interface ResolveResult {
@@ -41,7 +46,7 @@ const PRIVATE_HOST = /^(localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|169\.254\.|\[
 const PRIVATE_172 = /^172\.(1[6-9]|2\d|3[01])\./;
 
 /** Only http(s) URLs on public hosts: the downloader must never be told to read a file or a LAN address. */
-export function assertPublicUrl(raw: string): URL {
+export function assertPublicUrl(raw: string, opts: { allowLocalHosts?: boolean } = {}): URL {
   let u: URL;
   try {
     u = new URL(raw);
@@ -49,19 +54,20 @@ export function assertPublicUrl(raw: string): URL {
     throw new WebdlError("That is not a valid URL.", 400);
   }
   if (!/^https?:$/.test(u.protocol)) throw new WebdlError("Only http and https links are supported.", 400);
-  if (PRIVATE_HOST.test(u.hostname) || PRIVATE_172.test(u.hostname)) {
+  if (!opts.allowLocalHosts && (PRIVATE_HOST.test(u.hostname) || PRIVATE_172.test(u.hostname))) {
     throw new WebdlError("Local and private network addresses are not allowed.", 400);
   }
   return u;
 }
 
 export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}): Promise<ResolveResult> {
-  const url = assertPublicUrl(rawUrl.trim());
+  const local = { allowLocalHosts: opts.allowLocalHosts };
+  const url = assertPublicUrl(rawUrl.trim(), local);
   const adapter = findAdapter(url);
   if (!adapter) {
     throw new WebdlError(`No adapter for ${url.hostname}. Supported hosts: ${adapterIds().join(", ")}.`, 400, "unsupported-host");
   }
-  let pageUrl = assertPublicUrl(adapter.pageUrl(url)).toString();
+  let pageUrl = assertPublicUrl(adapter.pageUrl(url), local).toString();
   const domainNotes: string[] = [];
 
   // Hosts whose mirrors rotate (DoodStream) pick a live domain first. The browser then opens that page, not the pasted
@@ -69,7 +75,7 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
   if (adapter.resolvePageUrl) {
     const step = await adapter.resolvePageUrl(url, { fetchImpl: opts.fetchImpl });
     if (step) {
-      pageUrl = assertPublicUrl(step.pageUrl).toString();
+      pageUrl = assertPublicUrl(step.pageUrl, local).toString();
       domainNotes.push(...step.notes);
     } else {
       domainNotes.push(`${adapter.label}: no live domain answered; kept ${new URL(pageUrl).hostname}`);
@@ -188,7 +194,7 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
     if (cookies) stream.headers.Cookie = [stream.headers.Cookie, cookies].filter(Boolean).join("; ");
     if (userAgent && !stream.headers["User-Agent"]) stream.headers["User-Agent"] = userAgent;
   }
-  assertPublicUrl(stream.url);
+  assertPublicUrl(stream.url, local);
   if (stream.kind === "hls" && stream.masterUrl) await expandHls(stream, opts.fetchImpl);
   if (stream.kind === "hls" && stream.durationSec === undefined) await readMediaPlaylist(stream, stream.url, opts.fetchImpl);
   // Keep the link for the next five minutes. A live stream is never kept: its URL dies with the stream.

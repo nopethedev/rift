@@ -1,0 +1,273 @@
+/**
+ * A fixture video-host site, for proving the downloader chain on a machine where the real hosts are blocked.
+ *
+ * It is a real HTTP server, not a stub: pages that clear themselves after a challenge, a page that never clears, and a
+ * real 8 MB file that answers `Range` requests. The browser test starts it on a random port on 127.0.0.1.
+ *
+ * Test fixture only. Never part of the production host list, never reachable from a real job (the downloader refuses
+ * local and private addresses unless a test passes `allowLocalHosts`).
+ *
+ * Standalone: `node scripts/fixtures/host-server.mjs` → port 8899, prints the URLs.
+ */
+import http from "node:http";
+import crypto from "node:crypto";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { mkdtemp, readFile, stat } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+
+const DEFAULTS = { port: 0, host: "127.0.0.1", fileBytes: 8 * 1024 * 1024, media: "pattern" };
+const STANDALONE_PORT = 8899;
+
+/** Deterministic bytes that look like data (not zeros): a seeded LCG, so every run hashes the same. */
+export function fixtureBytes(size) {
+  const buf = Buffer.allocUnsafe(size);
+  let state = 0x2545f491;
+  for (let i = 0; i < size; i++) {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    buf[i] = (state >>> 24) & 0xff;
+  }
+  return buf;
+}
+
+/**
+ * A real MP4, so the transfer's own ffprobe passes and a full job can finish: ffmpeg writes a testsrc clip, and a trailing
+ * `free` box pads it to `size`. A `free` box is part of the MP4 format, so the file stays valid and the byte count is exact.
+ * Only the browser/job tests ask for it (`{ media: "video" }`): the no-browser unit tests use the pattern bytes.
+ */
+export async function videoBytes(size, ffmpeg = process.env.FFMPEG_PATH || "ffmpeg") {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "fixture-mp4-"));
+  const raw = path.join(dir, "clip.mp4");
+  const seconds = 25;
+  const args = [
+    "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+    "-f", "lavfi", "-i", `testsrc2=size=640x360:rate=15`,
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+    "-t", String(seconds), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-b:v", "2400k",
+    "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", raw,
+  ];
+  await new Promise((resolve, reject) => {
+    const child = spawn(ffmpeg, args, { stdio: "ignore" });
+    child.once("error", reject);
+    child.once("exit", (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}`))));
+  });
+  const clip = await readFile(raw);
+  if (!(await stat(raw)).size) throw new Error("ffmpeg wrote an empty clip");
+  if (clip.length > size) return clip;
+  const room = size - clip.length;
+  if (room < 8) return clip;
+  const free = Buffer.alloc(room);
+  free.writeUInt32BE(room, 0);
+  free.write("free", 4, "ascii");
+  return Buffer.concat([clip, free]);
+}
+
+const escapeHtml = (value) => String(value).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+/** The 1280x720 stage shared by both page variants. */
+const STAGE_CSS = `html,body{margin:0;background:#0b0b0f;color:#e6e6ee;font:14px system-ui,sans-serif}
+#stage{position:relative;width:1280px;height:720px;background:#000;overflow:hidden}
+#checking{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:20px;letter-spacing:.02em}
+#continue{position:absolute;right:24px;bottom:24px;padding:8px 16px;border:1px solid #444;border-radius:6px;background:#17171f;color:#e6e6ee;cursor:pointer}
+video{position:absolute;left:0;top:0}
+#gate{position:absolute;inset:0;cursor:pointer}
+#hot{position:absolute;left:96px;top:112px;width:64px;height:64px;cursor:pointer}`;
+
+const CLEAR_JS = `function clearCheck(){
+  var el = document.getElementById('checking');
+  if (el) el.remove();
+  window.__fixtureCleared = true;
+}`;
+
+/** `/v/<id>`: the challenge page clears itself after about 900 ms, then the player asks for the file. */
+function autoPage(id) {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Fixture ${escapeHtml(id)}</title>
+<style>${STAGE_CSS}</style></head><body>
+<div id="stage"><div id="checking">Checking your browser...</div>
+<button id="continue" type="button">Continue</button></div>
+<script>
+${CLEAR_JS}
+var timer = setTimeout(function(){
+  clearCheck();
+  var v = document.createElement('video');
+  v.controls = true; v.width = 1280; v.height = 720; v.src = '/file/${encodeURIComponent(id)}.mp4';
+  document.getElementById('stage').appendChild(v);
+  var p = v.play(); if (p && p.catch) p.catch(function(){});
+}, 900);
+document.getElementById('continue').addEventListener('click', function(){
+  clearTimeout(timer);
+  clearCheck();
+  if (!document.querySelector('video')) {
+    var v = document.createElement('video');
+    v.controls = true; v.width = 1280; v.height = 720; v.src = '/file/${encodeURIComponent(id)}.mp4';
+    document.getElementById('stage').appendChild(v);
+    var p = v.play(); if (p && p.catch) p.catch(function(){});
+  }
+});
+</script></body></html>`;
+}
+
+/**
+ * `/v/<id>?gate=1`: no `Continue` marker and no automatic playback. After the overlay clears, a 64x64 hot zone whose
+ * centre is 10% / 20% of the stage (x = 128, y = 144) starts the video. Nothing else on the page does.
+ */
+function gatePage(id) {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Fixture ${escapeHtml(id)}</title>
+<style>${STAGE_CSS}</style></head><body>
+<div id="stage"><div id="checking">Checking your browser...</div></div>
+<script>
+${CLEAR_JS}
+setTimeout(function(){
+  clearCheck();
+  var stage = document.getElementById('stage');
+  var gate = document.createElement('div');
+  gate.id = 'gate';
+  var hot = document.createElement('div');
+  hot.id = 'hot';
+  gate.appendChild(hot);
+  stage.appendChild(gate);
+  hot.addEventListener('click', function(){
+    if (window.__fixtureGated === 'open') return;
+    window.__fixtureGated = 'open';
+    gate.remove();
+    var v = document.createElement('video');
+    v.controls = true; v.width = 1280; v.height = 720; v.src = '/file/${encodeURIComponent(id)}.mp4';
+    stage.appendChild(v);
+    var p = v.play(); if (p && p.catch) p.catch(function(){});
+  });
+}, 900);
+</script></body></html>`;
+}
+
+/** `/blocked/<id>`: the challenge text never goes away and no player ever appears. */
+function blockedPage(id) {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Fixture blocked ${escapeHtml(id)}</title>
+<style>${STAGE_CSS}</style></head><body>
+<div id="stage"><div id="checking">Checking your browser...</div></div>
+</body></html>`;
+}
+
+/** Parse `Range: bytes=…`. Returns null for no/other ranges, "invalid" for a range outside the file. */
+export function parseByteRange(header, size) {
+  if (!header) return null;
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!m) return null;
+  const [, rawStart, rawEnd] = m;
+  if (!rawStart && !rawEnd) return null;
+  if (!rawStart) {
+    const suffix = Number(rawEnd);
+    if (!Number.isFinite(suffix) || suffix <= 0) return "invalid";
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(rawStart);
+  const end = rawEnd ? Number(rawEnd) : size - 1;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= size) return "invalid";
+  return { start, end: Math.min(end, size - 1) };
+}
+
+export async function startFixtureHost(opts = {}) {
+  const fileBytes = opts.fileBytes ?? DEFAULTS.fileBytes;
+  const media = opts.media ?? DEFAULTS.media;
+  const data = media === "video" ? await videoBytes(fileBytes) : fixtureBytes(fileBytes);
+  const sha256 = crypto.createHash("sha256").update(data).digest("hex");
+  const startedAt = Date.now();
+  const requests = [];
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://fixture.invalid");
+    const pathName = decodeURIComponent(url.pathname);
+    requests.push({ method: req.method, path: pathName, at: Date.now() - startedAt, range: req.headers.range ?? null });
+
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { Allow: "GET, HEAD", "Content-Type": "text/plain" });
+      return res.end("method not allowed");
+    }
+
+    const segments = pathName.split("/").filter(Boolean);
+    const kind = segments[0];
+    // `/file/<id>` and `/file/<id>.mp4` are the same file: the pages ask for the .mp4 name a real host would use.
+    const id = (segments[1] ?? "abc").replace(/\.mp4$/i, "");
+
+    if (kind === "api" && segments[1] === "source") {
+      const imdb = url.searchParams.get("imdb") ?? "tt0000000";
+      const body = JSON.stringify({ servers: [{ name: "Fixture", key: imdb, quality: "720p" }] });
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      return res.end(body);
+    }
+
+    if (kind === "v" || kind === "blocked") {
+      const html =
+        kind === "blocked" ? blockedPage(id) : url.searchParams.get("gate") === "1" ? gatePage(id) : autoPage(id);
+      const body = Buffer.from(html, "utf8");
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store" });
+      return res.end(body);
+    }
+
+    if (kind === "file") {
+      const total = data.length;
+      const range = parseByteRange(req.headers.range, total);
+      if (range === "invalid") {
+        res.writeHead(416, { "Content-Range": `bytes */${total}`, "Accept-Ranges": "bytes", "Content-Type": "text/plain" });
+        return res.end("range not satisfiable");
+      }
+      if (range) {
+        const chunk = data.subarray(range.start, range.end + 1);
+        res.writeHead(206, {
+          "Content-Type": "video/mp4",
+          "Accept-Ranges": "bytes",
+          "Content-Length": chunk.length,
+          "Content-Range": `bytes ${range.start}-${range.end}/${total}`,
+        });
+        return req.method === "HEAD" ? res.end() : res.end(chunk);
+      }
+      res.writeHead(200, { "Content-Type": "video/mp4", "Accept-Ranges": "bytes", "Content-Length": total });
+      return req.method === "HEAD" ? res.end() : res.end(data);
+    }
+
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("not found");
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(opts.port ?? DEFAULTS.port, opts.host ?? DEFAULTS.host, resolve);
+  });
+
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : STANDALONE_PORT;
+  const origin = `http://${opts.host ?? DEFAULTS.host}:${port}`;
+
+  return {
+    origin,
+    port,
+    /** "pattern" (deterministic bytes) or "video" (a real MP4, padded to `fileBytes`). */
+    media,
+    fileBytes: data.length,
+    sha256,
+    /** Every request the browser made, in order: a test can assert what the page asked for. */
+    requests,
+    pageUrl: (id = "abc", variant = {}) => {
+      const q = new URLSearchParams(variant).toString();
+      return `${origin}/v/${encodeURIComponent(id)}${q ? `?${q}` : ""}`;
+    },
+    fileUrl: (id = "abc") => `${origin}/file/${encodeURIComponent(id)}.mp4`,
+    blockedUrl: (id = "abc") => `${origin}/blocked/${encodeURIComponent(id)}`,
+    sourceUrl: (imdb = "tt0000000") => `${origin}/api/source?imdb=${encodeURIComponent(imdb)}`,
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const host = await startFixtureHost({ port: STANDALONE_PORT, media: process.env.FIXTURE_MEDIA === "video" ? "video" : "pattern" });
+  console.log(`fixture host on ${host.origin}`);
+  console.log(`  page    ${host.pageUrl("abc")}`);
+  console.log(`  gate    ${host.pageUrl("abc", { gate: "1" })}`);
+  console.log(`  blocked ${host.blockedUrl("abc")}`);
+  console.log(`  file    ${host.fileUrl("abc")} (${host.fileBytes} bytes, sha256 ${host.sha256})`);
+  console.log(`  source  ${host.sourceUrl("tt0000000")}`);
+}
