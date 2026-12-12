@@ -463,6 +463,41 @@ stays behind Cloudflare from this machine, so the host page came from the hand-t
 
 ![A row's browser during pick-the-host](images/admin-test-live-frame.png)
 
+### One button on `/admin/test`: "Run self check"
+
+The owner runs rift in a container on a VPS and works from a phone. He cannot open a terminal to run the live file above.
+So `/admin/test` has a **Run self check** button. It starts the repo's fixture host on a free port inside the container,
+runs the five checks in the container's own browser, and shows one line per check with its browser path, a pass or fail,
+the duration and the plain reason.
+
+- It shows the environment first: `WEB_DL_HEADLESS`, the display, the Camoufox version, the ffmpeg version, the commit
+  and the image tag when it can read them. That is what to paste into a bug report.
+- It always proves **both browser paths**: the five checks run on the path the container uses, and a sixth line proves the
+  other path. A headed path with no display is a visible **fail** with the reason, never a skip.
+- Each line appears when it finishes. There is no blocking request: the page polls, so the rest of the page works while
+  the check runs. The whole run stops cleanly at 6 minutes.
+- The local-address allowance exists only inside this check. A real job still refuses a local or private address.
+
+Checked on this machine on 2026-12-12 with `WEB_DL_HEADLESS=false` and `Xvfb :99`, SQLite, 1440 px wide window. One press
+took **223.5 s** and showed `6 of 6 passed`:
+
+| check | path | time | what it said |
+|---|---|---|---|
+| Full job through the fixture host | headed (Xvfb) | 20.9 s | `row imported · 8388608 bytes · sha256 13f08f59e8cc… · 22 frame(s)` |
+| Seek: ranged bytes at the offset | headed (Xvfb) | 0.2 s | `206 bytes 5033164-5033173/8388608 · 5 ranged request(s) · sha256 ok` |
+| Page that never clears | headed (Xvfb) | 37.3 s | `challenge: unsolved after 32.3 s · budget 30 s · no media request` |
+| Saved click: saved, then applied | headed (Xvfb) | 132.1 s | `saved for 127.0.0.1 · used saved calibration for 127.0.0.1 · uses 1` |
+| A frame for the step | headed (Xvfb) | 13.1 s | `13 frame(s) · newest 21900 bytes · no frame capture error` |
+| Headless browser path | headless | 18.9 s | `headless browser gave 20 frame(s) · newest 33520 bytes` |
+
+The environment block said `WEB_DL_HEADLESS=false`, `display :99`, `browser camoufox 0.5.9`, `ffmpeg 7.0.2-static`,
+`commit 6705c43`.
+
+![The self check after one press: environment, six checks, all pass](images/admin-test-selfcheck.png)
+
+The container image must ship `scripts/fixtures/host-server.mjs`. If that file is missing, every check fails with
+`the fixture host file is missing from this build (<path>)` instead of a blank screen.
+
 ## When a host fails: click it yourself (manual calibration)
 
 Some pages cannot be passed automatically: an image captcha, a player that needs a real click, a consent box. The owner can

@@ -1,9 +1,11 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Crosshair, FlaskConical, Play, Square, Trash2 } from "lucide-react";
+import { Activity, Crosshair, FlaskConical, Play, Square, Trash2 } from "lucide-react";
 import { Badge, Button, Card, Input, Select, api } from "@/components/ui";
 import { ErrorNote, PageHeader } from "../parts";
 import { framePoint, panelFrameText, stepFrameText } from "./frame-text";
+import type { SelfCheckView } from "@/server/webdl/selfcheck";
+import { SelfCheckBody, selfCheckTone } from "./selfcheck-view";
 
 interface Step { id: string; title: string; state: "pending" | "running" | "pass" | "fail" | "info"; detail: string; cache: "hit" | "miss" | null }
 interface Frame { seq: number; url: string; data: string; stepId: string }
@@ -37,6 +39,8 @@ export default function TestModePage() {
   const [err, setErr] = useState("");
   const [calib, setCalib] = useState<Calibration | null>(null);
   const [saved, setSaved] = useState<SavedCalibration[]>([]);
+  const [selfCheck, setSelfCheck] = useState<SelfCheckView | null>(null);
+  const [scBusy, setScBusy] = useState(false);
   const seq = useRef(0);
   const running = !!run?.running || !!calib?.active;
   // The step that owns the browser right now; after the run, the step that owns the newest kept frame.
@@ -83,6 +87,53 @@ export default function TestModePage() {
       clearTimeout(timer);
     };
   }, [load, running]);
+
+  // The self check runs on the server; this page only polls it, so a long check never blocks the rest of the page.
+  const loadSelfCheck = useCallback(async () => {
+    try {
+      const r = await fetch("/api/admin/webdl-test/selfcheck", { cache: "no-store" });
+      const j = (await r.json()) as { selfCheck?: SelfCheckView; error?: string };
+      if (r.ok && j.selfCheck) setSelfCheck(j.selfCheck);
+    } catch {
+      // A failed poll must not break the test page: the next poll tries again.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSelfCheck();
+  }, [loadSelfCheck]);
+
+  useEffect(() => {
+    if (!selfCheck?.running) return;
+    const timer = setInterval(() => void loadSelfCheck(), 1500);
+    return () => clearInterval(timer);
+  }, [selfCheck?.running, loadSelfCheck]);
+
+  const startSelfCheck = async () => {
+    setErr("");
+    setScBusy(true);
+    try {
+      const r = await fetch("/api/admin/webdl-test/selfcheck", { method: "POST" });
+      const j = (await r.json()) as { selfCheck?: SelfCheckView; error?: string };
+      if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
+      if (j.selfCheck) setSelfCheck(j.selfCheck);
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+    setScBusy(false);
+  };
+
+  const stopSelfCheck = async () => {
+    setErr("");
+    try {
+      const r = await fetch("/api/admin/webdl-test/selfcheck", { method: "DELETE" });
+      const j = (await r.json()) as { selfCheck?: SelfCheckView; error?: string };
+      if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
+      if (j.selfCheck) setSelfCheck(j.selfCheck);
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  };
 
   const loadSaved = useCallback(async () => {
     try {
@@ -335,6 +386,24 @@ export default function TestModePage() {
       {run && !run.running && run.summary && (
         <p className="mt-4 text-xs text-muted">{run.summary}</p>
       )}
+      <Card className="mt-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="flex items-center gap-2 font-semibold"><Activity className="size-4 text-accent" /> Self check</h2>
+          <div className="flex items-center gap-2">
+            <Badge tone={selfCheckTone(selfCheck).tone}>{selfCheckTone(selfCheck).label}</Badge>
+            {selfCheck?.running ? (
+              <Button variant="secondary" onClick={stopSelfCheck}><Square className="size-4" /> Stop</Button>
+            ) : (
+              <Button onClick={startSelfCheck} loading={scBusy}><Play className="size-4" /> Run self check</Button>
+            )}
+          </div>
+        </div>
+        <p className="mb-3 text-xs text-muted">
+          Runs the repo&apos;s own fixture host in a real browser: the full job, a seek, the page that never clears, a saved
+          click, and a frame at each step. It needs no internet and no working host. Limit: 6 minutes, then it stops.
+        </p>
+        <SelfCheckBody view={selfCheck} />
+      </Card>
       <Card className="mt-4">
         <h2 className="mb-3 flex items-center gap-2 font-semibold"><Crosshair className="size-4 text-accent" /> Saved calibrations</h2>
         {saved.length === 0 ? (
