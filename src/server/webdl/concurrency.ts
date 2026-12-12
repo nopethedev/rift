@@ -81,5 +81,12 @@ export function summarizeRows(rows: Pick<ServerTry, "outcome" | "reason">[], tot
 /** The text a row has while it waits for a free slot. A pending row must not claim the run stopped. */
 export const waitingReason = (): string => "waiting: this row has not started yet";
 
+/**
+ * The text a row gets when the challenge on that host stayed unsolved and the run stopped trying it. One clear reason for
+ * every row of that host, instead of the same doomed attempt for each server.
+ */
+export const stoppedByChallengeReason = (where: string, sentence: string): string =>
+  `${NOT_REACHED} ${where} could not pass the challenge (${sentence}), so this row was not tried`;
+
 /** The text a row gets when the run ended before it could start. */
 export const notReachedReason = (): string => `${NOT_REACHED} the run stopped before this row got a browser`;

@@ -2,8 +2,8 @@
  * The source link call through the browser page, with a fake capture: the JSON read from the page, the in-page fetch
  * fallback, the challenge that never clears, and the cookies the answer carries.
  */
-import { describe, expect, it } from "vitest";
-import { fetchJsonFromPage, type SessionDeps } from "./session";
+import { describe, expect, it, vi } from "vitest";
+import { fetchJsonFromPage, sourceChallengeBudgetMs, type SessionDeps } from "./session";
 import { primesrcProvider } from "./primesrc";
 import type { CaptureResult } from "../engine";
 
@@ -49,13 +49,29 @@ describe("fetchJsonFromPage", () => {
     expect(JSON.parse(out.body).link).toBe("https://voe.sx/e/xyz");
   });
 
-  it("fails with one sentence when the challenge never clears", async () => {
+  it("fails with the unsolved sentence and the time it took", async () => {
     await expect(
       fetchJsonFromPage("https://primesrc.me/api/v1/l?key=abc", {
         timeoutMs: 90_000,
         capture: capture({ bodyText: "Just a moment...", challenge: "unsolved", challengeClicked: true, cookies: "" }),
       }),
-    ).rejects.toThrow(/stayed behind a Cloudflare challenge for 90 s \(the checkbox was clicked once and the page did not move on\)/);
+    ).rejects.toThrow(
+      /^challenge: unsolved after 90\.0 s: the source's link page stayed behind a Cloudflare challenge \(the checkbox was clicked once and the page did not move on\)\.$/,
+    );
+  });
+
+  it("uses the measured challenge time when the browser reports one", async () => {
+    await expect(
+      fetchJsonFromPage("https://primesrc.me/api/v1/l?key=abc", {
+        capture: capture({
+          bodyText: "",
+          challenge: "unsolved",
+          challengeClicked: false,
+          cookies: "",
+          challengeInfo: { state: "unsolved", how: "unsolved", seconds: 11.4 },
+        }),
+      }),
+    ).rejects.toThrow(/^challenge: unsolved after 11\.4 s: /);
   });
 
   it("names that no checkbox could be clicked", async () => {
@@ -65,6 +81,29 @@ describe("fetchJsonFromPage", () => {
         capture: capture({ bodyText: "", challenge: "unsolved", challengeClicked: false }),
       }),
     ).rejects.toThrow(/no checkbox could be clicked/);
+  });
+});
+
+describe("the source challenge budget", () => {
+  it("defaults to 25 s, and the env value is clamped to 5..90 s", () => {
+    expect(sourceChallengeBudgetMs()).toBe(25_000);
+    expect(sourceChallengeBudgetMs("")).toBe(25_000);
+    expect(sourceChallengeBudgetMs("0")).toBe(25_000);
+    expect(sourceChallengeBudgetMs("abc")).toBe(25_000);
+    expect(sourceChallengeBudgetMs("8000")).toBe(8_000);
+    expect(sourceChallengeBudgetMs("2000")).toBe(5_000);
+    expect(sourceChallengeBudgetMs("600000")).toBe(90_000);
+  });
+
+  it("hands the budget to the browser, so a blocked link fails in that time", async () => {
+    const capture = vi.fn(
+      async (_opts: Parameters<SessionDeps["capture"]>[0]) =>
+        pageOf({ bodyText: "Just a moment...", challenge: "unsolved", challengeClicked: false, cookies: "" }),
+    ) as unknown as SessionDeps["capture"];
+    await expect(fetchJsonFromPage("https://primesrc.me/api/v1/l?key=abc", { capture })).rejects.toThrow(
+      /^challenge: unsolved after 25\.0 s: /,
+    );
+    expect(capture).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 25_000 }));
   });
 });
 

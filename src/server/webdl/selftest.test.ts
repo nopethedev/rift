@@ -60,6 +60,7 @@ const run = () => startSelfTest({ id: "tt0241527", type: "movie" }, deps());
 
 afterEach(() => {
   stopSelfTest("test cleanup");
+  vi.unstubAllEnvs();
 });
 
 describe("test mode", () => {
@@ -152,6 +153,35 @@ describe("test mode", () => {
     expect(final.error).not.toContain("WebdlError");
     expect(final.servers[0].outcome).toBe("failed");
     expect(final.steps[3].state).toBe("pending");
+  });
+
+  it("leads a host challenge failure with challenge: unsolved after N s and stops the host", async () => {
+    vi.stubEnv("WEB_DL_TEST_CONCURRENCY", "1");
+    const capture = vi.fn(async () =>
+      captureOf({
+        html: "<html><head><title>Just a moment...</title></head><body>checking your browser</body></html>",
+        title: "Just a moment...",
+        requests: [],
+        challenge: "unsolved",
+        challengeInfo: { state: "unsolved", how: "unsolved", seconds: 25.0 },
+      }),
+    );
+    startSelfTest(
+      { id: "tt0241527", type: "movie" },
+      deps({
+        lookup: async () => [
+          { name: "Streamtape", key: "k1" },
+          { name: "Streamtape", key: "k2" },
+        ],
+        capture,
+      }),
+    );
+    await selfTestSettled();
+    const final = selfTestView(0).run!;
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(final.servers[0].reason).toContain("challenge: unsolved after 25.0 s: Streamtape blocked the browser");
+    expect(final.servers[1].outcome).toBe("pending");
+    expect(final.servers[1].reason).toContain("Streamtape could not pass the challenge (challenge: unsolved after 25.0 s)");
   });
 
   it("names an hCaptcha frame and a missing pass_md5", () => {

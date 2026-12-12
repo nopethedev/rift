@@ -896,12 +896,20 @@ async def run_api_main(
     cookie_header: str = "",
     strategies: list[str] | None = None,
     user_agent: str = "",
+    deadline_ms: int = 0,
 ) -> int:
     """Source API mode: pass the challenge once, then run the JSON GETs inside that cleared page."""
     from camoufox.async_api import AsyncCamoufox
 
-    budget_s = max(15.0, (timeout_ms / 1000) / attempts)
+    # The whole link call has one budget (deadline_ms, the source challenge budget). Attempts split what is left of it,
+    # so a blocked challenge answers in seconds and never multiplies the wait by the number of attempts.
+    hard_end = time.monotonic() + max(4.0, (deadline_ms or timeout_ms) / 1000.0)
     for n in range(1, attempts + 1):
+        left = hard_end - time.monotonic()
+        if left <= 1.0:
+            log("api attempts stopped: the challenge budget ran out")
+            break
+        budget_s = max(4.0, min(15.0, left / (attempts - n + 1)))
         log(f"api attempt {n}/{attempts} ({int(budget_s)} s, fresh context)")
         try:
             async with AsyncCamoufox(**launch) as browser:
@@ -914,12 +922,13 @@ async def run_api_main(
                 nopecha = await setup_nopecha(context)
                 emit({"type": "nopecha", **nopecha})
                 page = await context.new_page()
-                await page.goto(origin_url, wait_until="domcontentloaded", timeout=60_000)
+                nav_ms = int(max(5_000, min(60_000, (hard_end - time.monotonic()) * 1000)))
+                await page.goto(origin_url, wait_until="domcontentloaded", timeout=nav_ms)
                 log(f"api session on {page.url}")
                 state, reason, _how, _secs = await solve_challenge(page, rng, time.monotonic() + budget_s)
                 log(f"api session: challenge {state} ({reason or 'no challenge'})")
                 results: list[dict] = []
-                api_deadline = time.monotonic() + budget_s
+                api_deadline = min(hard_end, time.monotonic() + budget_s)
                 for name in strategies or ["same-context"]:
                     if name == "same-context":
                         log("strategy 1: in-page fetch from the page that passed the challenge")
@@ -1059,10 +1068,22 @@ async def main() -> int:
     json_urls = [str(u) for u in (job.get("jsonUrls") or []) if u]
     if json_urls:
         strategies = [str(s) for s in (job.get("strategies") or ["same-context"]) if s]
-        return await run_api_main(launch, url, json_urls, timeout_ms, attempts, random.Random(), cookie_header, strategies, user_agent)
+        return await run_api_main(
+            launch,
+            url,
+            json_urls,
+            timeout_ms,
+            attempts,
+            random.Random(),
+            cookie_header,
+            strategies,
+            user_agent,
+            int(job.get("deadlineMs") or 0),
+        )
 
     # Every attempt needs its own slice of the Node-side budget.
-    budget_s = max(20.0, (timeout_ms / 1000) / attempts)
+    # A short job means a short attempt: a blocked challenge must fail in seconds, not hold the whole run.
+    budget_s = max(8.0, (timeout_ms / 1000) / attempts)
     results: list[dict] = []
     reasons: list[str] = []
 

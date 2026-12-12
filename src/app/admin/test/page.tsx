@@ -280,11 +280,16 @@ export default function TestModePage() {
           <div className="aspect-video border-y border-line bg-black/50">
             {calib?.active && calib.frame ? (
               <div
-                onClick={clickFrame}
                 title={calib.waiting ? "Click the captcha tick box, or the element that starts the video" : "The browser is working"}
-                className={`size-full ${calib.waiting ? "cursor-crosshair" : "cursor-default"}`}
+                className={`flex size-full items-center justify-center ${calib.waiting ? "cursor-crosshair" : "cursor-default"}`}
               >
-                <img alt="Calibration frame" src={`data:image/jpeg;base64,${calib.frame.data}`} className="size-full object-contain" />
+                {/* The handler sits on the image, so the fraction is measured on the frame itself, not on its box. */}
+                <img
+                  alt="Calibration frame"
+                  src={`data:image/jpeg;base64,${calib.frame.data}`}
+                  onClick={clickFrame}
+                  className="max-h-full max-w-full"
+                />
               </div>
             ) : shown ? (
               <img alt="Browser frame" src={`data:image/jpeg;base64,${shown.data}`} className="size-full object-contain" />

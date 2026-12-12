@@ -185,6 +185,10 @@ export function clickCalibration(input: { x: number; y: number; width: number; h
   const s = session;
   if (!s || s.outcome !== "running") throw new HttpError(409, "no calibration is running");
   const point = readPoint(input);
+  // One line in the log: the fraction the page sent, and the frame it was measured on.
+  console.log(
+    `[webdl] calibration click: ${point.x.toFixed(3)} x, ${point.y.toFixed(3)} y of ${point.width}x${point.height} on ${s.pageUrl}`,
+  );
   s.point = point;
   s.clicked = true;
   s.waiting = false;

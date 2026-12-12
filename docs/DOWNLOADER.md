@@ -88,6 +88,12 @@ resolveHostUrl(link)  → the same capture, adapters, proxy and retries as a pas
      plain Node request with `Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode: cors`, `Sec-Fetch-Dest: empty`, `Referer`,
      `Origin`, `Accept: application/json`. One request, no browser: `fetchWithClearance` in `sources/http.ts`.
   3. **navigate** — the tab loads the URL itself and the rendered body is read, with the usual challenge retry.
+
+- The three strategies share **one** challenge budget (`WEB_DL_SOURCE_CHALLENGE_MS`, default 25 s), not one each: the last
+  strategy starts only while budget is left. When the page stays behind the challenge the call ends with
+  `challenge: unsolved after N s: the source blocked the request: every strategy got a Cloudflare challenge instead of JSON
+  (…)`, and the first such answer for a host stops every later row of that host in the same run: those rows say
+  `not reached: the source could not pass the challenge (challenge: unsolved after 25.0 s), so this row was not tried`.
   If all three fail, the last body, the headers and the strategy log are written to
   `perf/webdl-<timestamp>/l-failure.{html,headers.txt}` and the error says one line: `source-challenge`. A challenge page is
   never parsed as JSON and never returned as an empty server list.
@@ -186,6 +192,7 @@ All settings are environment variables. No secrets are committed.
 | `WEB_DL_ENGINE` | `on` | `off` disables host downloads even when Camoufox is installed. |
 | `WEB_DL_SOURCE_URL` | `https://primesrc.me/api/v1` | Source API base for `from-id` lookups. |
 | `WEB_DL_SOURCE_TTL_MS` | `604800000` | How long a resolved server list is kept (7 days). A failure, a challenge page and an empty list are never kept. |
+| `WEB_DL_SOURCE_CHALLENGE_MS` | `25000` | Budget for one whole source link call (`/l`), all browser attempts and all three strategies together, clamped to 5–90 s. When the challenge does not clear, the call fails with `challenge: unsolved after N s` and the first such result stops every later row of that host in the run. |
 | `WEB_DL_LINK_TTL_MS` | `300000` | How long a resolved host link is kept (5 minutes). |
 | `WEB_DL_HEADLESS` | `true` | `false` opens a real browser window (1280x800) instead of the headless build. Needs an X display on Linux; without one the run stops with one sentence. |
 | `WEB_DL_HUMANIZE` | `true` | Human-like mouse/scroll before the challenge click. |
@@ -450,6 +457,23 @@ Rules, and they are enforced in code and in tests:
 - The use counter goes up **only when a live browser really applied the click**, not when the row is merely looked up.
 
 The test page names it when it happens: the row says `used saved calibration for voe.sx`.
+
+Looked at in a real browser on 2026-12-12 (1440×900, SQLite): the `calibrate` action sits on the failed row and nowhere
+else (0 buttons on the idle page and after a run whose rows failed before a host page was known), the frame fills the
+panel, and a click at 10 % / 20 % of it arrived as `0.098 x, 0.199 y of 531x266` in the server log. The saved list showed
+`voe.sx/e/* · voe · challenge · (0.310, 0.420) of 1280×720 · 2 uses`, and `delete` emptied it and left
+`No saved clicks yet`. A run through the blocked source link ended in 34.2 s (3 rows failed, 18 not reached, one reason)
+instead of the 123.4 s one link took before the budget existed.
+
+![The test page, idle](images/admin-test-idle.png)
+
+![A run where the source challenge did not clear: 3 rows failed, 18 not reached, one reason](images/admin-test-run.png)
+
+![The calibration surface: the whole frame, waiting for your click](images/admin-test-calibrate.png)
+
+![After the click: the run continues](images/admin-test-calibrated.png)
+
+![The saved-calibrations table with delete](images/admin-test-calibrations.png)
 
 ## End to end
 
@@ -944,6 +968,11 @@ temp files; **Resume** calls the existing resolve-and-continue path and goes bac
 `error`), percent from the row, the measured MB/s (`↓`), `web host · no peers` instead of peers/ratio, the error text
 when it failed, and a Cancel button while it is queued or running. Resume appears for `interrupted`, `paused` and `error`.
 The speed line appears only for `downloading` and `metadata`, so a queued row shows the badge and no `0 B/s`.
+
+![A host download card with its note line above the error](images/admin-downloads.png)
+
+The `note` line (here `challenge cleared after the click in 5.8 s`) is one line of small muted text above the error: it
+fits the card at 1440 px with no overflow and no layout shift, measured in the browser on 2026-12-12.
 
 ### The Downloads page, clicked through in a browser (2026-12-11)
 

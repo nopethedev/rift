@@ -32,6 +32,8 @@ export interface SessionDeps {
   capture: (opts: { url: string; origin: string; strategies: string[]; cookies?: string; userAgent?: string; timeoutMs?: number }) => Promise<CaptureResult>;
   http: (url: string, cookies: string, ua: string) => Promise<JsonResponse>;
   persist: (info: { url: string; status: number; body: string; log: string[] }) => Promise<string>;
+  /** The challenge budget for the whole link call; defaults to `sourceChallengeBudgetMs()`, tests use a small value. */
+  timeoutMs?: number;
   /** The saved pair (Settings or env); tests inject it. */
   clearance?: () => Promise<Clearance | null>;
   /** Delete the pair after a 401/403; tests inject it. */
@@ -63,6 +65,17 @@ const describe = (hit: { status: number; body: string } | undefined): string => 
   return `HTTP ${hit.status}, ${body.slice(0, 60).replace(/\s+/g, " ")}`;
 };
 
+/**
+ * How long the source API may spend on one challenge before the call says `unsolved` and stops. A challenge that a
+ * person can pass usually clears in a few seconds; a datacenter IP that Cloudflare will never let through must not hold
+ * a run for two minutes. `WEB_DL_SOURCE_CHALLENGE_MS`, default 25 s, clamped to 5..90 s.
+ */
+export function sourceChallengeBudgetMs(raw: string | undefined = process.env.WEB_DL_SOURCE_CHALLENGE_MS): number {
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n) || n <= 0) return 25_000;
+  return Math.min(90_000, Math.max(5_000, n));
+}
+
 const defaultCapture: SessionDeps["capture"] = (opts) =>
   capturePage({
     pageUrl: `${opts.origin}/`,
@@ -71,7 +84,8 @@ const defaultCapture: SessionDeps["capture"] = (opts) =>
     strategies: opts.strategies,
     cookies: opts.cookies,
     userAgent: opts.userAgent,
-    timeoutMs: opts.timeoutMs ?? 45_000,
+    timeoutMs: opts.timeoutMs ?? sourceChallengeBudgetMs(),
+    deadlineMs: opts.timeoutMs ?? sourceChallengeBudgetMs(),
     attempts: 2,
   });
 
@@ -99,13 +113,17 @@ export async function fetchJsonFromPage(
   url: string,
   deps: { capture?: SessionDeps["capture"]; timeoutMs?: number; clearance?: SessionDeps["clearance"]; clear?: SessionDeps["clear"] } = {},
 ): Promise<PageJson> {
-  const timeoutMs = deps.timeoutMs ?? (Number(process.env.WEB_DL_TIMEOUT_MS) || 90_000);
+  // A challenge page that will not clear must fail fast: the whole run waits on this call.
+  const budgetMs = deps.timeoutMs ?? sourceChallengeBudgetMs();
+  const timeoutMs = budgetMs;
   const capture = deps.capture ?? defaultCapture;
   const origin = new URL(url).origin;
   const preset = await readClearance(deps);
+  const started = Date.now();
+  const left = () => Math.max(1_000, budgetMs - (Date.now() - started));
 
   const run = (pair: Clearance | null) =>
-    capture({ url, origin, strategies: ["same-context", "navigate"], timeoutMs, cookies: pair?.cookie, userAgent: pair?.userAgent });
+    capture({ url, origin, strategies: ["same-context", "navigate"], timeoutMs: left(), cookies: pair?.cookie, userAgent: pair?.userAgent });
 
   const read = (cap: CaptureResult, used: boolean): PageJson | null => {
     const text = (cap.bodyText ?? "").trim();
@@ -145,7 +163,7 @@ export async function fetchJsonFromPage(
   if (answer) return answer;
 
   // The pair was sent and Cloudflare refused it: delete it, log one line, and run the normal path without it.
-  if (preset) {
+  if (preset && budgetMs - (Date.now() - started) > 3_000) {
     const status = cap.json[0]?.status ?? 0;
     if (status === 401 || status === 403) {
       await dropClearance(deps, status, url);
@@ -158,8 +176,12 @@ export async function fetchJsonFromPage(
 
   const click = cap.challengeClicked ? "the checkbox was clicked once and the page did not move on" : "no checkbox could be clicked";
   const withPair = preset ? " with the saved clearance" : "";
+  // The measured time when the browser reported one, the budget otherwise. The sentence starts with the phrase the page
+  // and the rows show, so a blocked source is never a mystery and never a two-minute wait.
+  const took = cap.challengeInfo?.seconds;
+  const seconds = (took && took > 0 ? took : Math.round(budgetMs / 1000)).toFixed(1);
   throw new WebdlError(
-    `The source's link page stayed behind a Cloudflare challenge for ${Math.round(timeoutMs / 1000)} s (${click}${withPair}).`,
+    `challenge: unsolved after ${seconds} s: the source's link page stayed behind a Cloudflare challenge (${click}${withPair}).`,
     502,
     "source-challenge",
   );
@@ -170,6 +192,11 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   const origin = new URL(url).origin;
   const known = sessions.get(origin);
   const preset = await readClearance(deps);
+  // The whole call shares one challenge budget: a blocked source must answer in the budget, not once per strategy.
+  const budget = deps.timeoutMs ?? sourceChallengeBudgetMs();
+  const startedAt = Date.now();
+  const left = () => Math.max(1_000, budget - (Date.now() - startedAt));
+  const tookSeconds = () => ((Date.now() - startedAt) / 1000).toFixed(1);
   const seedCookie = known?.cookies || preset?.cookie || "";
   const seedUa = known?.userAgent || preset?.userAgent || "";
   const usedPreset = !known?.cookies && !!preset;
@@ -188,7 +215,7 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   }
 
   // 1. the browser context that just passed the challenge (seeded with the saved pair when there is one)
-  const one = await d.capture({ url, origin, strategies: ["same-context"], cookies: seedCookie, userAgent: seedUa, timeoutMs: 45_000 });
+  const one = await d.capture({ url, origin, strategies: ["same-context"], cookies: seedCookie, userAgent: seedUa, timeoutMs: left() });
   log.push(...one.log.slice(-6));
   remember(origin, one);
   const hit1 = one.json[0];
@@ -235,8 +262,23 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
     log.push(`strategy 2: ${reason2}`);
   }
 
-  // 3. navigate the tab to the URL
-  const three = await d.capture({ url, origin, strategies: ["navigate"], cookies: session.cookies, timeoutMs: 45_000 });
+  // 3. navigate the tab to the URL — only while budget is left: a blocked source must not hold the run twice.
+  let three: CaptureResult | null = null;
+  if (budget - (Date.now() - startedAt) >= 2_000) {
+    three = await d.capture({ url, origin, strategies: ["navigate"], cookies: session.cookies, timeoutMs: left() });
+  } else {
+    log.push("strategy 3 (navigate) skipped: the challenge budget ran out");
+  }
+  if (!three) {
+    const dir = await d.persist({ url, status: hit1?.status ?? 0, body: hit1?.body ?? "", log: log.filter((line) => !!line) });
+    throw new WebdlError(
+      `challenge: unsolved after ${tookSeconds()} s: the source blocked the request: every strategy got a Cloudflare challenge instead of JSON ` +
+        `(strategy 1: ${reason1}; strategy 2: ${reason2}; strategy 3: skipped, the challenge budget ran out). ` +
+        `The last answer and the log are in ${dir}/l-failure.html.`,
+      502,
+      "source-challenge",
+    );
+  }
   log.push(...three.log.slice(-6));
   remember(origin, three);
   const hit3 = three.json[0];
@@ -257,7 +299,7 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   });
   const reason = [`strategy 1: ${reason1}`, `strategy 2: ${reason2}`, `strategy 3: ${reason3}`].join("; ");
   throw new WebdlError(
-    `The source blocked the request: every strategy got a Cloudflare challenge instead of JSON (${reason}). ` +
+    `challenge: unsolved after ${tookSeconds()} s: the source blocked the request: every strategy got a Cloudflare challenge instead of JSON (${reason}). ` +
       `The last answer and the log are in ${dir}/l-failure.html.`,
     502,
     "source-challenge",

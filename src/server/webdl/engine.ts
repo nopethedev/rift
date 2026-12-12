@@ -20,6 +20,8 @@ export interface CaptureOptions {
   timeoutMs?: number;
   /** How many fresh browser attempts to make when the challenge does not take. */
   attempts?: number;
+  /** Budget for the whole capture, all attempts together (the source challenge budget). */
+  deadlineMs?: number;
   headless?: boolean;
   /** Proxy URL for a residential IP, when the host blocks datacenter ranges. */
   proxy?: string;
@@ -174,6 +176,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     host: opts.host,
     timeoutMs,
     attempts,
+    deadlineMs: opts.deadlineMs ?? 0,
     headless,
     proxy: opts.proxy ?? proxyForHost(opts.host) ?? null,
     clickText: opts.clickText ?? [],
@@ -216,7 +219,9 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
   const json: CapturedJson[] = [];
 
   // One attempt can use the whole timeout; every retry needs its own time before this kill switch fires.
-  const budgetMs = timeoutMs * attempts + 30_000;
+  // A capture with a total deadline stops at that deadline (plus a short grace for the sidecar to exit), not once per
+  // attempt: a blocked source link must answer in its budget, never a minute later.
+  const budgetMs = opts.deadlineMs ? opts.deadlineMs + 20_000 : timeoutMs * attempts + 30_000;
   const onAbort = () => {
     failure = failure ?? "the run was stopped";
     killTree();

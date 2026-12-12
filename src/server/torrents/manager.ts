@@ -39,6 +39,8 @@ export interface DownloadView {
   eta: number | null;
   files: DownloadFileView[];
   error?: string | null;
+  /** A one-line note the downloader keeps (a used calibration, a passed challenge) shown under the card. */
+  note?: string | null;
   tmdbId?: number | null;
   mediaType?: "movie" | "tv" | null;
   season?: number | null;
@@ -888,6 +890,7 @@ export class TorrentManager {
       eta,
       files,
       error: row.error,
+      note: row.note,
       tmdbId: row.tmdbId,
       mediaType: (row.mediaType as "movie" | "tv" | null) ?? null,
       season: row.season,

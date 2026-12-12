@@ -5,6 +5,10 @@ import { CHALLENGE_HTML, MOVIE_LINK } from "./fixtures";
 
 const URL_L = "https://primesrc.test/api/v1/l?key=_ot5l";
 
+function captureOfResult(over: Partial<CaptureResult> = {}): CaptureResult {
+  return capture(over);
+}
+
 function capture(over: Partial<CaptureResult> = {}): CaptureResult {
   return {
     finalUrl: "https://primesrc.test/",
@@ -145,6 +149,19 @@ describe("source session strategies", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("stops the third strategy when the challenge budget is spent, and says how long it took", async () => {
+    // The first capture uses more than the whole budget: strategy 3 must not start a second browser.
+    const capture = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 60));
+      return captureOfResult({ json: [{ url: URL_L, ...challenge, strategy: "same-context" }] });
+    });
+    const { d } = deps({ capture, http: vi.fn(async () => challenge), timeoutMs: 50 });
+    await expect(fetchSourceJson(URL_L, d)).rejects.toThrow(
+      /^challenge: unsolved after [\d.]+ s: the source blocked the request: every strategy got a Cloudflare challenge/,
+    );
+    expect(capture).toHaveBeenCalledTimes(1);
   });
 
   it("never turns a challenge into JSON", async () => {

@@ -14,7 +14,14 @@ import { capturePage, type CaptureResult } from "./engine";
 import { assertPublicUrl } from "./resolve";
 import { clearanceStatus, getClearance } from "./clearance";
 import { calibrationPurposeFor, findCalibration, markCalibrationUsed } from "./calibration";
-import { notReachedReason, runWithConcurrency, summarizeRows, testConcurrency, waitingReason } from "./concurrency";
+import {
+  notReachedReason,
+  runWithConcurrency,
+  stoppedByChallengeReason,
+  summarizeRows,
+  testConcurrency,
+  waitingReason,
+} from "./concurrency";
 import { primesrcLinkUrl, primesrcProvider, primesrcSearchUrl } from "./sources/primesrc";
 import { describeRequestFailure } from "./sources/errors";
 import type { SourceServer } from "./sources/types";
@@ -218,7 +225,9 @@ function finish(state: RunState, outcome: string, error: string | null): void {
   }
   // A row that never got a browser is pending, never failed: its sentence says the run ended before it started.
   state.servers = state.servers.map((row) =>
-    row.outcome === "pending" || row.outcome === "running" ? { ...row, outcome: "pending", reason: notReachedReason() } : row,
+    (row.outcome === "pending" || row.outcome === "running") && !keepsChallengeStop(row.reason)
+      ? { ...row, outcome: "pending", reason: notReachedReason() }
+      : row,
   );
   state.summary = summarizeRows(state.servers, state.totalRows);
   settleClearance(state);
@@ -309,7 +318,8 @@ export function blockedReason(capture: CaptureResult, label: string): string {
     return `${label} showed an hCaptcha frame that never cleared (the browser stayed on "${title}").`;
   }
   if (capture.challenge === "unsolved" || /just a moment|checking your browser|attention required|ddos-guard/.test(html)) {
-    return `${label} blocked the browser with a challenge page that never passed (the browser stayed on "${title}").`;
+    const took = capture.challengeInfo?.how === "unsolved" ? `challenge: unsolved after ${capture.challengeInfo.seconds.toFixed(1)} s: ` : "";
+    return `${took}${label} blocked the browser with a challenge page that never passed (the browser stayed on "${title}").`;
   }
   if (/voe/i.test(label) && !html.includes("pass_md5")) {
     return `The ${label} page had no pass_md5 token, so the adapter could not build a link (the browser showed "${title}").`;
@@ -338,6 +348,17 @@ function settleClearance(state: RunState): void {
   const line = challengeSentence(state.challenge);
   clearanceStep.detail = state.clearanceLine ? `${state.clearanceLine} · ${line}` : line;
 }
+
+const UNSOLVED_SENTENCE = /challenge: unsolved after [\d.]+ s/i;
+
+/** The `challenge: unsolved after N s` phrase a failure carries, or null. */
+export function unsolvedSentence(message: string): string | null {
+  return UNSOLVED_SENTENCE.exec(message)?.[0] ?? null;
+}
+
+/** A row stopped by an unsolved challenge keeps that reason when the run ends, so the table shows one clear cause. */
+const keepsChallengeStop = (reason: string | null | undefined): boolean =>
+  !!reason && reason.includes("could not pass the challenge");
 
 /** Keep the challenge result of the browser that saw one: the page then says what happened and how long it took. */
 function noteChallenge(state: RunState, info: ChallengeInfo | null | undefined): void {
@@ -437,6 +458,15 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
     calibration: null,
   }));
 
+  // The first `challenge: unsolved after N s` on a host stops every later row of that host in this run, with one reason.
+  const blocked = new Map<string, { where: string; sentence: string }>();
+  const stopFor = (key: string) => blocked.get(key);
+  const noteUnsolved = (key: string, where: string, message: string) => {
+    const sentence = unsolvedSentence(message);
+    if (sentence && !blocked.has(key)) blocked.set(key, { where, sentence });
+    return sentence;
+  };
+
   type Winner = { index: number; adapter: HostAdapter; stream: ResolvedStream; pageUrl: string; linkHit: { ageMs: number } | null };
   const winners: Winner[] = [];
 
@@ -456,8 +486,21 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
       return null;
     }
     if (state.abort.signal.aborted) return null;
+    // The source itself is blocked, or this host's challenge already stayed unsolved: do not repeat a doomed attempt.
+    const already = stopFor("source") ?? stopFor(adapter.id);
+    if (already) {
+      state.servers[index] = {
+        ...state.servers[index],
+        outcome: "pending",
+        reason: stoppedByChallengeReason(already.where, already.sentence),
+      };
+      return null;
+    }
     state.servers[index] = { ...state.servers[index], outcome: "running", reason: "opening the page in a browser" };
+    // Which call the row is in, so a failure is filed under the right host.
+    let stage = "source";
     try {
+      stage = "source";
       const sourceLink = override ? null : await link(row.key);
       noteChallenge(state, sourceLink?.challenge);
       const pageUrl = override || sourceLink!.link;
@@ -506,6 +549,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
           cookies: c.cookies,
           challenge: c.challenge,
         });
+      stage = adapter.id;
       let capture = await runCapture();
       noteChallenge(state, capture.challengeInfo);
       let picked = pickOf(capture);
@@ -547,6 +591,8 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
       const request = override ? `the host page ${override}` : primesrcLinkUrl(row.key);
       // A failure the owner can fix with a click offers `calibrate` on the page: the challenge stayed up, or no link came.
       const suggest = (e as { calibration?: "challenge" | "extract" }).calibration ?? null;
+      // One unsolved challenge on this host stops the rest of its rows in this run.
+      noteUnsolved(stage, stage === "source" ? "the source" : adapter.label, message);
       state.servers[index] = {
         name: row.name,
         adapter: adapter.id,
@@ -576,7 +622,9 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   // Stop already finished the run (and killed every browser process group): only refresh the summary, never the steps.
   if (!state.running) {
     // Rows that never got a browser stay pending and say the run ended before they started.
-    state.servers = state.servers.map((row) => (row.outcome === "pending" ? { ...row, reason: notReachedReason() } : row));
+    state.servers = state.servers.map((row) =>
+      row.outcome === "pending" && !keepsChallengeStop(row.reason) ? { ...row, reason: notReachedReason() } : row,
+    );
     state.summary = summarizeRows(state.servers, state.totalRows);
   settleClearance(state);
     return;
