@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import os
 import platform
 import random
@@ -142,11 +143,12 @@ SPINNER_REGION_MAX_PX = 360
 # The click cadence: while the challenge is up, one attempt every this many seconds. Nothing may delay an attempt — not
 # the spinner reading, not a slow screenshot, and not the movement — because the next click time is compared with the
 # clock and not with the length of a step.
-CLICK_INTERVAL_S = 5.0
+CLICK_INTERVAL_S = 10.0
 # The next press is not on a metronome: the base interval is scaled by a random amount in this range, so the page sees an
 # impatient hand and not a clock. It never falls below CLICK_INTERVAL_MIN_S: every attempt still ends in a real press.
-CLICK_INTERVAL_JITTER = (0.75, 1.4)
-CLICK_INTERVAL_MIN_S = 3.2
+# The working script retries its press every 10 s, and that pace is the one that ticks the box on the owner's page.
+CLICK_INTERVAL_JITTER = (0.9, 1.1)
+CLICK_INTERVAL_MIN_S = 8.0
 # The press escalations, in the order a person tries them after a press that left the box unchecked. The first attempt is
 # the plain press; after that each attempt changes the press instead of repeating the same one: the box's own frame first
 # (it addresses the box in the frame's coordinates and not the page's), then a point off its centre, then the keyboard,
@@ -164,15 +166,27 @@ PRESS_LABELS = {
 # The press itself: a hand rests on the box, presses, keeps the button down, then lets go. `Mouse.click` is an instant
 # down and up in the same millisecond, and the owner watched exactly that get ignored. Every wait is jittered.
 PRESS_SETTLE_S = (0.04, 0.12)
-PRESS_HOLD_S = (0.07, 0.16)
-# With the button down the hand sometimes shifts a pixel or two, and stays inside the box.
-PRESS_SHIFT_CHANCE = 0.5
+PRESS_HOLD_S = (0.06, 0.18)
+# The three tiny moves before the button: the working script settles onto the box on a 1.5 px ring, 40-90 ms a step.
+PRESS_CIRCLE_R = 1.5
+PRESS_CIRCLE_STEPS = 3
+PRESS_CIRCLE_GAP_S = (0.04, 0.09)
+# The rest after the button comes up, in seconds: 200-500 ms, the same as the script that ticks the box.
+PRESS_REST_S = (0.2, 0.5)
+# The pause on the box after the path and before the press: the pointer has arrived, and the hand has not pressed yet.
+PRESS_ARRIVE_S = (0.4, 1.2)
 # How long a held press stays down, in seconds: a widget can ignore an instant down/up and take a press a person holds.
 HOLD_S = (0.3, 0.4)
 # A press through `xdotool` is real X input, which is as trusted as it gets: it is the last step, and only under a display.
 OS_PRESS_TIMEOUT_S = 3.0
 # A window-system press goes down and stays down for this long: a hand holds a button, it does not tap it.
 OS_PRESS_HOLD_S = (0.07, 0.16)
+# The page viewport a challenge runs at: the size the working script uses, so a page sees the same layout and the tick
+# box sits where a press that really works found it. The headed window stays 1280x800: that is the frame around the page.
+CHALLENGE_VIEWPORT = (1280, 720)
+# What the browser says it is, in the row's words. The identity and the canvas readback are two launch facts a page can
+# see, so a refused press is judged with them in view instead of another guess about the launch.
+BROWSER_IDENTITY = ["unknown"]
 # The press proof is read from both places on purpose: the page and the challenge frame keep their own record of the
 # events, because a point outside the frame is exactly the difference between the two failures.
 # Why the last window-system press could not run, in the row's words. A step that silently falls back to a page press is a
@@ -211,10 +225,9 @@ CATALOGUE_SEARCH_WAIT_S = 25.0
 CATALOGUE_ITEM_WAIT_S = 25.0
 # A small word list so the title check is about the film's name, not the words every page carries.
 CATALOGUE_STOP_WORDS = {"the", "a", "an", "and", "of", "to", "in", "on", "for", "part", "movie", "film"}
-# The curved move onto the box, in page pixels: one arc, a slight overshoot, a short settle. It must fit inside the
+# The human path onto the box, in page pixels: a bezier, an overshoot and correction steps. It must fit inside the
 # interval, so it is capped, and the click goes down at the end of the path even when the cap is reached first.
 CLICK_PATH_MAX_S = 2.0
-CLICK_PATH_STEPS = (4, 9)
 # One pointer move never runs longer than this, so a hung move can never stall the cadence.
 MOVEMENT_GUARD_S = 1.5
 # The spinner reading takes this long at most, and only in a wait that has this much room. It is text for the row.
@@ -226,7 +239,9 @@ CLICK_MOTION_ROOM_S = 1.9
 # "unsolved" while the admin is still watching.
 CHALLENGE_OUTER_MS_DEFAULT = 180_000
 CHALLENGE_ROUND_GAP_S = 1.5
-CHALLENGE_ROUNDS_BEFORE_RELOAD = 2
+# A reload restarts the challenge, and the script that really ticks the box never reloads: it keeps pressing on its 10 s
+# interval for the whole budget. A reload stays the last resort, after four budgets with the box still unchecked.
+CHALLENGE_ROUNDS_BEFORE_RELOAD = 4
 # The aim pictures of every attempt: the folder the other run artifacts use, and the folder name for one run.
 CHALLENGE_DEBUG_PARENT = "perf"
 CHALLENGE_DEBUG_SUFFIX = "-challenge"
@@ -1474,32 +1489,74 @@ async def spinner_motion(page) -> dict:
 
 
 
-# The click's own approach: one curved path that ends on the measured centre, then a click at that end.
+# The click's own approach: the long human path the working script uses, then the click at its end.
 def curved_path(start: tuple[float, float], target: tuple[float, float], rng: random.Random) -> list[tuple[float, float]]:
-    """A short human path onto the target: an arc off the straight line, a slight overshoot, then the box itself.
+    """The long human path onto the target, point for point from the script that ticks the box.
 
-    The last point is always the target: the click goes down only at the end of the path, with the pointer on the box. A
-    path is never a ruler line: it bows to one side, wobbles by a few pixels and corrects itself at the end.
+    8-29 points: a bezier that bows to one side, overshoots the box by up to 8 px, carries noise that fades at both ends,
+    and then 2-4 correction steps onto the point. The last point is the target itself: the click goes down only at the end
+    of the path, with the pointer on the box.
     """
     sx, sy = start
     tx, ty = target
-    dx, dy = tx - sx, ty - sy
-    length = max(1.0, (dx * dx + dy * dy) ** 0.5)
-    bow = rng.uniform(0.12, 0.28) * min(length, 180.0) * rng.choice((-1.0, 1.0))
-    cx, cy = (sx + tx) / 2 + (-dy / length) * bow, (sy + ty) / 2 + (dx / length) * bow
-    steps = rng.randint(*CLICK_PATH_STEPS)
-    points: list[tuple[float, float]] = []
-    for i in range(1, steps):
+    distance = math.hypot(tx - sx, ty - sy)
+    if distance < 5:
+        steps = max(3, int(distance)) if distance > 0 else 3
+        points: list[tuple[float, float]] = []
+        for i in range(steps + 1):
+            t = i / steps
+            points.append(
+                (
+                    sx + (tx - sx) * t + (rng.random() - 0.5) * 0.3,
+                    sy + (ty - sy) * t + (rng.random() - 0.5) * 0.3,
+                )
+            )
+        return points
+
+    steps = min(25, max(8, int(distance / 15))) + rng.randint(0, 4)
+    bias = (rng.random() - 0.5) * 2
+    deviation = min(distance * 0.4, 100.0)
+    control_x = sx + (tx - sx) * (0.3 + rng.random() * 0.4) + bias * deviation
+    control_y = sy + (ty - sy) * (0.3 + rng.random() * 0.4) + bias * deviation
+    overshoot = min(distance * 0.15, 8.0)
+    overshoot_x = tx + (rng.random() - 0.5) * overshoot
+    overshoot_y = ty + (rng.random() - 0.5) * overshoot
+    points = []
+    for i in range(steps + 1):
         t = i / steps
-        px = (1 - t) ** 2 * sx + 2 * (1 - t) * t * cx + t * t * tx
-        py = (1 - t) ** 2 * sy + 2 * (1 - t) * t * cy + t * t * ty
-        points.append((px + rng.uniform(-3, 3), py + rng.uniform(-3, 3)))
-    # A short overshoot past the box, then back onto it: a hand corrects itself. Capped, so the pointer never ends far
-    # from the centre it has to press.
-    over = min(12.0, max(2.0, length * 0.06))
-    points.append((tx + dx / length * over + rng.uniform(-2, 2), ty + dy / length * over + rng.uniform(-2, 2)))
-    points.append((tx, ty))
+        eased = t * t * (3 - 2 * t)
+        x = (1 - eased) ** 2 * sx + 2 * (1 - eased) * eased * control_x + eased**2 * overshoot_x
+        y = (1 - eased) ** 2 * sy + 2 * (1 - eased) * eased * control_y + eased**2 * overshoot_y
+        # Noise that fades at both ends: the hand wobbles in the middle of the path, never at the box.
+        amount = min(distance * 0.05, 3.0) * math.sin(t * math.pi)
+        points.append((x + (rng.random() - 0.5) * amount, y + (rng.random() - 0.5) * amount))
+    # 2-4 correction steps: the hand notices it is near the box and comes onto it, a pixel at a time.
+    corrections = 2 + rng.randint(0, 2)
+    last_x, last_y = points[-1]
+    for i in range(1, corrections + 1):
+        t = i / corrections
+        points.append(
+            (
+                last_x + (tx - last_x) * t + (rng.random() - 0.5) * 1.0,
+                last_y + (ty - last_y) * t + (rng.random() - 0.5) * 1.0,
+            )
+        )
     return points
+
+
+def path_step_delay(index: int, total: int, rng: random.Random) -> float:
+    """The pause after one path point, in seconds, from the working script.
+
+    15-40 ms a step, slower near both ends, and slower again on the last three points: a hand starts and stops carefully
+    and moves quicker through the middle of a path.
+    """
+    progress = index / max(1, total)
+    delay_ms = 15 + rng.random() * 25
+    if progress < 0.15 or progress > 0.85:
+        delay_ms += 10 + rng.random() * 20
+    if index > total - 3:
+        delay_ms += 20 + rng.random() * 30
+    return delay_ms / 1000.0
 
 
 async def pointer_target(page, x: float, y: float) -> str:
@@ -2291,17 +2348,36 @@ async def click_onto(page, rng: random.Random, target: tuple[float, float], budg
         width, height = await _viewport(page)
         start = (width / 2, height / 2)
     end = time.monotonic() + max(0.4, budget_s)
-    for x, y in curved_path(start, target, rng)[:-1]:
+    points = curved_path(start, target, rng)
+    for index, (px, py) in enumerate(points):
         if end - time.monotonic() <= 0:
             break
         try:
-            await asyncio.wait_for(pointer_move(page, x, y, rng, steps=rng.randint(2, 4)), MOVEMENT_GUARD_S)
+            await asyncio.wait_for(pointer_move(page, px, py, rng, steps=1), MOVEMENT_GUARD_S)
         except PageClosed:
             raise
         except Exception:  # noqa: BLE001 - a move that fails leaves the path; the click still goes down
             break
-        # An uneven, short pause between two points, never past the cap.
-        await asyncio.sleep(min(rng.uniform(0.02, 0.07), max(0.0, end - time.monotonic())))
+        # The working script's own pace: 15-40 ms a point, slower near both ends, never past the cap.
+        await asyncio.sleep(min(path_step_delay(index, len(points), rng), max(0.0, end - time.monotonic())))
+    # 1-3 jitters of a pixel or so on the box: a hand does not stop dead on a point.
+    for _ in range(1 + rng.randint(0, 2)):
+        try:
+            await asyncio.wait_for(
+                pointer_move(
+                    page,
+                    target[0] + (rng.random() - 0.5) * 2,
+                    target[1] + (rng.random() - 0.5) * 2,
+                    rng,
+                    steps=1,
+                ),
+                MOVEMENT_GUARD_S,
+            )
+        except PageClosed:
+            raise
+        except Exception:  # noqa: BLE001 - a page mid-navigation keeps the click below
+            break
+        await asyncio.sleep(min(rng.uniform(0.03, 0.09), max(0.0, end - time.monotonic()) + 0.05))
     x, y = target
     if not page_alive(page):
         raise PageClosed(page_gone_reason())
@@ -2311,8 +2387,9 @@ async def click_onto(page, rng: random.Random, target: tuple[float, float], budg
         raise
     except Exception:  # noqa: BLE001 - the last hop failed: the click below names the page if it is gone
         log("the last pointer move onto the box did not reach the page")
-    # A short settle on the box, then the click at the end of the path.
-    await asyncio.sleep(min(rng.uniform(0.05, 0.16), max(0.0, end - time.monotonic()) + 0.12))
+    # The working script's pause on the box before it presses: 400-1200 ms. The cap still wins, so a slow path cannot
+    # swallow the press.
+    await asyncio.sleep(min(rng.uniform(*PRESS_ARRIVE_S), max(0.0, end - time.monotonic()) + 0.4))
     landed = await pointer_target(page, x, y)
     # Where the page says the pointer is, at the instant of the click: the proof that the move arrived where the aim
     # point was, taken before the click can navigate the page away.
@@ -2774,6 +2851,9 @@ async def solve_challenge(
         if human_note:
             # A live session: whether a real press reached the challenge frame. A VNC click shows up here.
             bits.append(human_note)
+        # The launch facts a page can see, so a refused press is judged with them rather than another guess.
+        if BROWSER_IDENTITY[0] != "unknown":
+            bits.append(BROWSER_IDENTITY[0])
         if how == "unsolved":
             if not clicks:
                 bits.append("the click budget ended with no tick box found")
@@ -3318,38 +3398,48 @@ async def send_click(
     rng: random.Random | None = None,
     hold: tuple[float, float] | None = None,
 ) -> None:
-    """One press a person makes: rest on the point, go down, hold the button, then let go.
+    """One press, the way the script that ticks the box does it.
 
-    An instant down and up in the same millisecond is what a Turnstile box ignores: the owner watched the pointer sit on
-    the box and the box stay unchecked. A hand rests on the element first, keeps the button down for a moment, and lifts
-    it. Every wait is jittered, and the whole press is one guarded call, so a page or browser that closes under the press
-    still becomes `PageClosed` and not a mouse error.
+    Three tiny moves on a 1.5 px circle around the point, 40-90 ms apart, then a move onto the point, the button down, a
+    hold of 60-180 ms, up, and a 200-500 ms rest. That is the working recipe: a pointer that settles on the box and a press
+    that keeps the button down, never an instant down and up. Every wait is jittered, and the whole press is one guarded
+    call, so a page or browser that closes under the press still becomes `PageClosed` and not a mouse error.
     """
     if not page_alive(page):
         raise PageClosed(page_gone_reason())
     rng = rng or PRESS_RNG
     settle = rng.uniform(*PRESS_SETTLE_S)
     down_for = rng.uniform(*(hold or PRESS_HOLD_S))
-    shift = (0.0, 0.0)
-    if rng.random() < PRESS_SHIFT_CHANCE:
-        shift = (rng.choice((-2.0, -1.0, 1.0, 2.0)), rng.choice((-2.0, -1.0, 1.0, 2.0)))
+    rest = rng.uniform(*PRESS_REST_S)
     try:
+        # Three tiny moves around the point: the hand settles onto the box before it presses it.
+        for i in range(PRESS_CIRCLE_STEPS):
+            angle = (i / PRESS_CIRCLE_STEPS) * math.pi * 2
+            await page.mouse.move(
+                x + math.cos(angle) * PRESS_CIRCLE_R,
+                y + math.sin(angle) * PRESS_CIRCLE_R,
+                steps=1,
+            )
+            await asyncio.sleep(rng.uniform(*PRESS_CIRCLE_GAP_S))
         # Onto the exact point, a rest, then the button. Nothing goes down until the pointer has settled on the box.
         await page.mouse.move(x, y, steps=2)
         await asyncio.sleep(settle)
         await page.mouse.down()
         await asyncio.sleep(down_for)
-        if shift[0] or shift[1]:
-            # A hand is never perfectly still with the button down; the pointer stays well inside the box.
-            await page.mouse.move(x + shift[0], y + shift[1], steps=1)
-            await asyncio.sleep(rng.uniform(0.01, 0.03))
         await page.mouse.up()
     except Exception as e:  # noqa: BLE001 - the page or the browser closed under this press
         if not page_alive(page) or "has been closed" in str(e):
             PAGE_CLOSED[0] = PAGE_CLOSED[0] or "the page was closed while the browser was clicking"
             raise PageClosed(PAGE_CLOSED[0]) from e
         raise
-    PRESS_LAST[0] = {"settle": round(settle, 3), "down": round(down_for, 3), "shift": shift}
+    # The hand comes off the box and rests: the script that ticks it waits 200-500 ms before it looks again.
+    await asyncio.sleep(rest)
+    PRESS_LAST[0] = {
+        "settle": round(settle, 3),
+        "down": round(down_for, 3),
+        "circle": PRESS_CIRCLE_STEPS,
+        "rest": round(rest, 3),
+    }
 
 
 async def apply_point(page, point: dict) -> bool:
@@ -3770,6 +3860,10 @@ async def run_attempt(
         context_args: dict = {"service_workers": "allow"} if JOB.get("generic") else {}
         if user_agent:
             context_args["user_agent"] = user_agent
+        # The page viewport the working script uses. A page sees it, and it is the size its tick box was found at. A generic
+        # capture keeps the window's own size: its ranking is about answers, not about a click.
+        if not JOB.get("generic"):
+            context_args["viewport"] = {"width": CHALLENGE_VIEWPORT[0], "height": CHALLENGE_VIEWPORT[1]}
         context = await browser.new_context(**context_args)
         restored = parse_cookie_header(cookie_header, urlparse(url).hostname or "")
         if restored:
@@ -4302,7 +4396,11 @@ async def run_api_main(
         log(f"api attempt {n}/{attempts} ({int(budget_s)} s, fresh context)")
         try:
             async with AsyncCamoufox(**launch) as browser:
-                context = await browser.new_context(**({"user_agent": user_agent} if user_agent else {}))
+                # The same page viewport the working script uses: the source page's tick box is found at that size.
+                api_context: dict = {"viewport": {"width": CHALLENGE_VIEWPORT[0], "height": CHALLENGE_VIEWPORT[1]}}
+                if user_agent:
+                    api_context["user_agent"] = user_agent
+                context = await browser.new_context(**api_context)
                 cookies = parse_cookie_header(cookie_header, urlparse(origin_url).hostname or "")
                 if cookies:
                     await context.add_cookies(cookies)
@@ -4965,7 +5063,12 @@ async def main() -> int:
     host_os = {"linux": "linux", "windows": "windows", "darwin": "macos"}.get(platform.system().lower())
     if host_os:
         launch["os"] = host_os
-    log(f"browser identity: {host_os or 'camoufox default'}, canvas readback stock (no noise)")
+    canvas_note = "stock (no noise)" if launch.get("canvas_noise") is False else "Camoufox default"
+    BROWSER_IDENTITY[0] = (
+        f"browser identity: {host_os or 'camoufox default'}, canvas readback {canvas_note}, "
+        f"viewport {CHALLENGE_VIEWPORT[0]}x{CHALLENGE_VIEWPORT[1]}"
+    )
+    log(BROWSER_IDENTITY[0])
     # A small box must still hold one browser: no GPU work, no /dev/shm for shared surfaces, and a cache with a hard cap.
     # Without these a headed Camoufox grows until the container kills it (SIGKILL — "out of memory").
     launch["args"] = ["--disable-dev-shm-usage", "--disable-gpu"]

@@ -2,10 +2,10 @@
  * The click cadence, and the curved move that ends on the box.
  *
  * The owner met this on his real `/l` page: the pointer circled about and the tick box was never pressed, because a
- * motion reading held the click. The rule now is one attempt every 5 s, each one a curved move that ends on a click, and
- * nothing in front of it. These tests check the sidecar source, because the sidecar is where the browser decides when to
- * click: a spinner hold, or a movement loop that runs in front of a click, must fail here rather than look healthy on the
- * admin page.
+ * motion reading held the click. The rule now is one attempt every 10 s (the pace of the script that really ticks the box
+ * on the owner's page), each one a long human path that ends on a click, and nothing in front of it. These tests check the
+ * sidecar source, because the sidecar is where the browser decides when to click: a spinner hold, or a movement loop that
+ * runs in front of a click, must fail here rather than look healthy on the admin page.
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -18,11 +18,12 @@ const fixture = readFileSync(path.join(process.cwd(), "scripts", "fixtures", "ho
 /** The click cadence block: from the first budget check to the last-chance saved click below it. */
 const cadence = py.slice(py.indexOf("if now >= click_end:"), py.indexOf("# The last chance for the saved source click:"));
 
-describe("one attempt every 5 s", () => {
+describe("one attempt every 10 s", () => {
   it("keeps clicking on the interval until the page clears or the budget ends", () => {
-    expect(py).toContain("CLICK_INTERVAL_S = 5.0");
+    expect(py).toContain("CLICK_INTERVAL_S = 10.0");
+    expect(py).toContain("CLICK_INTERVAL_MIN_S = 8.0");
     expect(cadence).toContain("if now >= click_end:");
-    // Never a metronome: 5 s scaled by a random amount, never below the floor.
+    // Never a metronome: 10 s scaled by a small random amount, never below the floor.
     expect(cadence).toContain(
       "next_click_at = time.monotonic() + max(CLICK_INTERVAL_MIN_S, CLICK_INTERVAL_S * rng.uniform(*CLICK_INTERVAL_JITTER))",
     );
@@ -53,10 +54,17 @@ describe("one attempt every 5 s", () => {
 });
 
 describe("the click is the end of a curved path", () => {
-  it("builds an arc with an overshoot that ends on the measured centre", () => {
+  it("builds the long human path the working script uses", () => {
     expect(py).toContain("def curved_path(start: tuple[float, float], target: tuple[float, float], rng: random.Random)");
-    expect(py).toContain("bow = rng.uniform(0.12, 0.28)");
-    expect(py).toContain("points.append((tx, ty))");
+    // 8-29 points, a bezier with an overshoot and noise that fades at both ends, then 2-4 correction steps.
+    expect(py).toContain("steps = min(25, max(8, int(distance / 15))) + rng.randint(0, 4)");
+    expect(py).toContain("overshoot = min(distance * 0.15, 8.0)");
+    expect(py).toContain("amount = min(distance * 0.05, 3.0) * math.sin(t * math.pi)");
+    expect(py).toContain("corrections = 2 + rng.randint(0, 2)");
+    // The pace per point: 15-40 ms, slower near both ends and on the last three points.
+    expect(py).toContain("def path_step_delay(index: int, total: int, rng: random.Random) -> float");
+    expect(py).toContain("delay_ms = 15 + rng.random() * 25");
+    expect(py).toContain("if index > total - 3:");
     expect(py).toContain(
       "async def click_onto(page, rng: random.Random, target: tuple[float, float], budget_s: float, step: str = \"plain\") -> str",
     );
@@ -86,9 +94,31 @@ describe("the click is the end of a curved path", () => {
     expect(cadence).toContain("await pixel_scale(page)");
   });
 
+  it("presses the way the working script does: circles, run, hold, rest", () => {
+    // Three tiny moves on a 1.5 px ring, 40-90 ms apart, then the point, the button down for 60-180 ms, up, and a rest.
+    expect(py).toContain("PRESS_CIRCLE_R = 1.5");
+    expect(py).toContain("PRESS_CIRCLE_STEPS = 3");
+    expect(py).toContain("PRESS_CIRCLE_GAP_S = (0.04, 0.09)");
+    expect(py).toContain("PRESS_HOLD_S = (0.06, 0.18)");
+    expect(py).toContain("PRESS_REST_S = (0.2, 0.5)");
+    expect(py).toContain("PRESS_ARRIVE_S = (0.4, 1.2)");
+    const start = py.indexOf("async def send_click(");
+    const end = py.indexOf("async def apply_point(");
+    const press = py.slice(start, end);
+    const at = (needle: string) => press.indexOf(needle);
+    // The ring comes first, the run onto the point after it, then the button.
+    expect(at("math.cos(angle) * PRESS_CIRCLE_R")).toBeGreaterThan(-1);
+    expect(at("page.mouse.move(x, y, steps=2)")).toBeGreaterThan(at("math.cos(angle) * PRESS_CIRCLE_R"));
+    expect(at("await page.mouse.down()")).toBeGreaterThan(at("page.mouse.move(x, y, steps=2)"));
+    expect(at("await asyncio.sleep(rest)")).toBeGreaterThan(at("await page.mouse.up()"));
+    // 1-3 jitters of a pixel on the box, and the 400-1200 ms pause before the press.
+    expect(py).toContain("for _ in range(1 + rng.randint(0, 2)):");
+    expect(py).toContain("await asyncio.sleep(min(rng.uniform(*PRESS_ARRIVE_S)");
+  });
+
   it("guards each move, so a hung one can never stall the cadence", () => {
     expect(py).toContain("MOVEMENT_GUARD_S = 1.5");
-    expect(py).toContain("await asyncio.wait_for(pointer_move(page, x, y, rng, steps=rng.randint(2, 4)), MOVEMENT_GUARD_S)");
+    expect(py).toContain("await asyncio.wait_for(pointer_move(page, px, py, rng, steps=1), MOVEMENT_GUARD_S)");
     expect(py).toContain("await asyncio.wait_for(drift(page, rng), MOVEMENT_GUARD_S)");
     expect(py).toContain("MOVES[0] += 1");
   });

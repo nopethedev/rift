@@ -168,8 +168,8 @@ describe("a press that leaves the box unchecked changes the next press", () => {
     const steps = py.match(/PRESS_STEPS = \((.*)\)/);
     expect(steps && JSON.parse(`[${steps[1]}]`)).toEqual(order);
     // A real press always ends an interval, with jitter and never a metronome.
-    expect(py).toContain("CLICK_INTERVAL_JITTER = (0.75, 1.4)");
-    expect(py).toContain("CLICK_INTERVAL_MIN_S = 3.2");
+    expect(py).toContain("CLICK_INTERVAL_JITTER = (0.9, 1.1)");
+    expect(py).toContain("CLICK_INTERVAL_MIN_S = 8.0");
   });
 
   it("sends each press as a person does: rest, down, hold, up", () => {
@@ -180,14 +180,19 @@ describe("a press that leaves the box unchecked changes the next press", () => {
     expect(start).toBeGreaterThan(-1);
     const press = py.slice(start, end);
     const at = (needle: string) => press.indexOf(needle);
-    expect(at("page.mouse.move(x, y, steps=2)")).toBeGreaterThan(-1);
+    // The ring comes first: three tiny moves around the point, then the run onto it.
+    expect(at("math.cos(angle) * PRESS_CIRCLE_R")).toBeGreaterThan(-1);
+    expect(at("page.mouse.move(x, y, steps=2)")).toBeGreaterThan(at("math.cos(angle) * PRESS_CIRCLE_R"));
     expect(at("await asyncio.sleep(settle)")).toBeGreaterThan(at("page.mouse.move(x, y, steps=2)"));
     expect(at("await page.mouse.down()")).toBeGreaterThan(at("await asyncio.sleep(settle)"));
     expect(at("await asyncio.sleep(down_for)")).toBeGreaterThan(at("await page.mouse.down()"));
     expect(at("await page.mouse.up()")).toBeGreaterThan(at("await asyncio.sleep(down_for)"));
+    // The hand comes off the box and rests for 200-500 ms, the same as the working script.
+    expect(at("await asyncio.sleep(rest)")).toBeGreaterThan(at("await page.mouse.up()"));
     // The waits are jittered every time, and the down time is a real hold and not zero.
     expect(py).toContain("PRESS_SETTLE_S = (0.04, 0.12)");
-    expect(py).toContain("PRESS_HOLD_S = (0.07, 0.16)");
+    expect(py).toContain("PRESS_HOLD_S = (0.06, 0.18)");
+    expect(py).toContain("PRESS_REST_S = (0.2, 0.5)");
     expect(py).toContain("HOLD_S = (0.3, 0.4)");
     // `page.mouse.click` is gone from the press: nothing else is an instant down and up.
     expect(py).not.toContain("await page.mouse.click(");
@@ -374,5 +379,25 @@ describe("the catalogue is read off the page, not an endpoint", () => {
     expect(py).toContain('"type": "follow"');
     expect(engine).toContain('case "catalogue"');
     expect(engine).toContain('case "follow"');
+  });
+});
+
+/** The launch the working script uses: the facts a page can see are named in the row, not guessed at. */
+describe("the launch matches the script that ticks the box", () => {
+  it("runs a challenge at a 1280x720 page viewport", () => {
+    expect(py).toContain("CHALLENGE_VIEWPORT = (1280, 720)");
+    expect(py).toContain('context_args["viewport"] = {"width": CHALLENGE_VIEWPORT[0], "height": CHALLENGE_VIEWPORT[1]}');
+    expect(py).toContain('api_context: dict = {"viewport": {"width": CHALLENGE_VIEWPORT[0], "height": CHALLENGE_VIEWPORT[1]}}');
+    // A generic capture keeps the window's own size: its ranking is not about a click.
+    expect(py).toContain('if not JOB.get("generic"):');
+  });
+
+  it("names the browser identity and the canvas setting in the row", () => {
+    expect(py).toContain('BROWSER_IDENTITY = ["unknown"]');
+    expect(py).toContain("canvas readback {canvas_note}");
+    expect(py).toContain("bits.append(BROWSER_IDENTITY[0])");
+    // The launch facts the working script leaves at their defaults stay as they are, and the row says what they are.
+    expect(py).toContain('launch["canvas_noise"] = False');
+    expect(py).toContain('launch["os"] = host_os');
   });
 });
