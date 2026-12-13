@@ -18,11 +18,53 @@ import { startCaptureSession, type CaptureSession } from "./engine";
 import {
   readPoint,
   saveCalibration,
+  SOURCE_CALIBRATION_HOST,
   type CalibrationPoint,
   type CalibrationPurpose,
   type SavedCalibration,
 } from "./calibration";
+import { isSourcePage, sourcePageUrl } from "./sources/page";
 import { assertPublicUrl } from "./resolve";
+
+/**
+ * What one live calibration session is for: the host name the point is saved under, and how the page is handled.
+ *
+ * The source page (`primesrc.me/api/v1/l?key=…`) is a target like any other, but it is not a video host: no adapter
+ * handles it. It is saved under `source`, and its own `/l` pattern keeps it apart from every host page.
+ */
+export interface CalibrationTarget {
+  host: string;
+  clickText: string[];
+  settleMs: number;
+  /** The page is the source endpoint, not a video host page. */
+  sourcePage: boolean;
+}
+
+/**
+ * The target for one page, or a plain 400 when the page is neither a source page nor a page the named host adapter
+ * handles. Pure: the same rule runs in the route, in a test and in the live session.
+ */
+export function calibrationTarget(input: {
+  host: string;
+  pageUrl: string;
+  allowLocalHosts?: boolean;
+}): CalibrationTarget {
+  if (isSourcePage(input.pageUrl)) {
+    // The source page is a JSON endpoint behind Cloudflare: there is no player to click, only the challenge box.
+    return { host: SOURCE_CALIBRATION_HOST, clickText: [], settleMs: 1500, sourcePage: true };
+  }
+  const adapter = findAdapter(input.pageUrl);
+  if (!adapter) throw new HttpError(400, `No host adapter handles ${new URL(input.pageUrl).hostname}.`);
+  if (input.host && adapter.id !== input.host) {
+    throw new HttpError(400, `This page belongs to ${adapter.label}, not ${input.host}.`);
+  }
+  return {
+    host: adapter.id,
+    clickText: adapter.clickText ?? [],
+    settleMs: adapter.settleMs ?? 4000,
+    sourcePage: false,
+  };
+}
 
 export interface CalibrationView {
   active: boolean;
@@ -129,14 +171,10 @@ export function startCalibration(input: {
   if ((input.role ?? "ADMIN") !== "ADMIN") throw new HttpError(403, "Admin only");
   if (isCalibrationRunning()) throw new HttpError(409, "a calibration is already running");
   assertPublicUrl(input.pageUrl, { allowLocalHosts: input.allowLocalHosts });
-  const adapter = findAdapter(input.pageUrl);
-  if (!adapter) throw new HttpError(400, `No host adapter handles ${new URL(input.pageUrl).hostname}.`);
-  if (adapter.id !== input.host) {
-    throw new HttpError(400, `This page belongs to ${adapter.label}, not ${input.host}.`);
-  }
+  const target = calibrationTarget(input);
   const next: Session = {
     id: randomUUID(),
-    host: adapter.id,
+    host: target.host,
     pageUrl: input.pageUrl,
     downloadId: input.downloadId ?? null,
     pageFrom: input.pageFrom ?? "url",
@@ -156,9 +194,9 @@ export function startCalibration(input: {
   session = next;
   const capture = startCaptureSession({
     pageUrl: input.pageUrl,
-    host: adapter.id,
-    clickText: adapter.clickText,
-    settleMs: adapter.settleMs,
+    host: target.host,
+    clickText: target.clickText,
+    settleMs: target.settleMs,
     frames: true,
     calibrate: input.purpose,
     timeoutMs: input.timeoutMs ?? 180_000,
@@ -179,7 +217,7 @@ export function startCalibration(input: {
     .then(async (result) => {
       const worked = input.purpose === "challenge" ? result.challengeInfo?.how !== "unsolved" && result.challenge !== "unsolved" : result.requests.length > 0;
       if (next.point && worked) {
-        next.saved = await saveCalibration({ host: adapter.id, url: input.pageUrl, purpose: input.purpose, point: next.point });
+        next.saved = await saveCalibration({ host: target.host, url: input.pageUrl, purpose: input.purpose, point: next.point });
         next.outcome = "saved";
         next.note = `saved the click for ${next.saved.pattern} (${input.purpose})`;
       } else {
@@ -232,6 +270,14 @@ export async function startCalibrationForHost(input: {
     if (!adapter) throw new HttpError(400, `No host adapter handles ${new URL(pageUrl).hostname}.`);
     if (!host) host = adapter.id;
     page = { pageUrl, host: adapter.id, from: "download" };
+  } else if (host === SOURCE_CALIBRATION_HOST) {
+    // The source page belongs to no host row: the key Rift saw last is the page, and the owner can paste the link on
+    // `/admin/test` when he has one.
+    const pageUrl = sourcePageUrl("");
+    if (!pageUrl) {
+      throw new HttpError(400, "No source page is known yet: run one source row, or paste the full /l link on /admin/test.");
+    }
+    page = { pageUrl, host: SOURCE_CALIBRATION_HOST, from: "calibration" };
   } else {
     page = await lastPageForHost(host, input.deps);
   }

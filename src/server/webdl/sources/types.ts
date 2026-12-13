@@ -57,6 +57,8 @@ export interface PageJson {
   clearance?: boolean;
   /** The owner's saved click really ran in this call (the row says so). */
   calibrationUsed?: boolean;
+  /** The saved click ran and the challenge page then cleared (false = it was still up). */
+  calibrationCleared?: boolean;
   /** How the browser got past (or did not get past) the challenge page. */
   challenge?: ChallengeInfo;
   /** Was the NopeCHA addon in the browser, and did it take the key? The row says so in plain words. */

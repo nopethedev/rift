@@ -186,7 +186,8 @@ export default function CalibrationsPage() {
             <div key={c.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3 px-4 py-3 text-sm sm:grid-cols-[minmax(0,11rem)_minmax(0,1fr)_10rem_7rem_6rem_6rem_auto]">
               <span className="flex min-w-0 items-center gap-2 font-medium">
                 <Crosshair className="size-4 shrink-0 text-accent" />
-                <span className="truncate" title={c.host}>{c.host}</span>
+                <span className="truncate" title={c.host}>{c.host === "source" ? "source page" : c.host}</span>
+                {c.host === "source" ? <Badge tone="amber">source</Badge> : null}
               </span>
               <span className="col-span-2 min-w-0 break-words text-xs text-muted sm:col-span-1" title={c.pattern}>
                 <span className="font-mono">{c.pattern}</span>

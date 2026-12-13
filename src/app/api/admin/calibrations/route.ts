@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { body, route } from "@/server/api";
-import { deleteCalibration, listCalibrations } from "@/server/webdl/calibration";
+import { deleteCalibration, listCalibrations, SOURCE_CALIBRATION_HOST } from "@/server/webdl/calibration";
 import { calibrationView, clickCalibration, startCalibrationForHost, stopCalibration } from "@/server/webdl/calibrate";
 import { adapterChoices } from "@/server/webdl/hosts";
 
@@ -16,7 +16,8 @@ import { adapterChoices } from "@/server/webdl/hosts";
 export const GET = route("admin", async ({ req }) => ({
   calibrations: await listCalibrations(req.nextUrl.searchParams.get("host") ?? undefined),
   calibration: calibrationView(),
-  hosts: adapterChoices(),
+  // The source page joins the host list: it is a calibration target of its own, and it is not a video host.
+  hosts: [{ id: SOURCE_CALIBRATION_HOST, label: "Source page (the /l endpoint)", domains: [] }, ...adapterChoices()],
 }));
 
 const Start = z.object({

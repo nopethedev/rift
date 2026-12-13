@@ -58,6 +58,12 @@ export interface CaptureOptions {
    */
   calibration?: { x: number; y: number; purpose: "challenge" | "extract" };
   /**
+   * A source call: the saved click runs only after the automatic attempt failed, never before it. A host page leaves this
+   * off, so its saved click goes down first. The sidecar re-checks the page before it clicks: a page that is already clear
+   * is never clicked.
+   */
+  calibrationAfter?: boolean;
+  /**
    * Live calibration: pause at the point the owner must click (`challenge` on the challenge page, `extract` when no video
    * link came out). The page sends the click point with `click()`; the same browser continues from it.
    */
@@ -248,6 +254,8 @@ export interface CaptureResult {
   frameError?: string | null;
   /** A saved click really ran in this capture, and what it was for. */
   calibrationUsed?: "challenge" | "extract";
+  /** The saved click ran and the challenge page then cleared (false = it was still up). Undefined = not reported. */
+  calibrationCleared?: boolean;
   /** Where the capture died (nav, challenge, extraction), with the URL and a plain reason. Never a bare exit code. */
   stage?: CaptureStage | null;
   /** How the sidecar ended: exit code, signal, display, browser start, stderr tail. */
@@ -353,6 +361,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     strategies: opts.strategies ?? [],
     frames: opts.frames ?? false,
     calibration: opts.calibration ?? null,
+    calibrationAfter: opts.calibrationAfter ?? false,
     calibrate: opts.calibrate ?? null,
     handoffMs: opts.handoffMs ?? 0,
     challengeClickMs: opts.challengeClickMs ?? 0,
@@ -412,6 +421,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     stage: stage?.stage ?? null,
   });
   let calibrationUsed: CaptureResult["calibrationUsed"];
+  let calibrationCleared: CaptureResult["calibrationCleared"];
   let frameError: string | null = null;
   const json: CapturedJson[] = [];
 
@@ -569,7 +579,11 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
             break;
           case "calibration":
             calibrationUsed = ev.used === "extract" ? "extract" : "challenge";
-            log.push(`a saved calibration was applied (${calibrationUsed})`);
+            if (typeof ev.cleared === "boolean") calibrationCleared = ev.cleared;
+            log.push(
+              `a saved calibration was applied (${calibrationUsed})` +
+                (typeof ev.cleared === "boolean" ? `, the page ${ev.cleared ? "cleared" : "stayed a challenge"}` : ""),
+            );
             break;
           case "handoff": {
             const phase = String(ev.phase ?? "") as HandoffEvent["phase"];
@@ -661,7 +675,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     throw error;
   }
 
-  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed, frameError, stage, ending: endingOf() };
+  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed, calibrationCleared, frameError, stage, ending: endingOf() };
   })();
   return { result, send: (line) => send(line), stop: () => stop() };
 }

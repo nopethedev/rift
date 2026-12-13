@@ -20,7 +20,8 @@
 import { capturePage, startCaptureSession, type CaptureOptions, type CaptureResult, type CaptureSession, type HandoffEvent } from "../engine";
 import type { ChallengeInfo } from "../types";
 import { clearanceRejected, getClearance, type Clearance } from "../clearance";
-import { findCalibration, markCalibrationUsed, type SavedCalibration } from "../calibration";
+import { findCalibration, markCalibrationUsed, SOURCE_CALIBRATION_HOST, type SavedCalibration } from "../calibration";
+import { isSourcePage, rememberSourceKey } from "./page";
 import { defaultStore, getEntry, keys, putEntry, ttlFor, type CacheStore } from "../cache";
 import { WebdlError, isWebdlError, type FrameSink } from "../types";
 import { fetchWithClearance, persistSourceFailure } from "./http";
@@ -134,16 +135,36 @@ const hostOf = (url: string): string => {
 };
 
 /**
- * The owner's saved click for this source host and page, or null. Never throws: the source must still be asked when the
- * database cannot answer, and a saved click is only a shortcut.
+ * The owner's saved click for this source page, or null. Never throws: the source must still be asked when the database
+ * cannot answer, and a saved click is only a shortcut.
+ *
+ * The source page has its own host name (`source`), so its point is found here and never by a host row. A point saved
+ * under the page's plain domain by an older build still works. The pattern carries the domain, so a point made on one
+ * source mirror is never used on another.
  */
 async function savedClickFor(url: string): Promise<SavedCalibration | null> {
+  rememberSourceKey(url);
+  const host = hostOf(url);
+  const names = isSourcePage(url) && host !== SOURCE_CALIBRATION_HOST ? [SOURCE_CALIBRATION_HOST, host] : [host];
   try {
-    return await findCalibration({ host: hostOf(url), url, purpose: "challenge" });
+    for (const name of names) {
+      const hit = await findCalibration({ host: name, url, purpose: "challenge" });
+      if (hit) return hit;
+    }
+    return null;
   } catch {
     return null;
   }
 }
+
+/**
+ * The two lines a source row says when the saved source click really ran. The first says the page cleared; the second
+ * names the one setting that makes the next try longer, because a click that lands and still does not clear means the
+ * browser stopped clicking too soon.
+ */
+export const SOURCE_CLICK_CLEARED = "used the saved source click: the page cleared";
+export const SOURCE_CLICK_STILL_UP =
+  "used the saved source click, but the challenge is still showing: raise the Cloudflare click budget in settings";
 
 /**
  * How long the source API may spend clicking a page that shows a tick box before the call says `unsolved` and stops. A
@@ -192,6 +213,8 @@ export function sourceCaptureOptions(opts: SourceCaptureOptions): CaptureOptions
     // The click path keeps its own budget: a page with a tick box is not given 90 s of clicking.
     challengeClickMs: opts.challengeClickMs ?? sourceChallengeBudgetMs(),
     attempts: 1,
+    // A source page gets its saved click only after its own humanizer failed: never before the automatic attempt.
+    calibrationAfter: true,
     frames: opts.frames,
     onFrame: opts.onFrame,
     onFrameError: opts.onFrameError,
@@ -261,9 +284,13 @@ export async function fetchJsonFromPage(
   const timeoutMs = budgetMs;
   const capture = captureFor(deps);
   const origin = new URL(url).origin;
+  rememberSourceKey(url);
   const store = deps.store ?? defaultStore();
   const cacheKey = keys.link(url);
   const mark = deps.markUsed ?? markCalibrationUsed;
+  // Did the saved source click really run, and did the page then clear? The row says which, in plain words.
+  let savedRan = false;
+  let savedCleared = false;
 
   // A cleared answer kept a short while ago: no browser, no challenge. Only a JSON body is ever stored here.
   const kept = deps.cache === false ? null : await getEntry<CachedSourceAnswer>(cacheKey, store);
@@ -320,6 +347,7 @@ export async function fetchJsonFromPage(
         strategy: "page",
         clearance: used,
         calibrationUsed: !!cap.calibrationUsed,
+        calibrationCleared: cap.calibrationCleared,
       };
     }
     // Otherwise the in-page fetch (same context, credentials included) is the answer.
@@ -336,6 +364,7 @@ export async function fetchJsonFromPage(
         strategy: "page-fetch",
         clearance: used,
         calibrationUsed: !!cap.calibrationUsed,
+        calibrationCleared: cap.calibrationCleared,
       };
     }
     return null;
@@ -344,7 +373,11 @@ export async function fetchJsonFromPage(
   /** A real answer: keep the host's cleared cookies, count the saved click, and store the JSON for the TTL. */
   const accept = async (answer: PageJson, cap: CaptureResult): Promise<PageJson> => {
     remember(origin, cap);
-    if (cap.calibrationUsed && saved) await mark(saved.id).catch(() => {});
+    if (cap.calibrationUsed && saved) {
+      savedRan = true;
+      savedCleared = cap.calibrationCleared !== false;
+      await mark(saved.id).catch(() => {});
+    }
     if (deps.cache !== false && !isChallengeBody(answer.body, answer.status)) {
       await putEntry<CachedSourceAnswer>(
         cacheKey,
@@ -407,12 +440,16 @@ export async function fetchJsonFromPage(
   const took = cap.challengeInfo?.seconds;
   const seconds = (took && took > 0 ? took : Math.round(budgetMs / 1000)).toFixed(1);
   const hit = cap.json[0];
+  // A saved source click that ran and still left the challenge up: name the setting that gives the next try more time.
+  if (saved && cap.calibrationUsed && !savedCleared) savedRan = true;
+  const savedLine = savedRan ? ` · ${SOURCE_CLICK_STILL_UP}` : "";
   const facts = hit
     ? { status: hit.status, contentType: hit.contentType ?? undefined, body: hit.body }
     : { status: cap.bodyText ? 200 : 0, contentType: "text/html", body: cap.bodyText ?? "" };
   throw new WebdlError(
     `challenge: unsolved after ${seconds} s — ` +
-      sourceFailureText({ kind: "challenge", url, ...facts, cause: `${kindNote ?? click}${tried}${withPair}`, hint }),
+      sourceFailureText({ kind: "challenge", url, ...facts, cause: `${kindNote ?? click}${tried}${withPair}`, hint }) +
+      savedLine,
     502,
     "source-challenge",
   );
@@ -459,9 +496,14 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
     handoffMs: deps.handoffMs ?? 0,
     onHandoff: deps.onHandoff,
     calibration,
+    // The lookup is a source page too: its saved click waits for the automatic attempt, exactly like the link call.
+    calibrationAfter: true,
     challengeClickMs: sourceChallengeBudgetMs(),
     onChallenge: deps.onChallenge,
   };
+  /** The row line when a saved source click ran in any of these captures and the challenge was still up. */
+  const savedLine = (...caps: Array<CaptureResult | null>): string =>
+    caps.some((cap) => cap?.calibrationUsed) ? ` · ${SOURCE_CLICK_STILL_UP}` : "";
   const one = await d.capture({ url, origin, strategies: ["same-context"], cookies: seedCookie, userAgent: seedUa, timeoutMs: left(), ...sink, ...shared });
   log.push(...one.log.slice(-6));
   remember(origin, one);
@@ -522,7 +564,7 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
     throw new WebdlError(
       `challenge: unsolved after ${tookSeconds()} s: the source blocked the request on ${maskSourceUrl(url)}: every strategy got a Cloudflare challenge instead of JSON ` +
         `(strategy 1: ${reason1}; strategy 2: ${reason2}; strategy 3: skipped, the challenge budget ran out). ` +
-        `The last answer and the log are in ${dir}/l-failure.html.`,
+        `The last answer and the log are in ${dir}/l-failure.html.${savedLine(one)}`,
       502,
       "source-challenge",
     );
@@ -549,7 +591,7 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   const reason = [`strategy 1: ${reason1}`, `strategy 2: ${reason2}`, `strategy 3: ${reason3}`].join("; ");
   throw new WebdlError(
     `challenge: unsolved after ${tookSeconds()} s: the source blocked the request on ${maskSourceUrl(url)}: every strategy got a Cloudflare challenge instead of JSON (${reason}). ` +
-      `The last answer and the log are in ${dir}/l-failure.html.`,
+      `The last answer and the log are in ${dir}/l-failure.html.${savedLine(one, three)}`,
     502,
     "source-challenge",
   );

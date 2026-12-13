@@ -39,6 +39,8 @@ export default function TestModePage() {
   const [err, setErr] = useState("");
   const [calib, setCalib] = useState<Calibration | null>(null);
   const [saved, setSaved] = useState<SavedCalibration[]>([]);
+  /** The source page he wants to calibrate: the full `/l` link, or just the source domain. Empty = the key seen last. */
+  const [sourcePage, setSourcePage] = useState("");
   const [selfCheck, setSelfCheck] = useState<SelfCheckView | null>(null);
   const [scBusy, setScBusy] = useState(false);
   /**
@@ -455,6 +457,33 @@ export default function TestModePage() {
       </Card>
       <Card className="mt-4">
         <h2 className="mb-3 flex items-center gap-2 font-semibold"><Crosshair className="size-4 text-accent" /> Saved calibrations</h2>
+        {/* The source page has no host row, so this is the only place it can be opened before it fails. */}
+        <div className="mb-3 rounded-lg border border-line p-3">
+          <p className="text-sm font-medium">Calibrate the source page</p>
+          <p className="mb-2 mt-1 text-xs text-muted">
+            The source page shows a Cloudflare box before any host exists. Paste its <code className="rounded bg-black/40 px-1">/l</code>{" "}
+            link, or type just the source domain, then tap the box on the frame. The click is saved as a source calibration.
+          </p>
+          <div className="flex flex-wrap items-end gap-2">
+            <div className="min-w-56 flex-1">
+              <Input
+                label="Source page link or domain"
+                value={sourcePage}
+                onChange={(e) => setSourcePage(e.target.value)}
+                placeholder="https://primesrc.me/api/v1/l?key=… or primesrc.me"
+                hint="Leave empty to open the source page with the key Rift saw last."
+              />
+            </div>
+            <Button
+              variant="secondary"
+              onClick={() => calibrate("source", sourcePage, "challenge")}
+              disabled={!!calib?.active}
+              title="Open the source page, paused, and click the Cloudflare box yourself"
+            >
+              <Crosshair className="size-4" /> Calibrate source
+            </Button>
+          </div>
+        </div>
         {saved.length === 0 ? (
           <p className="text-sm text-muted">No saved clicks yet. When a host fails, press <span className="text-violet-300">calibrate</span> on its row and click the frame.</p>
         ) : (
@@ -462,7 +491,10 @@ export default function TestModePage() {
             {saved.map((c) => (
               <div key={c.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-3 py-2 text-xs sm:grid-cols-[minmax(0,10rem)_minmax(0,1fr)_6rem_auto]">
                 <span className="truncate font-medium" title={c.pattern}>{c.pattern}</span>
-                <span className="text-muted">{c.host} · {c.purpose} · ({c.x.toFixed(3)}, {c.y.toFixed(3)}) of {c.width}×{c.height}</span>
+                <span className="flex flex-wrap items-center gap-1 text-muted">
+                  {c.host === "source" ? <Badge tone="amber">source page</Badge> : null}
+                  {c.host} · {c.purpose} · ({c.x.toFixed(3)}, {c.y.toFixed(3)}) of {c.width}×{c.height}
+                </span>
                 <span className="text-muted">{c.uses} use{c.uses === 1 ? "" : "s"}</span>
                 <Button variant="secondary" onClick={() => removeCalibration(c.id)} title="Delete this click"><Trash2 className="size-3.5" /> delete</Button>
               </div>

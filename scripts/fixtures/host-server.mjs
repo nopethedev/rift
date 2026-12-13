@@ -179,6 +179,10 @@ function sourceChallengePage(apiPath, origin, gate) {
   // presses the box twice, so a browser that clicks once, or only one round, stays stuck.
   const selfOnly = gate === "self";
   const twoRounds = gate === "rounds";
+  // `manual` is the source page the owner met: a spinner-looking page whose Turnstile box sits at 50 % / 40 % of the
+  // frame and is not one of the boxes the automatic path can find. Its click clears it, nothing else does. Only a saved
+  // click at that spot passes it, which is exactly what a source calibration is for.
+  const manual = gate === "manual";
   // `late` is the page the owner met on his own box: a spinner with no widget first, and the Turnstile box mounted about
   // 5 s later, inside a cross-origin frame. Only a click inside that frame clears it.
   const lateBox = gate === "late" || gate === "later";
@@ -189,8 +193,10 @@ function sourceChallengePage(apiPath, origin, gate) {
   const clear =
     gate === "1"
       ? "hot.addEventListener('click', clearIt);"
-      : selfOnly
-        ? "setTimeout(clearIt, 8000);"
+      : manual
+        ? "var spot = document.getElementById('spot');\nif (spot) spot.addEventListener('click', clearIt);"
+        : selfOnly
+          ? "setTimeout(clearIt, 8000);"
         : twoRounds || lateBox
           ? ""
           : "setTimeout(clearIt, 900);";
@@ -217,7 +223,7 @@ hot.addEventListener('click', function () {
   if (note) note.textContent = 'Still verifying... (' + presses + ' click(s))';
 });`
     : "";
-  const widget = selfOnly || lateBox
+  const widget = selfOnly || lateBox || manual
     ? `<div id="checking" style="align-items:center;justify-content:center;flex-direction:column;gap:18px">
     <div id="ring" style="width:44px;height:44px;border:3px solid #555;border-top-color:#e6e6ee;border-radius:50%"></div>
     <div>Performing security verification</div>
@@ -232,9 +238,11 @@ hot.addEventListener('click', function () {
 <style>${STAGE_CSS}
 #tick{position:absolute;left:600px;top:330px;width:28px;height:28px;border:2px solid #555;border-radius:4px;background:#17171f;cursor:pointer}
 #ticklabel{position:absolute;left:640px;top:334px;font-size:15px;color:#ddd}
+${manual ? "#spot{position:fixed;left:50%;top:40%;width:34px;height:34px;margin:-17px 0 0 -17px;border:2px solid #555;border-radius:4px;background:#17171f;box-sizing:border-box;cursor:pointer}\n#spotlabel{position:fixed;left:calc(50% + 26px);top:calc(40% - 9px);font-size:15px;color:#ddd}" : ""}
 </style></head><body>
 <div id="stage">
   ${widget}
+  ${manual ? '<div id="spot" role="presentation"></div><div id="spotlabel">Tap the box</div>' : ""}
 </div>
 <script>
 var hot = document.getElementById('tick');
@@ -455,15 +463,17 @@ export async function startFixtureHost(opts = {}) {
         const gate =
           url.searchParams.get("gate") === "1" || /^gate/i.test(key)
             ? "1"
-            : /^self/i.test(key)
-              ? "self"
-              : /^round/i.test(key)
-                ? "rounds"
-                : /^later/i.test(key)
-                  ? "later"
-                  : /^late/i.test(key)
-                    ? "late"
-                    : "";
+            : /^manual/i.test(key)
+              ? "manual"
+              : /^self/i.test(key)
+                ? "self"
+                : /^round/i.test(key)
+                  ? "rounds"
+                  : /^later/i.test(key)
+                    ? "later"
+                    : /^late/i.test(key)
+                      ? "late"
+                      : "";
         const body = Buffer.from(sourceChallengePage(apiPath, origin, gate), "utf8");
         res.writeHead(403, {
           "Content-Type": "text/html; charset=utf-8",
@@ -593,6 +603,11 @@ export async function startFixtureHost(opts = {}) {
     gatedLinkUrl: (key = "abZBM") => `${origin}/api/l?gate=1&key=${encodeURIComponent(key)}`,
     /** The link call behind a spinner-only interstitial: no widget at all, and it clears itself after about 8 s. */
     selfLinkUrl: (key = "self1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
+    /**
+     * The source page whose Box the automatic path can never find: it clears only on a click at 50 % / 40 % of the frame,
+     * which is the spot the owner saves as a source calibration.
+     */
+    manualLinkUrl: (key = "manual1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     /** The link call whose first round of clicks does nothing: only a later round (8 s on) clears it. */
     twoRoundLinkUrl: (key = "round2") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     /**

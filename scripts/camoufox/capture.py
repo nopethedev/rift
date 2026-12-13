@@ -153,6 +153,9 @@ POINTER_JS = """
   const R = __R__;
   const S = __S__;
   let ring = null, flash = null, timer = null;
+  // The pointer position the browser itself reports. The ring is drawn from this and nothing else: a guessed spot would
+  // be a picture of a pointer that is not there.
+  let last = null;
   const ensure = () => {
     if (!document.body) return null;
     if (!ring) {
@@ -171,6 +174,7 @@ POINTER_JS = """
     return ring;
   };
   const place = (x, y) => {
+    last = [x, y];
     const el = ensure();
     if (!el) return;
     el.style.left = x + 'px';
@@ -183,6 +187,7 @@ POINTER_JS = """
     timer = setTimeout(() => { el.style.opacity = '0.35'; }, 600);
   };
   window.__riftPointer = place;
+  window.__riftPointerGet = () => (last ? [last[0], last[1]] : null);
   window.__riftPointerFlash = () => {
     const el = ensure();
     if (!el) return;
@@ -195,8 +200,11 @@ POINTER_JS = """
       flash.style.transform = 'translate(-50%,-50%) scale(2.2)';
     });
   };
+  // Every real move is followed, whatever made it: the humanizer's moves, a wheel scroll and a click all report here.
   addEventListener('mousemove', (e) => place(e.clientX, e.clientY), true);
+  addEventListener('pointermove', (e) => place(e.clientX, e.clientY), true);
   addEventListener('mousedown', (e) => { place(e.clientX, e.clientY); window.__riftPointerFlash(); }, true);
+  addEventListener('pointerdown', (e) => { place(e.clientX, e.clientY); window.__riftPointerFlash(); }, true);
   addEventListener('DOMContentLoaded', () => { ensure(); });
 })();
 """.replace("__R__", str(POINTER_RADIUS)).replace("__S__", str(POINTER_STROKE))
@@ -211,18 +219,59 @@ async def install_pointer(page) -> None:
         pass
 
 
-# Where the ring last sat, as a fraction of the frame: every screenshot puts it back there, so a page that navigated
-# (the source API call, a challenge that moved on) still shows the pointer instead of an empty frame.
-POINTER_POS = [0.5, 0.5]
+# Where the ring last sat, as a fraction of the frame. It is only ever written from a position the browser itself
+# reported, so a page that navigated (the source API call, a challenge that moved on) still shows the pointer where it
+# really was, and never at a guessed spot in the middle of the frame.
+POINTER_POS: list[float | None] = [None, None]
+
+
+async def pointer_report(page) -> tuple[float, float] | None:
+    """The pointer position the page reports, in CSS pixels, or None before the browser has moved it.
+
+    The browser is the only source of this: `clientX`/`clientY` from its own `mousemove` and `pointermove` events, in the
+    same CSS pixels the viewport and the screenshot use. No device pixels, no scaling, no centre-of-frame placeholder.
+    """
+    try:
+        found = await page.evaluate("() => (window.__riftPointerGet ? window.__riftPointerGet() : null)")
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no script yet
+        return None
+    if not isinstance(found, (list, tuple)) or len(found) != 2:
+        return None
+    try:
+        return float(found[0]), float(found[1])
+    except (TypeError, ValueError):
+        return None
 
 
 async def place_pointer(page, x: float | None = None, y: float | None = None) -> None:
-    """Put the ring at a point (or where it last was), so every frame shows where the pointer is."""
+    """Put the ring where the browser says the pointer is (or on a point a caller just clicked).
+
+    With no point given, the position is read from the page. Only when this page cannot report one (a fresh document
+    before the first move) is the last reported fraction used, so a frame taken after a reload still shows the pointer
+    where it last really was. If neither is known, no ring is drawn: a wrong spot would be worse than none.
+    """
     try:
+        width, height = await _viewport(page)
         if x is not None and y is not None:
-            POINTER_POS[0] = max(0.0, min(1.0, x))
-            POINTER_POS[1] = max(0.0, min(1.0, y))
-        width, height = _viewport(page)
+            POINTER_POS[0] = max(0.0, min(1.0, float(x)))
+            POINTER_POS[1] = max(0.0, min(1.0, float(y)))
+            await page.evaluate(
+                "([x, y]) => { if (window.__riftPointer) window.__riftPointer(x, y); }",
+                [POINTER_POS[0] * width, POINTER_POS[1] * height],
+            )
+            return
+        found = await pointer_report(page)
+        if found is not None:
+            # The point is already in the page's own pixels; the ring is drawn in the page, so no scaling is applied.
+            await page.evaluate(
+                "([x, y]) => { if (window.__riftPointer) window.__riftPointer(x, y); }",
+                [found[0], found[1]],
+            )
+            POINTER_POS[0] = max(0.0, min(1.0, found[0] / width if width else 0.0))
+            POINTER_POS[1] = max(0.0, min(1.0, found[1] / height if height else 0.0))
+            return
+        if POINTER_POS[0] is None or POINTER_POS[1] is None:
+            return
         await page.evaluate(
             "([x, y]) => { if (window.__riftPointer) window.__riftPointer(x, y); }",
             [POINTER_POS[0] * width, POINTER_POS[1] * height],
@@ -547,7 +596,7 @@ async def vary(rng: random.Random, low: float, high: float) -> float:
 async def human_fidget(page, rng: random.Random, moves: int | None = None) -> None:
     """Impatient movement: a hop to a random spot, then a few short moves with a little jitter and uneven pauses."""
     try:
-        width, height = _viewport(page)
+        width, height = await _viewport(page)
     except Exception:  # noqa: BLE001 - a page mid-navigation has no viewport
         return
     try:
@@ -812,6 +861,11 @@ async def solve_challenge(
     # What the humanizer really did: the row says how many clicks and rounds it took.
     clicks = 0
     rounds = 0
+    # The owner's saved click, and when it may run. A host page has it go first (he already proved where the box is); a
+    # source call names `calibrationAfter` instead, because there the automatic humanizer gets its own attempt first.
+    saved_point = JOB.get("calibration") or {}
+    calibration_after = bool(JOB.get("calibrationAfter"))
+    saved_applied = False
     if click_ms is None:
         click_end = deadline
     else:
@@ -848,10 +902,10 @@ async def solve_challenge(
     log(f"challenge page: {note}")
     emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": seconds()})
 
-    # A saved calibration for this host goes first: the owner already proved where the tick box is.
-    saved = JOB.get("calibration") or {}
-    if saved.get("purpose") == "challenge":
-        if await apply_point(page, saved):
+    # A saved calibration for this host goes first: the owner already proved where the tick box is. A source call is the
+    # exception: its saved click waits until the automatic attempt has failed, further down.
+    if saved_point.get("purpose") == "challenge" and not calibration_after:
+        if await apply_point(page, saved_point):
             emit({"type": "calibration", "used": "challenge", "url": page.url})
             if await wait_challenge_cleared(page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))):
                 state = "solved"
@@ -883,6 +937,40 @@ async def solve_challenge(
             log(f"challenge passed ({reason or 'no click was needed'})")
             break
         state = "unsolved"
+        # The saved source click runs only now: the automatic attempt had its turn and this page is still a challenge.
+        # On a tick box page that is after the first full click round; on a spinner page it is after the wait that page
+        # gets to clear itself. A page that is already clear never reaches here: the branch above left the loop.
+        if calibration_after and not saved_applied and saved_point.get("purpose") == "challenge":
+            due = rounds >= 1 if kind == "widget" else time.monotonic() - started >= SELF_CLEAR_WAIT_S
+            if due and await apply_point(page, saved_point):
+                saved_applied = True
+                emit({"type": "calibration", "used": "challenge", "url": page.url, "timing": "after-attempt"})
+                log("the automatic attempt failed: the saved source click goes down")
+                if await wait_challenge_cleared(page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))):
+                    state = "solved"
+                    clicked = True
+                    reason = "the saved source click cleared it after the automatic attempt"
+                    emit(
+                        {
+                            "type": "calibration",
+                            "used": "challenge",
+                            "cleared": True,
+                            "url": page.url,
+                            "timing": "after-attempt",
+                        }
+                    )
+                    log("the saved source click cleared the challenge after the automatic attempt")
+                    break
+                emit(
+                    {
+                        "type": "calibration",
+                        "used": "challenge",
+                        "cleared": False,
+                        "url": page.url,
+                        "timing": "after-attempt",
+                    }
+                )
+                log("the saved source click did not clear the challenge after the automatic attempt")
         if kind != "widget":
             # A spinner-only page can turn into one with a tick box while we watch it. That is the case the owner met on
             # his own box: the row says the box arrived, and the click budget starts then, not at the first second.
@@ -984,6 +1072,27 @@ async def solve_challenge(
             await emit_frame(page, "challenge")
         await asyncio.sleep(WATCH_STEP_S)
 
+    # The last chance for the saved source click: a page whose automatic attempt ended without a full round (the click
+    # budget was already spent) still gets it, once, and only while the challenge is really up.
+    if state == "unsolved" and calibration_after and not saved_applied and saved_point.get("purpose") == "challenge":
+        if await challenge_present(page) and await apply_point(page, saved_point):
+            saved_applied = True
+            emit({"type": "calibration", "used": "challenge", "url": page.url, "timing": "after-attempt"})
+            cleared = await wait_challenge_cleared(page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic())))
+            emit(
+                {
+                    "type": "calibration",
+                    "used": "challenge",
+                    "cleared": cleared,
+                    "url": page.url,
+                    "timing": "after-attempt",
+                }
+            )
+            if cleared:
+                state = "solved"
+                clicked = True
+                reason = "the saved source click cleared it after the automatic attempt"
+
     if state == "unsolved" and not await challenge_present(page):
         state = "solved"
         log("challenge page disappeared after the last click")
@@ -993,9 +1102,25 @@ async def solve_challenge(
     return finish("none" if state == "none" else "unsolved")
 
 
-def _viewport(page) -> tuple[float, float]:
+async def _viewport(page) -> tuple[float, float]:
+    """The size the page really lays out in, in CSS pixels.
+
+    `viewport_size` is None unless the caller set one (Camoufox does not), and the old fallback of 1280x720 was wrong on
+    every window that is not exactly that size: a saved click or a ring drawn from a fraction landed tens of pixels away,
+    and a box the owner had hit by hand was missed in the run. The page's own `innerWidth`/`innerHeight` is the truth, in
+    the same CSS pixels as `clientX`/`clientY`, so no device-pixel scaling applies.
+    """
     size = page.viewport_size or {}
-    return float(size.get("width") or 1280), float(size.get("height") or 720)
+    width, height = size.get("width"), size.get("height")
+    if width and height:
+        return float(width), float(height)
+    try:
+        inner = await page.evaluate("() => [window.innerWidth, window.innerHeight]")
+        if isinstance(inner, (list, tuple)) and len(inner) == 2 and inner[0] and inner[1]:
+            return float(inner[0]), float(inner[1])
+    except Exception:  # noqa: BLE001 - a page mid-navigation reports no size
+        pass
+    return 1280.0, 720.0
 
 
 async def apply_point(page, point: dict) -> bool:
@@ -1007,7 +1132,7 @@ async def apply_point(page, point: dict) -> bool:
         return False
     if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
         return False
-    width, height = _viewport(page)
+    width, height = await _viewport(page)
     # Move like a person first, so the ring in the next frame sits where the click lands, then flash it.
     try:
         await page.mouse.move(x * width, y * height, steps=6)
@@ -1463,7 +1588,12 @@ async def watch_page(
     # hand-off: one saved click that matches must never cost him a second wait.
     signal, waited = "", 0.0
     saved_point = JOB.get("calibration") or {}
-    if saved_point.get("purpose") in ("challenge", "extract") and await apply_point(page, saved_point):
+    # A source call never puts the point down here: it waits for its own attempt to fail (see solve_challenge).
+    if (
+        saved_point.get("purpose") in ("challenge", "extract")
+        and not JOB.get("calibrationAfter")
+        and await apply_point(page, saved_point)
+    ):
         signal, waited = await wait_for_content(page, min(10.0, content_budget))
         if signal:
             # The purpose the owner saved it for, not a guess: a row and the self check both read this.
@@ -1527,7 +1657,7 @@ async def watch_page(
     # No media request: a saved extraction click, a live one, or nothing. Both get the same extra wait afterwards.
     if not requests:
         saved = JOB.get("calibration") or {}
-        if saved.get("purpose") == "extract":
+        if saved.get("purpose") == "extract" and not JOB.get("calibrationAfter"):
             if await apply_point(page, saved):
                 emit({"type": "calibration", "used": "extract", "url": page.url})
                 await extra_media_wait(page, requests, (settle_ms / 1000) + 12, rng)

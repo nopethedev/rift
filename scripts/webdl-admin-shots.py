@@ -45,6 +45,19 @@ def card_shot(page, name, first_text, next_text):
     print(f"PASS {name}: the card alone ({int(clip['width'])}x{int(clip['height'])})")
 
 
+def block_shot(page, name, first_text, height):
+    """A screenshot of one block: from the line that starts it, down by `height` pixels."""
+    page.get_by_text(first_text, exact=False).first.scroll_into_view_if_needed()
+    page.wait_for_timeout(300)
+    top = page.get_by_text(first_text, exact=False).first.bounding_box()
+    if not top:
+        print(f"FAIL {name}: no box for the block")
+        return
+    clip = {"x": max(0, top["x"] - 16), "y": max(0, top["y"] - 16), "width": 1160, "height": max(120, height)}
+    page.screenshot(path=os.path.join(OUT, name), clip=clip)
+    print(f"PASS {name}: the block alone ({int(clip['width'])}x{int(clip['height'])})")
+
+
 with Camoufox(headless=True, humanize=False, locale="en-US") as browser:
     page = browser.new_page(viewport={"width": 1440, "height": 1000})
     page.goto(f"{BASE}/login", wait_until="networkidle")
@@ -71,6 +84,33 @@ with Camoufox(headless=True, humanize=False, locale="en-US") as browser:
     page.goto(f"{BASE}/admin/calibrations", wait_until="networkidle")
     shot(page, "webdl-admin-calibrate.png", "Open a live page")
     card_shot(page, "webdl-admin-calibrate-card.png", "Open a live page", "How this works")
+
+    # 3. The source calibrate box on the test page: the only place the source page can be opened before it fails.
+    page.goto(f"{BASE}/admin/test", wait_until="networkidle")
+    page.get_by_text("Calibrate the source page", exact=False).first.wait_for(timeout=30_000)
+    page.get_by_text("Source page link or domain", exact=False).first.fill("primesrc.me")
+    page.wait_for_timeout(200)
+    # The box itself, measured in the page: the whole card, label, field, hint and button.
+    box = page.evaluate(
+        """() => {
+          const p = [...document.querySelectorAll('p')].find((el) => el.textContent.includes('Calibrate the source page'));
+          const card = p && (p.closest('div.rounded-lg') || p.parentElement);
+          if (!card) return null;
+          card.scrollIntoView({block: 'center'});
+          const r = card.getBoundingClientRect();
+          return {x: r.x, y: r.y, width: r.width, height: r.height};
+        }"""
+    )
+    page.wait_for_timeout(300)
+    if not box:
+        print("FAIL admin-test-source-calibrate.png: no box for the card")
+        ok = False
+    else:
+        page.screenshot(
+            path=os.path.join(OUT, "admin-test-source-calibrate.png"),
+            clip={"x": max(0, box["x"] - 8), "y": max(0, box["y"] - 8), "width": box["width"] + 16, "height": box["height"] + 16},
+        )
+        print(f"PASS admin-test-source-calibrate.png: the card alone ({int(box['width'] + 16)}x{int(box['height'] + 16)})")
 
 print("SHOTS OK" if ok else "SHOTS FAIL")
 sys.exit(0 if ok else 1)

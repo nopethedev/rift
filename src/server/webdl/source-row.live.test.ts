@@ -10,6 +10,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db } from "@/server/db";
+import { deleteCalibration, saveCalibration } from "./calibration";
 import { handoffFor } from "./handoff";
 import { cancelHostDownload, startHostDownload } from "./manager";
 import { registerTestAdapter } from "./hosts";
@@ -91,5 +92,34 @@ describe.skipIf(!LIVE)("a row that starts from a source key", () => {
     expect(handoffFor(job.id)).toBeNull();
     expect(row?.note ?? "").toContain("challenge: a tick box is on the page — the browser's humanizer clicked it");
     await cancelHostDownload(job.id, { deleteFiles: true }).catch(() => {});
+  }, 400_000);
+
+  it("clears a box its own humanizer cannot find, with the saved source click, and carries on", async () => {
+    forgetSourceSessions();
+    const key = "manual1";
+    // The owner's point on the source page: the box sits at 50 % across and 40 % down. It is saved under `source`, so no
+    // host row can ever pick it up.
+    const saved = await saveCalibration({
+      host: "source",
+      url: `${host.origin}/api/l?key=${key}`,
+      purpose: "challenge",
+      point: { x: 0.5, y: 0.4, width: 1280, height: 720 },
+    });
+    let job = "";
+    try {
+      const started = await startHostDownload({ source: { key }, allowLocalHosts: true, name: "source row by hand" });
+      job = started.id;
+      const moved = await until(
+        "row reaches the host page",
+        () => db.download.findUnique({ where: { id: started.id } }),
+        (r) => r?.magnet === `webdl:${host.origin}/v/${key}`,
+        240_000,
+      );
+      // The row says the saved source click ran and the page cleared, in one plain line.
+      expect(moved?.note ?? "").toContain("used the saved source click: the page cleared");
+    } finally {
+      if (job) await cancelHostDownload(job, { deleteFiles: true }).catch(() => {});
+      await deleteCalibration(saved.id);
+    }
   }, 400_000);
 });

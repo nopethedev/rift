@@ -16,6 +16,16 @@ import { WebdlError } from "./types";
 /** `challenge` = get past the captcha page. `extract` = make the player ask for the video file. */
 export type CalibrationPurpose = "challenge" | "extract";
 
+/**
+ * The host name a source-page calibration is saved under. The source page (`primesrc.me/api/v1/l?key=…`) is not a video
+ * host, so it gets its own name: a saved source click can never be picked up by a host row, and a host click can never be
+ * picked up by the source step. The pattern still carries the domain, so two source mirrors never share a point.
+ */
+export const SOURCE_CALIBRATION_HOST = "source";
+
+/** Is this saved click for the source page rather than a video host? */
+export const isSourceCalibration = (c: { host: string }): boolean => c.host === SOURCE_CALIBRATION_HOST;
+
 export const CALIBRATION_PURPOSES: CalibrationPurpose[] = ["challenge", "extract"];
 
 export interface CalibrationPoint {

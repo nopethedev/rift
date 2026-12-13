@@ -26,7 +26,8 @@ import { resolveHostUrl, type ResolveResult } from "./resolve";
 import { killedBySignal, startCaptureSession, type CaptureOptions, type CaptureSession, type HandoffEvent } from "./engine";
 import { maskSourceUrl } from "./mask";
 import { clickHandoff, handoffSeconds, openHandoff, type HandoffHandle } from "./handoff";
-import { findCalibration, saveCalibration } from "./calibration";
+import { findCalibration, saveCalibration, SOURCE_CALIBRATION_HOST } from "./calibration";
+import { SOURCE_CLICK_CLEARED } from "./sources/session";
 import { challengeSentence, nopechaLine } from "./types";
 import { adapterForSourceName, mapSourceServers, type SourceServerView } from "./hosts";
 import { downloadFile } from "./transfer";
@@ -681,7 +682,11 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
               // used, and he only has to click when that one does not open the page.
               void (async () => {
                 const host = pageHost(e.url);
-                const saved = await findCalibration({ host, url: e.url, purpose: "challenge" }).catch(() => null);
+                // A source page keeps its point under `source`; a host page under its own domain. Try both, never a
+                // third: the pattern still has to match this exact page and domain.
+                const saved = await findCalibration({ host, url: e.url, purpose: "challenge" })
+                  .catch(() => null)
+                  .then((hit) => hit ?? findCalibration({ host: SOURCE_CALIBRATION_HOST, url: e.url, purpose: "challenge" }).catch(() => null));
                 if (!saved) return;
                 const view = ctx.handle?.view();
                 if (!view || view.state !== "waiting") return;
@@ -735,7 +740,8 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
               ctx.live = null;
               // The row says which URL it really asked, with the key masked: no need to open a browser to find out.
               const endpoint = maskSourceUrl(primesrcLinkUrl(input.source!.key));
-              if (link.calibrationUsed) calibrationNote = `used saved calibration for ${pageHost(primesrcLinkUrl(input.source!.key))}`;
+              // The saved source click ran, and the source then answered: the page cleared. The row says both.
+              if (link.calibrationUsed) calibrationNote = SOURCE_CLICK_CLEARED;
               // The row says which Cloudflare page the source showed, in plain words (`waiting for cloudflare to clear
               // itself (no checkbox on the page)`), and whether NopeCHA was in the browser: a missing addon used to be
               // silent. The endpoint stays on the line, with the key masked.

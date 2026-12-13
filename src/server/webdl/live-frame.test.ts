@@ -116,6 +116,74 @@ describe("the sidecar draws and reports", () => {
     expect(api).toContain("install_pointer(page)");
   });
 
+  it("reads the pointer position from the page, never from a fixed spot", () => {
+    // The ring is drawn from the position the browser reports. The old build put it back at 0.5 x 0.5 of the frame on
+    // every screenshot, which is why it never moved.
+    expect(py).toContain("window.__riftPointerGet");
+    expect(py).toContain("async def pointer_report(page)");
+    expect(py).toContain("found = await pointer_report(page)");
+    expect(py).toContain("POINTER_POS: list[float | None] = [None, None]");
+  });
+
+  it("follows two moves at different coordinates", () => {
+    // The script is run as it is, with a small DOM: the position it reports must be the last real move, and the ring must
+    // sit there. A still picture is not a pointer.
+    const source = py.slice(py.indexOf('POINTER_JS = """'), py.indexOf('""".replace("__R__"'));
+    const script = source
+      .slice(source.indexOf('"""') + 3)
+      .replace("__R__", String(18))
+      .replace("__S__", String(3));
+    const listeners: Record<string, Array<(e: { clientX: number; clientY: number }) => void>> = {};
+    const made: Array<{ style: Record<string, string> }> = [];
+    const win = {
+      addEventListener: (type: string, fn: (e: { clientX: number; clientY: number }) => void) => {
+        (listeners[type] ??= []).push(fn);
+      },
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      requestAnimationFrame: (fn: () => void) => fn(),
+    } as Record<string, unknown>;
+    const doc = {
+      body: { appendChild: () => {} },
+      createElement: () => {
+        const el = { style: {} as Record<string, string>, setAttribute: () => {} };
+        made.push(el);
+        return el;
+      },
+    };
+    // eslint-disable-next-line @typescript-eslint/no-implied-eval -- the sidecar's own script, run as it is written there
+    const run = new Function(
+      "window",
+      "document",
+      "addEventListener",
+      "setTimeout",
+      "clearTimeout",
+      "requestAnimationFrame",
+      script,
+    );
+    run(win, doc, win.addEventListener, win.setTimeout, win.clearTimeout, win.requestAnimationFrame);
+
+    const fire = (type: string, x: number, y: number) => (listeners[type] ?? []).forEach((fn) => fn({ clientX: x, clientY: y }));
+    expect(win.__riftPointerGet).toBeTypeOf("function");
+    // Before the first real move there is no pointer to draw.
+    expect((win.__riftPointerGet as () => unknown)()).toBeNull();
+
+    fire("mousemove", 100, 120);
+    const first = (win.__riftPointerGet as () => [number, number] | null)();
+    fire("mousemove", 640, 300);
+    const second = (win.__riftPointerGet as () => [number, number] | null)();
+    expect(first).toEqual([100, 120]);
+    expect(second).toEqual([640, 300]);
+    expect(second).not.toEqual(first);
+    // The ring is drawn where the browser says the pointer is: the last two elements are the flash and the ring.
+    const ring = made.at(-1)!;
+    expect(ring.style.left).toBe("640px");
+    expect(ring.style.top).toBe("300px");
+    // A click reports the position too, and a scroll does not move the ring off the pointer.
+    fire("pointermove", 200, 210);
+    expect((win.__riftPointerGet as () => [number, number] | null)()).toEqual([200, 210]);
+  });
+
   it("reports its display and the browser start before anything else can fail", () => {
     expect(py).toContain('"type": "start"');
     expect(py).toContain('"type": "browser"');

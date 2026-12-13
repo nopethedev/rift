@@ -52,7 +52,8 @@ describe("a source call from a row", () => {
   });
 
   it("names the source host in the row when its saved click was used", () => {
-    expect(MANAGER).toContain("used saved calibration for ${pageHost(primesrcLinkUrl(input.source!.key))}");
+    // The row says the saved SOURCE click ran and the page cleared, in the owner's words.
+    expect(MANAGER).toContain("if (link.calibrationUsed) calibrationNote = SOURCE_CLICK_CLEARED;");
   });
 
   it("points a stalled source row at Calibrations, like a host page", () => {

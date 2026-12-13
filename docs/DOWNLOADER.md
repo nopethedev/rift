@@ -1120,6 +1120,69 @@ instead of the 123.4 s one link took before the budget existed.
 
 ![The saved-calibrations table with delete](images/admin-test-calibrations.png)
 
+## The source page is a calibration target, and the ring follows the pointer (2026-12-13)
+
+### Calibrate the source page
+
+The source endpoint (`primesrc.me/api/v1/l?key=…`) now shows a Cloudflare Turnstile, and the browser's humanizer does not
+clear it. It fails **before any host row exists**, so there was nothing on the calibrate screen to open: the only targets
+were video host endpoints.
+
+It is a target of its own now. On `/admin/test`, in the *Saved calibrations* card, one box takes the full `/l` link or just
+the source domain (an empty box uses the key Rift saw last), and **Calibrate source** opens that page in the live Camoufox
+session with purpose `challenge`. The frame appears, the owner taps the Turnstile box, and *Send this click* puts the point
+into the real browser. The same card on `/admin/calibrations` offers *Source page (the /l endpoint)* in its host list.
+
+Rules, enforced in code and in tests:
+
+- The point is saved under host `source`, with the page's own pattern (`primesrc.me/api/*`). A host row looks under its
+  domain name, so it can never pick a source point up, and the source step can never pick up a host point.
+- The pattern carries the domain: a point made on one source mirror is never used on another.
+- On a real run it goes down **only after** the automatic attempt failed — after the first full click round on a tick box
+  page, or after the spinner page's own wait. Never before, and never on a page that is already clear.
+- It shows in the saved list with `source page`, next to its pattern, point and use count, and `delete` stops it at once.
+
+The row says one of two things:
+
+    used the saved source click: the page cleared
+    used the saved source click, but the challenge is still showing: raise the Cloudflare click budget in settings
+
+The second line is the one to act on: the click landed and the page did not clear inside the click budget, so the next try
+needs more of it (*Cloudflare click budget (ms)* in Settings).
+
+![The source calibrate box on /admin/test, under the saved-calibrations list](images/admin-test-source-calibrate.png)
+
+### The red ring follows the pointer again
+
+The circle that shows the browser's mouse sat in the middle of every frame. The cause was not the drawing and not the
+size: the ring is drawn in the page in CSS pixels, which is right. The screenshot path called `place_pointer(page)` with no
+argument on every frame, and that put the ring back at the stored fraction, which was the initial `0.5, 0.5` and was never
+written by a move.
+
+There was a second cause, and it also made a saved click miss a box the owner had hit by hand: the sidecar measured the
+frame with `page.viewport_size`, which Camoufox leaves empty, and fell back to **1280×720**. The real window was 1288×631,
+so a fraction of the frame was turned into the wrong pixel on every click and every ring.
+
+The position now comes from the browser itself: the page keeps the point from its own `mousemove` / `pointermove` /
+`mousedown` events and reports it with `window.__riftPointerGet()`. Every frame asks for that point and redraws the ring
+there, so it follows each move, click and wheel scroll of the humanizer. A point a caller settles explicitly (a saved click)
+still wins, and after a navigation the last reported position is used once, until the new page reports a move of its own.
+Before the pointer has moved at all, nothing is drawn: a guessed spot is worse than no ring. The frame size comes from the
+page's own `innerWidth`/`innerHeight` when `viewport_size` is empty, so the ring and a saved point use the size the page
+really lays out in.
+
+The reported point is proven to move in `live-frame.test.ts`: the sidecar's own script is run with a small DOM, two moves
+at (100, 120) and (640, 300) are sent, and the reported point and the ring's `left`/`top` must change with them.
+
+### Proven on the fixture host
+
+The fixture has a source page whose box the automatic path can never find (no checkbox role, no frame, no text it measures).
+In a real Camoufox session the sidecar watched it for 8 s, clicked the saved source point, the page cleared, and the link
+JSON came back in 24.7 s (`uses the saved source click only after its own attempt, and the source then answers`). The
+sidecar log said `a saved calibration was applied (challenge), the page cleared`, then `challenge: click in 11.7 s (the
+saved source click cleared it after the automatic attempt)`. A second case saves the same point and calls the ordinary
+source page, which clears itself: the click is not used at all (`calibrationUsed` is empty).", "allowMultiple
+
 ## A page that never says "loaded"
 
 A challenge page keeps a request open, so the `load` event never fires. Waiting for it used to spend the whole 45 s
