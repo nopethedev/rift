@@ -81,6 +81,12 @@ export interface CaptureOptions {
    * Cloudflare page it met while it is still waiting, not only when the call ends.
    */
   onChallenge?: (info: { kind: ChallengeInfo["kind"]; note: string }) => void;
+  /**
+   * The generic engine's capture: keep the whole play session (every request, with its content type and size) instead of
+   * the first media request, and let the page play for `playMs` more seconds before stopping.
+   */
+  generic?: boolean;
+  playMs?: number;
 }
 
 /** One step of a handoff: the owner must click, his click went in, it cleared the page, it did not, or time ran out. */
@@ -350,6 +356,8 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     calibrate: opts.calibrate ?? null,
     handoffMs: opts.handoffMs ?? 0,
     challengeClickMs: opts.challengeClickMs ?? 0,
+    generic: opts.generic ?? false,
+    playMs: opts.playMs ?? 0,
     humanize: process.env.WEB_DL_HUMANIZE !== "false",
     locale: process.env.WEB_DL_LOCALE || "en-US",
   };
@@ -514,6 +522,9 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
               requestHeaders: (ev.requestHeaders as Record<string, string>) ?? {},
               responseHeaders: (ev.responseHeaders as Record<string, string>) ?? undefined,
               body: ev.body ? String(ev.body) : undefined,
+              contentType: ev.contentType ? String(ev.contentType) : undefined,
+              bytes: ev.bytes === undefined ? undefined : Number(ev.bytes),
+              redirectedFrom: ev.redirectedFrom ? String(ev.redirectedFrom) : undefined,
               at: Number(ev.at ?? 0),
             });
             break;

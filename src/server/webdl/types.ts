@@ -19,6 +19,12 @@ export interface CapturedRequest {
   responseHeaders?: Record<string, string>;
   /** Response body for playlists only (m3u8/mpd), cut at `PLAYLIST_BODY_LIMIT`. */
   body?: string;
+  /** The response content type without its charset (`video/mp4`, `application/vnd.apple.mpegurl`). */
+  contentType?: string;
+  /** Real response size when the host declared one (`content-length`), else the playlist body length. */
+  bytes?: number;
+  /** The URL this request was redirected from, when it was. */
+  redirectedFrom?: string;
   /** ms since the page started loading. */
   at: number;
 }
@@ -127,6 +133,8 @@ export interface ChallengeInfo {
   /** How many clicks the browser's humanizer placed on the tick box, and in how many rounds. */
   clicks?: number;
   rounds?: number;
+  /** What the generic engine found, in plain words: `found hls playlist, 1080p, 214 segments`. */
+  generic?: string;
 }
 
 /** The plain sentence for each kind of challenge page. Null for an unknown kind: the page said nothing about itself. */

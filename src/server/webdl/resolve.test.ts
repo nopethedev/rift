@@ -102,8 +102,22 @@ describe("resolveHostUrl", () => {
     expect((err as WebdlError).message).toMatch(/challenge page was never passed/);
   });
 
-  it("rejects unknown hosts and non-http schemes", async () => {
-    await expect(resolveHostUrl("https://example.com/e/1")).rejects.toMatchObject({ status: 400, code: "unsupported-host" });
+  it("sends a host with no adapter to the generic engine, and keeps the scheme and address guards", async () => {
+    // A host with no adapter is no longer refused: the generic engine reads its session and says what it saw.
+    const err = await resolveHostUrl("https://example.com/e/1", {
+      store: memoryStore(),
+      capture: async () =>
+        ({
+          finalUrl: "https://example.com/e/1",
+          title: "Example",
+          html: "<html><body>no player</body></html>",
+          requests: [],
+          userAgent: UA,
+        }) as unknown as CaptureResult,
+    }).catch((e) => e as WebdlError);
+    expect(err).toBeInstanceOf(WebdlError);
+    expect((err as WebdlError).status).toBe(502);
+    expect((err as WebdlError).message).toContain("generic engine: the page made no request at all");
     expect(() => assertPublicUrl("file:///etc/passwd")).toThrow(/http/i);
     expect(() => assertPublicUrl("http://127.0.0.1/x")).toThrow(/private/i);
     expect(() => assertPublicUrl("http://192.168.1.10/x")).toThrow(/private/i);

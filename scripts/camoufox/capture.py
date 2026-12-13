@@ -95,6 +95,10 @@ CHALLENGE_TEXT = [
     "performing security verification",
 ]
 TURNSTILE_FRAME = "iframe[src*='challenges.cloudflare.com']"
+# The generic engine wants the whole play session, not the first seconds: how long to keep recording, and how many
+# requests to keep. A page can ask for one; the default is eight seconds and four hundred requests.
+GENERIC_PLAY_S = 8.0
+GENERIC_MAX_REQUESTS = 400
 MAX_HTML = 1_500_000
 MAX_BODY = 300_000
 MAX_ATTEMPTS = 4
@@ -1268,11 +1272,25 @@ async def run_attempt(
     start = time.monotonic()
     requests: list[dict] = []
 
+    generic = bool(JOB.get("generic"))
+    # Both listeners (page and context) can report the same response: the set is checked before any await, so one request
+    # is never recorded twice.
+    seen_urls: set[str] = set()
+
     async def handle_response(response) -> None:
         request = response.request
         target = request.url
-        if any(r["url"] == target for r in requests) or not MEDIA_RE.search(target):
+        if target in seen_urls:
             return
+        seen_urls.add(target)
+        # A normal capture keeps the media requests only. The generic engine keeps the whole session: every request, with
+        # its content type and its real size, so it can rank what the page asked for on a host it has never seen.
+        if generic:
+            if len(requests) >= GENERIC_MAX_REQUESTS:
+                return
+        elif not MEDIA_RE.search(target):
+            return
+        headers = dict(response.headers)
         info = {
             "type": "request",
             "url": target,
@@ -1280,18 +1298,40 @@ async def run_attempt(
             "status": response.status,
             "resourceType": request.resource_type,
             "requestHeaders": dict(request.headers),
-            "responseHeaders": dict(response.headers),
+            "responseHeaders": headers,
             "at": now_ms(start),
         }
-        if PLAYLIST_RE.search(target):
+        content_type = (headers.get("content-type") or headers.get("Content-Type") or "").split(";")[0].strip()
+        if content_type:
+            info["contentType"] = content_type
+        try:
+            declared = int(headers.get("content-length") or 0)
+        except ValueError:
+            declared = 0
+        if declared:
+            info["bytes"] = declared
+        if generic:
+            redirect = request.redirected_from
+            if redirect is not None:
+                info["redirectedFrom"] = redirect.url
+        playlist = PLAYLIST_RE.search(target) or (
+            generic and ("mpegurl" in content_type.lower() or "dash+xml" in content_type.lower())
+        )
+        if playlist:
             try:
-                info["body"] = (await response.text())[:MAX_BODY]
+                body = (await response.text())[:MAX_BODY]
+                info["body"] = body
+                if not declared:
+                    info["bytes"] = len(body)
             except Exception:
                 pass
         requests.append(info)
 
     async with AsyncCamoufox(**launch) as browser:
-        context = await browser.new_context(**({"user_agent": user_agent} if user_agent else {}))
+        context_args: dict = {"service_workers": "allow"} if JOB.get("generic") else {}
+        if user_agent:
+            context_args["user_agent"] = user_agent
+        context = await browser.new_context(**context_args)
         restored = parse_cookie_header(cookie_header, urlparse(url).hostname or "")
         if restored:
             await context.add_cookies(restored)
@@ -1319,6 +1359,9 @@ async def run_attempt(
         emit_browser_started()
         await install_pointer(page)
         page.on("response", lambda r: asyncio.create_task(handle_response(r)))
+        if generic:
+            # Page code in a worker or a service worker makes requests the document never sees: take them too.
+            context.on("response", lambda r: asyncio.create_task(handle_response(r)))
 
         stop_frames = asyncio.Event()
         frame_task = asyncio.create_task(pump_frames(page, stop_frames)) if frames else None
@@ -1354,6 +1397,38 @@ def attempt_failure(page, requests: list[dict], start: float, reason: str, stage
         "stage": {"stage": stage, "url": url, "reason": reason},
         "seconds": round(time.monotonic() - start, 1),
     }
+
+
+async def start_video(page) -> bool:
+    """Ask the page's own video element to play. True when there was one. Never raises."""
+    try:
+        return bool(
+            await page.evaluate(
+                "() => { const v = document.querySelector('video'); if (!v) return false;"
+                " v.muted = true; const p = v.play(); if (p && p.catch) p.catch(() => {}); return true; }"
+            )
+        )
+    except Exception:  # noqa: BLE001 - a page without a video, or a page mid-navigation
+        return False
+
+
+async def generic_session(page, requests: list[dict], seconds: float, rng: random.Random) -> None:
+    """Record the whole play session for the generic engine: start the video, then keep the pointer alive and listening.
+
+    A page that plays through a blob url asks for the segments from its own code, one after the other, and the requests keep
+    coming for as long as the video runs. Stopping at the first media request would keep only the first seconds.
+    """
+    began = time.monotonic()
+    playing = await start_video(page)
+    log(
+        f"generic capture: {'the video is playing' if playing else 'no video element to start'}; "
+        f"recording {int(max(1.0, seconds))} s of the session"
+    )
+    end = began + max(1.0, seconds)
+    while time.monotonic() < end:
+        await human_idle(page, rng)
+        await asyncio.sleep(rng.uniform(0.6, 1.2))
+    log(f"generic capture: {len(requests)} request(s) recorded in {round(time.monotonic() - began, 1)} s")
 
 
 async def watch_page(
@@ -1409,6 +1484,11 @@ async def watch_page(
                 log(f"stage extraction ({page.url}): {reason} after the handoff")
                 return attempt_failure(page, requests, started, reason, "extraction", page.url)
             signal = "clicked by hand"
+        elif JOB.get("generic"):
+            # A page with no player and no challenge can still ask for a stream later, from its own code: the generic
+            # engine records the session and says what it saw. It never waits for the owner here.
+            log(f"generic capture: no content signal after {waited} s; recording the session anyway")
+            signal = ""
         else:
             reason = "page had no player and no challenge"
             emit_stage("extraction", page.url, reason)
@@ -1437,6 +1517,12 @@ async def watch_page(
             break
         await human_idle(page, rng)
         await asyncio.sleep(rng.uniform(0.5, 1.2))
+
+    # The generic engine takes the session as a whole: the page plays on and every request it makes is kept. `playMs` is
+    # milliseconds from the Node side; the default here is already in seconds.
+    if JOB.get("generic"):
+        wanted = float(JOB.get("playMs") or 0) / 1000.0
+        await generic_session(page, requests, wanted if wanted > 0 else GENERIC_PLAY_S, rng)
 
     # No media request: a saved extraction click, a live one, or nothing. Both get the same extra wait afterwards.
     if not requests:

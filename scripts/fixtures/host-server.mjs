@@ -14,7 +14,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, stat } from "node:fs/promises";
+import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 const DEFAULTS = { port: 0, host: "127.0.0.1", fileBytes: 8 * 1024 * 1024, media: "pattern" };
@@ -29,6 +29,34 @@ export function fixtureBytes(size) {
     buf[i] = (state >>> 24) & 0xff;
   }
   return buf;
+}
+
+/**
+ * A real HLS set cut from the same clip: a media playlist and its transport segments. An HLS row can then be downloaded,
+ * probed and imported like the direct file. Without ffmpeg on PATH this rejects, and the fake bytes below are served.
+ */
+export async function hlsSet(mp4, ffmpeg = process.env.FFMPEG_PATH || "ffmpeg") {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "fixture-hls-"));
+  const input = path.join(dir, "clip.mp4");
+  await writeFile(input, mp4);
+  const args = [
+    "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+    "-i", input, "-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_playlist_type", "vod",
+    "-hls_segment_filename", path.join(dir, "seg%d.ts"), path.join(dir, "index.m3u8"),
+  ];
+  await new Promise((resolve, reject) => {
+    const child = spawn(ffmpeg, args, { stdio: "ignore" });
+    child.once("error", reject);
+    child.once("exit", (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}`))));
+  });
+  const playlist = await readFile(path.join(dir, "index.m3u8"), "utf8");
+  const files = new Map([["index.m3u8", Buffer.from(playlist, "utf8")]]);
+  for (const line of playlist.split("\n")) {
+    const name = line.trim();
+    if (!/^seg\d+\.ts$/.test(name)) continue;
+    files.set(name, await readFile(path.join(dir, name)));
+  }
+  return files;
 }
 
 /**
@@ -249,11 +277,81 @@ window.__fixtureChallengeFor = ${JSON.stringify(to)};
 </body></html>`;
 }
 
-/** `/blocked/<id>`: the challenge text never goes away and no player ever appears. */
-  /**
+/**
  * `/turnstile/tick`: the box inside the cross-origin frame of the `late` challenge. It clears the parent challenge with
  * a message, because a cross-origin frame cannot touch the page around it. Its checkbox sits at 34 x, 44 y of the frame.
  */
+/** The four generic-engine pages: no host adapter handles them, so the engine must find the stream itself. */
+const GEN_CSS = `html,body{margin:0;background:#0b0b0f;color:#e6e6ee;font:14px system-ui,sans-serif}
+#v{display:block;width:1280px;height:720px;background:#000}`;
+const genShell = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title>
+<style>${GEN_CSS}</style></head><body>${body}</body></html>`;
+
+/** Split a playlist body into its URI lines (shared by the two player pages). */
+const GEN_SEGMENTS_JS = `
+function segments(media) { return media.split('\\n').map(function (l) { return l.trim(); }).filter(function (l) { return l && l.charAt(0) !== '#'; }); }`;
+
+/** `/gen/hls/<id>`: the stream starts only from page code; the html holds no playlist link. */
+function genHlsPage(id) {
+  return genShell(`Player ${id}`, `<video id="v" muted playsinline></video>
+<div id="state">loading</div>
+<script>
+${GEN_SEGMENTS_JS}
+var base = '/hls/${id}';
+setTimeout(async function () {
+  var master = await (await fetch(base + '/master.m3u8')).text();
+  var media = await (await fetch(base + '/' + segments(master)[0])).text();
+  var list = segments(media);
+  var count = 0;
+  for (var i = 0; i < list.length; i++) { await (await fetch(base + '/v0/' + list[i])).arrayBuffer(); count++; }
+  document.getElementById('state').textContent = 'playing ' + count + ' segment(s)';
+}, 1200);
+</script>`);
+}
+
+/** `/gen/blob/<id>`: the page builds a blob from the segments and plays that, so the video src never names the host. */
+function genBlobPage(id) {
+  return genShell(`Player ${id}`, `<video id="v" muted playsinline></video>
+<div id="state">loading</div>
+<script>
+${GEN_SEGMENTS_JS}
+var base = '/hls/${id}';
+setTimeout(async function () {
+  var master = await (await fetch(base + '/master.m3u8')).text();
+  var media = await (await fetch(base + '/' + segments(master)[0])).text();
+  var list = segments(media);
+  var parts = [];
+  for (var i = 0; i < list.length; i++) parts.push(await (await fetch(base + '/v0/' + list[i])).arrayBuffer());
+  var blob = new Blob(parts, { type: 'video/mp2t' });
+  document.getElementById('v').src = URL.createObjectURL(blob);
+  document.getElementById('state').textContent = 'blob ' + blob.size + ' bytes';
+}, 1200);
+</script>`);
+}
+
+/** `/gen/parts/<id>`: the player url is built from two parts in the page code, so no whole url sits in the html. */
+function genPartsPage() {
+  return genShell('Player with parts', `<video id="v" muted playsinline></video>
+<div id="state">loading</div>
+<script>
+var head = '/medi', tail = 'a/';
+setTimeout(function () {
+  var id = location.pathname.split('/').pop();
+  var v = document.getElementById('v');
+  v.src = head + tail + id + '.mp4';
+  v.play().catch(function () {});
+  document.getElementById('state').textContent = 'started';
+}, 900);
+</script>`);
+}
+
+/** `/gen/none/<id>`: a page with text and one JSON call, and no video anywhere. The engine must say so. */
+function genNonePage(id) {
+  return genShell(`No player ${id}`, `<h1>Download ${id}</h1>
+<p>This page has no player. The file is not ready yet.</p>
+<script>fetch('/api/source?imdb=tt0000000').catch(function () {});</script>`);
+}
+
 function turnstileTickPage() {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Turnstile</title>
 <style>html,body{margin:0;background:#17171f;color:#ddd;font:13px system-ui,sans-serif}
@@ -299,6 +397,8 @@ export async function startFixtureHost(opts = {}) {
   const fileBytes = opts.fileBytes ?? DEFAULTS.fileBytes;
   const media = opts.media ?? DEFAULTS.media;
   const data = media === "video" ? await videoBytes(fileBytes) : fixtureBytes(fileBytes);
+  // With a real video the HLS endpoints serve a real set; otherwise they serve fake transport bytes.
+  const hls = media === "video" ? await hlsSet(data).catch(() => null) : null;
   const sha256 = crypto.createHash("sha256").update(data).digest("hex");
   const startedAt = Date.now();
   const requests = [];
@@ -379,6 +479,50 @@ export async function startFixtureHost(opts = {}) {
       return res.end(body);
     }
 
+    if (kind === "gen") {
+      const variant = segments[1] ?? "none";
+      const id = segments[2] ?? "abc";
+      const html =
+        variant === "hls" ? genHlsPage(id) : variant === "blob" ? genBlobPage(id) : variant === "parts" ? genPartsPage() : genNonePage(id);
+      const body = Buffer.from(html, "utf8");
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store" });
+      return res.end(body);
+    }
+
+    // A real HLS set: master, one variant, then either the ffmpeg segments or fake transport bytes.
+    if (kind === "hls") {
+      const file = segments[segments.length - 1] ?? "";
+      if (hls && hls.has(file)) {
+        const body = hls.get(file);
+        const type = file.endsWith(".m3u8") ? "application/vnd.apple.mpegurl" : "video/mp2t";
+        res.writeHead(200, { "Content-Type": type, "Content-Length": body.length, "Cache-Control": "no-store" });
+        return res.end(body);
+      }
+      if (file === "master.m3u8") {
+        const body = Buffer.from(
+          '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"\nv0/index.m3u8\n',
+          "utf8",
+        );
+        res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl", "Content-Length": body.length, "Cache-Control": "no-store" });
+        return res.end(body);
+      }
+      if (file === "index.m3u8") {
+        let text = '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n';
+        for (let i = 0; i < 4; i++) text += `#EXTINF:2.000,\nseg${i}.ts\n`;
+        text += '#EXT-X-ENDLIST\n';
+        const body = Buffer.from(text, "utf8");
+        res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl", "Content-Length": body.length, "Cache-Control": "no-store" });
+        return res.end(body);
+      }
+      if (/^seg\d+\.ts$/.test(file)) {
+        const body = fixtureBytes(64 * 1024);
+        res.writeHead(200, { "Content-Type": "video/mp2t", "Content-Length": body.length, "Cache-Control": "no-store" });
+        return res.end(body);
+      }
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      return res.end("not found");
+    }
+
     if (kind === "turnstile" && segments[1] === "tick") {
       const body = Buffer.from(turnstileTickPage(), "utf8");
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store" });
@@ -393,7 +537,7 @@ export async function startFixtureHost(opts = {}) {
       return res.end(body);
     }
 
-    if (kind === "file") {
+    if (kind === "file" || kind === "media") {
       const total = data.length;
       const range = parseByteRange(req.headers.range, total);
       if (range === "invalid") {
@@ -456,6 +600,11 @@ export async function startFixtureHost(opts = {}) {
      * page the owner met on his own box, where the row never clicked.
      */
     lateLinkUrl: (key = "late1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
+    /** The four generic-engine pages: no adapter handles this host, so the generic engine must find the stream. */
+    genHlsUrl: (id = "hls1") => `${origin}/gen/hls/${encodeURIComponent(id)}`,
+    genBlobUrl: (id = "blob1") => `${origin}/gen/blob/${encodeURIComponent(id)}`,
+    genPartsUrl: (id = "parts1") => `${origin}/gen/parts/${encodeURIComponent(id)}`,
+    genNoneUrl: (id = "none1") => `${origin}/gen/none/${encodeURIComponent(id)}`,
     /** The same page, but the box arrives after the browser's first look: only a wait that looks again clicks it. */
     laterLinkUrl: (key = "later1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     /** The link call that 302s to the site root, where a click-only challenge waits: the redirected-endpoint case. */

@@ -427,8 +427,10 @@ export interface HostDownloadView {
  */
 function resolveNote(r: ResolveResult): string | undefined {
   const info = r.capture.challengeInfo;
-  if (!info || info.how === "none") return undefined;
-  return challengeSentence(info);
+  // The generic engine says what it found in plain words: that line belongs in the row, next to the challenge line.
+  const found = r.stream.notes.find((note) => note.startsWith("found ") || note.startsWith("generic engine:"));
+  const challenge = info && info.how !== "none" ? challengeSentence(info) : null;
+  return joinNotes([challenge, found ?? null]) ?? undefined;
 }
 
 /** The row note from its parts: no repeats, no empty pieces, at most one line. */

@@ -8,6 +8,7 @@ import { calibrationPurposeFor, findCalibration, markCalibrationUsed, type Saved
 import { capturePage, type CaptureOptions, type CaptureResult, type CaptureSession, type HandoffEvent } from "./engine";
 import { fetchPlaylist, isLivePlaylist, isMasterPlaylist, isMediaPlaylist, parseMasterPlaylist, playlistDuration } from "./media";
 import { WebdlError, challengeSentence, type HostAdapter, type ResolvedStream } from "./types";
+import { genericMissSentence, genericPick } from "./generic";
 import {
   fmtAge,
   getEntry,
@@ -109,8 +110,11 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
   const local = { allowLocalHosts: opts.allowLocalHosts };
   const url = assertPublicUrl(rawUrl.trim(), local);
   const adapter = findAdapter(url);
+  // No adapter for this host: the generic engine reads the session the browser plays and finds the stream itself. A host
+  // the owner has never used needs no new code.
   if (!adapter) {
-    throw new WebdlError(`${noAdapterReason(url.hostname)} — supported hosts: ${adapterIds().join(", ")}.`, 400, "unsupported-host");
+    console.log(`[webdl] ${noAdapterReason(url.hostname)}: the generic engine takes it`);
+    return resolveGeneric(url, opts);
   }
   let pageUrl = assertPublicUrl(adapter.pageUrl(url), local).toString();
   const domainNotes: string[] = [];
@@ -230,6 +234,36 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
     }
   }
 
+  // An adapter that picked nothing is not the end: the generic engine reads the same session, and then one session of its
+  // own that plays longer. The adapters stay the fast path; this is the fallback under them.
+  let genericNote: string | null = null;
+  if (!stream) {
+    const fromCapture = await genericPick(
+      { requests: capture.requests, html: capture.html, finalUrl: capture.finalUrl, pageUrl, userAgent: capture.userAgent, cookies: capture.cookies },
+      { fetchImpl: opts.fetchImpl, host: adapter.id },
+    );
+    if (fromCapture) {
+      stream = fromCapture.stream;
+      genericNote = fromCapture.sentence;
+      console.log(`[webdl] ${adapter.label}: its own pick failed, the generic engine said: ${genericNote}`);
+    } else if (!opts.capture) {
+      const again = await runCapture({ generic: true, playMs: GENERIC_PLAY_MS, settleMs: Math.max(adapter.settleMs ?? 0, 4000) });
+      const second = await genericPick(
+        { requests: again.requests, html: again.html, finalUrl: again.finalUrl, pageUrl, userAgent: again.userAgent, cookies: again.cookies },
+        { fetchImpl: opts.fetchImpl, host: adapter.id },
+      );
+      if (second) {
+        capture = again;
+        stream = second.stream;
+        genericNote = second.sentence;
+        challengeLine = capture.challengeInfo ? challengeSentence(capture.challengeInfo) : challengeLine;
+        console.log(`[webdl] ${adapter.label}: the generic engine found the stream on a longer session: ${genericNote}`);
+      } else {
+        genericNote = genericMissSentence(again.requests, again.finalUrl || pageUrl);
+      }
+    }
+  }
+
   if (!stream) {
     const media = capture.requests.filter((r) => /\.(m3u8|mpd|mp4)(\?|$)/i.test(r.url)).length;
     const why =
@@ -240,12 +274,14 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
           : "the page produced no stream";
     throw new WebdlError(
       `${adapter.label}: ${why}. ${media} media request(s) were seen on ${capture.finalUrl || pageUrl}. ` +
+        `${genericNote ? `${genericNote}. ` : ""}` +
         `This usually means the host changed its player, the link is dead, or the cloud IP is blocked.`,
       502,
       "no-stream",
     );
   }
 
+  if (genericNote) stream.notes.unshift(genericNote);
   if (calibrationNote) stream.notes.unshift(calibrationNote);
   if (challengeLine && capture.challengeInfo?.how !== "none") stream.notes.unshift(challengeLine);
   stream.notes.unshift(...domainNotes);
@@ -259,6 +295,90 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
   if (stream.kind === "hls" && stream.masterUrl) await expandHls(stream, opts.fetchImpl);
   if (stream.kind === "hls" && stream.durationSec === undefined) await readMediaPlaylist(stream, stream.url, opts.fetchImpl);
   // Keep the link for the next five minutes. A live stream is never kept: its URL dies with the stream.
+  if (!stream.live) {
+    const total = await probeLink(stream, opts.fetchImpl);
+    await putEntry(linkKey, { stream, total: total.total ?? 0 } satisfies CachedLink, ttlFor("link"), store);
+  }
+  return { stream, capture };
+}
+
+/** How long the generic engine lets the page play before it stops recording, in ms. */
+export const GENERIC_PLAY_MS = 8000;
+
+/**
+ * The generic engine's own resolution: no adapter for this host, so the browser plays the page the way a person would and
+ * the session itself says which stream it asked for. Everything after the pick (headers, probe, cache) is the same as an
+ * adapter's, so both paths end at the same place.
+ */
+async function resolveGeneric(url: URL, opts: ResolveOptions): Promise<ResolveResult> {
+  const pageUrl = url.toString();
+  const host = url.hostname;
+  const store = opts.store ?? defaultStore();
+  const linkKey = keys.link(pageUrl);
+
+  const hit = await getEntry<CachedLink>(linkKey, store);
+  if (hit) {
+    const probe = await probeLink(hit.value.stream, opts.fetchImpl);
+    if (!probe.dead && (hit.value.total <= 0 || probe.total === null || probe.total === hit.value.total)) {
+      console.log(`[webdl] generic link cache hit (${fmtAge(hit.ageMs)}): no browser started`);
+      return {
+        stream: { ...hit.value.stream, variants: hit.value.stream.variants ?? [], notes: hit.value.stream.notes ?? [] },
+        capture: cachedCapture(pageUrl, hit.value.stream),
+      };
+    }
+    await removeEntry(linkKey, store);
+  }
+
+  const clearance = opts.capture ? null : await getClearance();
+  const options: CaptureOptions = {
+    pageUrl,
+    host,
+    timeoutMs: opts.timeoutMs,
+    settleMs: 4000,
+    cookies: clearance?.cookie,
+    userAgent: clearance?.userAgent,
+    frames: opts.frames ?? false,
+    onFrame: opts.onFrame,
+    onFrameError: opts.onFrameError,
+    onChallenge: opts.onChallenge,
+    // The whole play session, not the first seconds: the page may start the video late, from its own code.
+    generic: true,
+    playMs: GENERIC_PLAY_MS,
+  };
+  const session = opts.session?.(options);
+  const capture = opts.capture
+    ? await opts.capture(pageUrl, { id: host, label: host, domains: [host], matches: () => true, pageUrl: (u: URL) => u.toString(), pick: () => null } as HostAdapter)
+    : session
+      ? await session.result
+      : await capturePage(options);
+
+  const challengeLine = capture.challengeInfo ? challengeSentence(capture.challengeInfo) : null;
+  if (challengeLine && capture.challengeInfo?.how !== "none") console.log(`[webdl] generic: ${challengeLine}`);
+
+  const pick = await genericPick(
+    { requests: capture.requests, html: capture.html, finalUrl: capture.finalUrl, pageUrl, userAgent: capture.userAgent, cookies: capture.cookies },
+    { fetchImpl: opts.fetchImpl, host },
+  );
+  if (!pick) {
+    throw new WebdlError(
+      `${genericMissSentence(capture.requests, capture.finalUrl || pageUrl)}. ` +
+        `${capture.finalUrl && capture.finalUrl !== pageUrl ? `The page ended on ${capture.finalUrl}. ` : ""}` +
+        `This usually means the player needs a click, the link is dead, or the cloud IP is blocked.`,
+      502,
+      "no-stream",
+    );
+  }
+  const stream = pick.stream;
+  stream.notes.unshift(pick.sentence);
+  if (challengeLine && capture.challengeInfo?.how !== "none") stream.notes.unshift(challengeLine);
+  if (opts.linkSession) {
+    const { cookies, userAgent } = opts.linkSession;
+    if (cookies) stream.headers.Cookie = [stream.headers.Cookie, cookies].filter(Boolean).join("; ");
+    if (userAgent && !stream.headers["User-Agent"]) stream.headers["User-Agent"] = userAgent;
+  }
+  assertPublicUrl(stream.url, { allowLocalHosts: opts.allowLocalHosts });
+  if (stream.kind === "hls" && stream.masterUrl) await expandHls(stream, opts.fetchImpl);
+  if (stream.kind === "hls" && stream.durationSec === undefined) await readMediaPlaylist(stream, stream.url, opts.fetchImpl);
   if (!stream.live) {
     const total = await probeLink(stream, opts.fetchImpl);
     await putEntry(linkKey, { stream, total: total.total ?? 0 } satisfies CachedLink, ttlFor("link"), store);
@@ -318,9 +438,9 @@ async function expandHls(stream: ResolvedStream, fetchImpl?: typeof fetch): Prom
     const variants = parseMasterPlaylist(master.body, masterUrl);
     if (variants.length) {
       stream.variants = variants;
-      stream.url = variants[0].url;
-      const top = variants[0];
-      stream.notes.push(
+              stream.url = variants[0].url;
+        const top = variants[0];
+        if (!stream.notes.some((n) => n.startsWith("master lists"))) stream.notes.push(
         `master lists ${variants.length} variant(s); picked ${top.resolution ?? `${Math.round((top.bandwidth ?? 0) / 1000)} kbps`}`,
       );
       return;

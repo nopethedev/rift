@@ -2202,6 +2202,89 @@ The screenshots and the script output are the record here (`perf/` is gitignored
 the Playwright Firefox build via Camoufox's Python API, because Chromium in this box has no `libgbm` and no system fonts;
 Camoufox brings its own font set, so the text in the screenshots is real.
 
+## The generic engine: a host it has never seen
+
+The owner asked for one engine that gets the stream from any video host, so a new host needs no new adapter. It lives in
+`src/server/webdl/generic.ts` and runs in two places: when no adapter matches the link, and when the matching adapter finds
+nothing. A host is never named in the engine: the adapter still goes first, because it knows the site and is faster.
+
+### What it records
+
+A generic session keeps everything the browser does, not only the media-looking requests: url, method, status, content type,
+bytes, referer, user agent, the cookies of that host, and the redirect a response came through. The page and the browser
+context (workers, service workers) are both watched, so a request the page makes from its own code, or the segments behind a
+blob url in an MSE player, are in the list. The browser starts the video, keeps the pointer moving, and records the session
+for `GENERIC_PLAY_S` (8 s) after the player appears. When an adapter found nothing, the engine works on the
+adapter's own capture first; if that shows nothing either, it runs one more session of its own (`GENERIC_PLAY_MS`, also
+`8000` ms of play) before the row gives up. The settings apply as everywhere: the job's timeout,
+concurrency 1, headless, proxy, the humanizer, the container guard.
+
+### The candidate order
+
+`rankCandidates` sorts what the session held, best first:
+
+| Order | Kind | How it is recognised |
+| --- | --- | --- |
+| 1 | HLS master | `.m3u8` whose body has `#EXT-X-STREAM-INF` |
+| 2 | HLS media | `.m3u8` (or `application/vnd.apple.mpegurl`, `application/x-mpegurl`) with `#EXTINF` |
+| 3 | DASH | `.mpd` (or `application/dash+xml`) |
+| 4 | Direct file | `.mp4`, `.webm`, `.mkv`, `.mov`, or `video/*` content type; a file under 128 KB is ignored, so an error page with a video name does not win |
+| 5 | Segments | `.ts`, `.m4s`, `.mp4` fragments named by the player, used only when nothing above is present |
+
+A candidate scores on its content type, its real response bytes, and (for a playlist) the duration the playlist declares.
+Status 4xx/5xx answers and POSTs are dropped. A master playlist is followed to its best variant with the same headers, and
+every relative url is resolved against the url that answered, the way the page did.
+
+### When the traffic shows nothing
+
+`unpackUrls` reads the page for the tricks the owner listed: escaped JSON (`https:\/\/…`), base64 blobs, packer/obfuscated
+configs, and urls glued from two parts in the page script. A url found that way is only used after the host answers it: the
+engine fetches it with the page's headers, and a 4xx or a body that is not a playlist drops it. The row then says so
+(`the page hid its stream in a base64 blob; the host confirmed it`).
+
+### Downloading
+
+Nothing changes for the transfer itself: the resolved stream carries the headers the page was asked with. HLS goes through
+the same playlist-and-key fetch with those headers and then to FFmpeg; a direct file is fetched with those headers. Both
+end in the same place: a file on disk, `ffprobe` ok, the row imported.
+
+### What the row says
+
+The row shows one plain sentence, first for the stream and then for the transfer:
+
+| Case | Row text |
+| --- | --- |
+| HLS | `found hls playlist, 1080p, 214 segments` (the height from the master, the segment count from the media playlist); a live one says `found live hls playlist, 1080p` |
+| DASH | `found dash manifest, 24 min` (the length the manifest declares) |
+| Direct file | `found direct mp4, 812 MB` (the size the host declared or the bytes seen) |
+| Segments only | no stream sentence: a bare segment cannot be downloaded, so the row reports the miss |
+| Miss | `generic engine: the page made 37 request(s) (1 document, 12 script, 9 fetch, 15 media), and no playlist or video file was among them` |
+
+The miss sentence is joined with the usual `This usually means the player needs a click, the link is dead, or the cloud IP is
+blocked.` so a failed row always says how many requests ran, of which types, and that no playlist or file was among them.
+
+### Proven on fixtures, with no adapter for the host
+
+`scripts/fixtures/host-server.mjs` serves four pages and no adapter matches `127.0.0.1`, so each case here is the engine
+alone. `src/server/webdl/generic.live.test.ts` runs them with `WEB_DL_LIVE=1` in a real browser:
+
+| Fixture | Page | Measured row text |
+| --- | --- | --- |
+| `/gen/hls/hls1` | the video element is empty; page code fetches master, variant and every segment | `found hls playlist, 720p, 2 segments` |
+| `/gen/blob/blob1` | the page builds a blob url for the player and fetches the segments itself | `found hls playlist, 720p, 2 segments` |
+| `/gen/parts/parts1` | the file url is glued from two parts (`'/medi' + 'a/'`) in the page script | `found direct mp4, 8.0 MB` |
+| `/gen/none/none1` | text and one JSON call, no video at all | `generic engine: the page made 2 request(s) (1 document, 1 fetch), and no playlist or video file was among them. This usually means the player needs a click, the link is dead, or the cloud IP is blocked.` |
+
+Two rows were taken all the way: the direct file imports (`imported · found direct mp4, 8.0 MB`). The HLS row fetches the
+playlist and every segment with the page's headers and joins them in playlist order (`found hls playlist, 720p, 2
+segments`); its last step is FFmpeg's remux, and the static FFmpeg build in this sandbox crashes on any MPEG-TS input (a
+fresh `testsrc` mux segfaults `ffprobe` too), so that row can only reach `imported` on a machine whose FFmpeg reads `.ts`.
+That is a sandbox limit, not the engine: the same code path is the one that already imports HLS rows on the owner's box.
+
+`src/server/webdl/generic.test.ts` holds the rest without a browser: the ranking order, the content-type fallback, the
+tiny-file guard, the header replay, escaped/base64/packer/glued unpacking, the "only after the host confirms it" rule, the
+master-to-variant step, and both miss sentences.
+
 ## Research: how Java-based YouTube / CDN extractors work
 
 NewPipe (Java, Android) and the Java ports of yt-dlp (for example `youtube-dl-java`, `yt-dlp-java` wrappers, and
