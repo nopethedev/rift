@@ -215,7 +215,7 @@ describe("a press that leaves the box unchecked changes the next press", () => {
     expect(py).toContain('OS_PRESS_NOTE = [""]');
     expect(py).toContain("the operating-system press was skipped: the run has no display (DISPLAY is not set)");
     expect(py).toContain("the operating-system press was skipped: xdotool is not installed in this image");
-    expect(py).toContain('if press_step == "os" and OS_PRESS_NOTE[0]:');
+    expect(py).toContain('if press_step == "os":');
     expect(py).toContain("bits.append(OS_PRESS_NOTE[0])");
   });
 
@@ -224,7 +224,8 @@ describe("a press that leaves the box unchecked changes the next press", () => {
     // system's pointer really is. A hover that is off the box sends no press at all.
     expect(py).toContain("HOVER_CHAIN_JS");
     expect(py).toContain("document.querySelectorAll(':hover')");
-    expect(py).toContain('if not hover.get("widget"):');
+    expect(py).toContain('if not (hover or {}).get("widget"):');
+    expect(py).toContain('if hover.get("widget"):\n            break');
     expect(py).toContain("the window system's pointer landed on");
     // The window origin is corrected by what the hover proved, once per run.
     expect(py).toContain("OS_ORIGIN_SHIFT[0] += dx");
@@ -238,9 +239,97 @@ describe("a press that leaves the box unchecked changes the next press", () => {
     expect(at("await xdotool(\"mousemove\"")).toBeGreaterThan(-1);
     expect(at("await hover_chain(page)")).toBeGreaterThan(at("await xdotool(\"mousemove\""));
     expect(at('await xdotool("mousedown", "1")')).toBeGreaterThan(at("await hover_chain(page)"));
-    expect(at("await asyncio.sleep(rng.uniform(0.08, 0.16))")).toBeGreaterThan(at('await xdotool("mousedown", "1")'));
+    expect(at("await asyncio.sleep(rng.uniform(*OS_PRESS_HOLD_S))")).toBeGreaterThan(at('await xdotool("mousedown", "1")'));
+    // The hold is a hand's hold, not a tap, and it is a setting so the row can name it.
+    expect(py).toContain("OS_PRESS_HOLD_S = (0.07, 0.16)");
     expect(at("await xdotool(\"mouseup\"")).toBeGreaterThan(at('await xdotool("mousedown", "1")'));
     expect(press).not.toContain('"click"');
+  });
+
+  it("records the events the press really made, in the page and in the frame", () => {
+    // A trusted press Cloudflare ignores and a press that missed the frame look the same in a row. The capture-phase
+    // listener in each place is what tells them apart, so it must be installed before the move and read after the press.
+    expect(py).toContain("PRESS_EVENT_JS");
+    expect(py).toContain("w.addEventListener(type, keep, true)");
+    expect(py).toContain("trusted: !!ev.isTrusted");
+    expect(py).toContain("pageX: Math.round((ev.pageX || 0) * 10) / 10");
+    expect(py).toContain("async def install_press_events(page) -> int");
+    expect(py).toContain("async def press_events(page) -> tuple[list[dict], list[dict]]");
+    expect(py).toContain("async def press_geometry(");
+    const start = py.indexOf("async def os_press(");
+    const end = py.indexOf("def watch_challenge_status(");
+    const press = py.slice(start, end);
+    const at = (needle: string) => press.indexOf(needle);
+    // Listeners first, then the pointer, then the button: an event before the listener is installed is lost.
+    expect(at("await install_press_events(page)")).toBeGreaterThan(-1);
+    expect(at("await install_press_events(page)")).toBeLessThan(at("OS_PRESS_HOLD_S"));
+    expect(at('await xdotool("mousedown", "1")')).toBeGreaterThan(at("await install_press_events(page)"));
+    // The evidence names the two failures differently, so the next row says which one it was.
+    expect(py).toContain("the press reached the challenge frame:");
+    expect(py).toContain("no event reached the challenge frame");
+    expect(py).toContain("so the point is outside the frame");
+    expect(py).toContain("no press was sent, so a silent frame is not evidence");
+  });
+
+  it("logs where the pointer, the window and the page really are", () => {
+    // A window that is not at the Xvfb origin or a viewport that is not the whole window moves every press by a fixed
+    // amount, and this is the line that shows it instead of another guess.
+    expect(py).toContain('await xdotool_read("getmouselocation", "--shell")');
+    expect(py).toContain('await xdotool_read("getwindowgeometry", "--shell", window_id)');
+    expect(py).toContain("window.screenX | 0, window.screenY | 0");
+    expect(py).toContain("(window.outerHeight | 0) - (window.innerHeight | 0)");
+    expect(py).toContain("window.devicePixelRatio || 1");
+    expect(py).toContain("def geometry_line(geometry: dict) -> str");
+    expect(py).toContain("xdotool put the pointer at");
+    expect(py).toContain("the page says screen");
+    expect(py).toContain("the box is {int(float(local.get('x') or 0))} x");
+    // The geometry travels with the press, and a refusal carries it too.
+    expect(py).toContain("OS_EVIDENCE[0][\"geometry\"] = await press_geometry(page, sx, sy, (x, y), box)");
+    expect(py).toContain("bits.append(geometry_line(evidence.get(\"geometry\") or {}))");
+  });
+
+  it("aims from the frame's box, read again immediately before the press", () => {
+    // The old aim came from the page's own measurement and a fixed offset. The frame's place on the page plus the box's
+    // place inside it is the only point that survives a widget that moved, scrolled or re-rendered.
+    expect(py).toContain("async def frame_checkbox_point(page) -> dict | None");
+    expect(py).toContain("rect = await frame_rect(frame)");
+    expect(py).toContain("local = await frame_box(frame, selector)");
+    expect(py).toContain("x, y = map_frame_point(");
+    const start = py.indexOf("async def os_press(");
+    const end = py.indexOf("def watch_challenge_status(");
+    const press = py.slice(start, end);
+    // Read inside the press, before the move to the point: not cached from the start of the attempt.
+    expect(press.indexOf("box = await frame_checkbox_point(page)")).toBeGreaterThan(-1);
+    expect(press.indexOf("box = await frame_checkbox_point(page)")).toBeLessThan(
+      press.indexOf('await xdotool("mousemove"'),
+    );
+    expect(press).toContain("if box is not None:\n        x, y = box[\"x\"], box[\"y\"]");
+  });
+
+  it("moves the pointer in two steps and presses only after the hover proves the box", () => {
+    const start = py.indexOf("async def os_press(");
+    const end = py.indexOf("def watch_challenge_status(");
+    const press = py.slice(start, end);
+    const moves = [...press.matchAll(/await xdotool\("mousemove"/g)].length;
+    // A hop, a rest, the point: two moves, and the second one is the aim.
+    expect(moves).toBeGreaterThanOrEqual(2);
+    expect(press).toContain("if not await xdotool(\"mousemove\", str(sx), str(sy)):");
+    // A hover that proves the pointer is off the box is corrected once, and the pointer is placed again to prove it.
+    expect(press).toContain("for attempt in range(2):");
+    expect(press).toContain("OS_ORIGIN_SHIFT[0] += dx");
+    expect(press).toContain("if not await xdotool(\"mousemove\", str(sx), str(sy)):\n            break");
+  });
+
+  it("captures what Cloudflare says when a trusted press is refused", () => {
+    expect(py).toContain("async def cloudflare_line(page) -> str");
+    expect(py).toContain("async def widget_error_text(page) -> str");
+    expect(py).toContain("WIDGET_TEXT_JS");
+    // The ray is read off the challenge frame's own answer, and a reload under the press is counted, not guessed.
+    expect(py).toContain('headers.get("cf-ray") or headers.get("CF-RAY")');
+    expect(py).toContain('page.on("framenavigated", on_navigation)');
+    expect(py).toContain('"navBefore": int(seen_nav),');
+    expect(py).toContain('"the page reloaded under the press" if after > before else "the page did not reload"');
+    expect(py).toContain("bits.append(await cloudflare_line(page))");
   });
 
   it("carries the evidence a refused window-system press is judged by", () => {

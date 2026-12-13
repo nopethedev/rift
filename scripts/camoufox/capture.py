@@ -171,6 +171,10 @@ PRESS_SHIFT_CHANCE = 0.5
 HOLD_S = (0.3, 0.4)
 # A press through `xdotool` is real X input, which is as trusted as it gets: it is the last step, and only under a display.
 OS_PRESS_TIMEOUT_S = 3.0
+# A window-system press goes down and stays down for this long: a hand holds a button, it does not tap it.
+OS_PRESS_HOLD_S = (0.07, 0.16)
+# The press proof is read from both places on purpose: the page and the challenge frame keep their own record of the
+# events, because a point outside the frame is exactly the difference between the two failures.
 # Why the last window-system press could not run, in the row's words. A step that silently falls back to a page press is a
 # step the owner cannot see, and three runs ended on exactly that: the row said nothing and the box stayed unchecked.
 OS_PRESS_NOTE = [""]
@@ -1764,6 +1768,55 @@ HOVER_CHAIN_JS = r"""
 """
 
 
+# What the press really did, recorded by the page itself. A capture-phase listener in the top document and in the
+# challenge frame keeps every mousedown, mouseup and click with its trust, its point, its target and its time. Two
+# failures look the same in a row today — a point that misses the box and a challenge that refuses a real press — and
+# this record tells them apart without a guess: a frame with no event means the coordinate is wrong, a frame with a
+# trusted event means Cloudflare itself refused the press.
+PRESS_EVENT_JS = r"""
+() => {
+  const w = window;
+  if (w.__riftPressEvents) return w.__riftPressEvents.length;
+  const out = [];
+  w.__riftPressEvents = out;
+  const name = (el) => {
+    if (!el) return 'nothing';
+    if (el.nodeType === 9) return 'document';
+    if (el.nodeType === 3) return 'text';
+    const tag = String(el.tagName || el.nodeName || '?').toLowerCase();
+    const cls = el.getAttribute ? String(el.getAttribute('class') || '').trim() : '';
+    const short = cls ? '.' + cls.split(/\s+/).slice(0, 2).join('.') : '';
+    const id = el.id ? '#' + el.id : '';
+    return tag + id + short;
+  };
+  const keep = (ev) => {
+    if (out.length >= 40) out.shift();
+    out.push({
+      type: ev.type,
+      trusted: !!ev.isTrusted,
+      x: Math.round((ev.clientX || 0) * 10) / 10,
+      y: Math.round((ev.clientY || 0) * 10) / 10,
+      pageX: Math.round((ev.pageX || 0) * 10) / 10,
+      pageY: Math.round((ev.pageY || 0) * 10) / 10,
+      target: name(ev.target),
+      at: Math.round(performance.now()),
+    });
+  };
+  for (const type of ['mousedown', 'mouseup', 'click']) w.addEventListener(type, keep, true);
+  return 0;
+}
+"""
+
+# The visible text a challenge frame holds: the widget's own error is the shortest way to Cloudflare's reason.
+WIDGET_TEXT_JS = """
+() => {
+  const body = document.body;
+  if (!body) return '';
+  return String(body.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 160);
+}
+"""
+
+
 async def hover_chain(page) -> dict | None:
     """What the page says the pointer is over, from `:hover`: chain, deepest element and whether that is the challenge.
 
@@ -1796,6 +1849,196 @@ async def xdotool(*args: str) -> bool:
     return True
 
 
+async def xdotool_read(*args: str) -> str:
+    """Run one `xdotool` command and return its output. Empty when the tool is missing, killed or says no.
+
+    The geometry readback needs the answer, not only the exit code: `getmouselocation --shell` and
+    `getwindowgeometry --shell` are what say where the pointer and the window really are.
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "xdotool",
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), OS_PRESS_TIMEOUT_S)
+    except Exception as e:  # noqa: BLE001 - a missing or hung tool leaves the press to the page
+        log(f"xdotool did not run: {type(e).__name__}: {str(e).splitlines()[0][:80]}")
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return out.decode("utf-8", errors="replace").strip()
+
+
+def shell_pairs(text: str) -> dict:
+    """`xdotool ... --shell` output as a dict: `X=12` becomes `{"X": "12"}`."""
+    out: dict = {}
+    for line in (text or "").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() and value.strip():
+            out[key.strip()] = value.strip()
+    return out
+
+
+async def install_press_events(page) -> int:
+    """Put the capture-phase listener in the page and every child frame, and say how many places took it.
+
+    Called right before the pointer moves, not once at the start: a challenge frame that re-rendered after a refused
+    press is a new document, and a listener from the old one records nothing.
+    """
+    placed = 0
+    for place in [page] + _child_frames(page)[:8]:
+        try:
+            await place.evaluate(PRESS_EVENT_JS)
+            # The record is emptied for this press: a stale event from the last attempt would read as this one's.
+            await place.evaluate("() => { if (window.__riftPressEvents) window.__riftPressEvents.length = 0; }")
+            placed += 1
+        except Exception:  # noqa: BLE001 - a frame that refuses a script records nothing, and the row says so
+            continue
+    return placed
+
+
+async def press_events(page) -> tuple[list[dict], list[dict]]:
+    """The events the press produced: those in the top document, and those in the child frames.
+
+    A point that is right for the page but outside the frame sends every event to the top document and none to the frame.
+    That is the one readback that tells a wrong coordinate from a challenge that refuses a real press.
+    """
+    top: list[dict] = []
+    frames: list[dict] = []
+    for index, place in enumerate([page] + _child_frames(page)[:8]):
+        try:
+            found = await place.evaluate("() => window.__riftPressEvents || []")
+        except Exception:  # noqa: BLE001 - a frame that went away with the press took its record with it
+            continue
+        if not isinstance(found, list):
+            continue
+        for item in found:
+            if isinstance(item, dict):
+                (top if index == 0 else frames).append(item)
+    return top, frames
+
+
+def event_summary(events: list[dict]) -> str:
+    """`mousedown (trusted) at 402 x, 371 y on input.cb-lb` for the last events in one place."""
+    parts = []
+    for item in events[-4:]:
+        trust = "trusted" if item.get("trusted") else "not trusted"
+        parts.append(
+            f"{item.get('type')} ({trust}) at {int(float(item.get('x') or 0))} x, "
+            f"{int(float(item.get('y') or 0))} y on {item.get('target')}"
+        )
+    return ", ".join(parts)
+
+
+def event_line(top: list[dict], frames: list[dict], aim: tuple[float, float]) -> str:
+    """Which of the two failures this press was: the point missed the frame, or Cloudflare refused a real press.
+
+    The frame's own record decides. An event in the challenge frame means the press arrived where the widget is, and
+    anything else it does is Cloudflare's answer. No event in the frame, with an event in the page, means the coordinate
+    is wrong, and the page's own point says by how much.
+    """
+    ax, ay = int(aim[0]), int(aim[1])
+    if frames:
+        return f"the press reached the challenge frame: {event_summary(frames)}, so the point is on the widget"
+    if top:
+        return (
+            f"no event reached the challenge frame; the page saw {event_summary(top)} "
+            f"for an aim of {ax} x, {ay} y, so the point is outside the frame"
+        )
+    return "neither the page nor the challenge frame saw an event, so the window system's press did not arrive"
+
+
+async def press_geometry(page, sx: int, sy: int, aim: tuple[float, float], box: dict | None) -> dict:
+    """Where the pointer, the window and the page really are, in one record.
+
+    `xdotool` speaks screen pixels of the whole desktop; the page speaks CSS pixels of its own viewport. A window that is
+    not at the Xvfb origin, a viewport that is not the whole window, or a scaled screen moves every press by a fixed
+    amount, and these numbers show it in one line instead of another guess.
+    """
+    at = shell_pairs(await xdotool_read("getmouselocation", "--shell"))
+    window_id = at.get("WINDOW", "")
+    win = shell_pairs(await xdotool_read("getwindowgeometry", "--shell", window_id)) if window_id else {}
+    try:
+        screen_x, screen_y, chrome, dpr, width, height = await page.evaluate(
+            "() => [window.screenX | 0, window.screenY | 0, (window.outerHeight | 0) - (window.innerHeight | 0),"
+            " window.devicePixelRatio || 1, window.innerWidth | 0, window.innerHeight | 0]"
+        )
+        page_facts = {
+            "screen": [int(screen_x), int(screen_y)],
+            "chrome": int(chrome),
+            "dpr": float(dpr or 1),
+            "viewport": [int(width), int(height)],
+        }
+    except Exception:  # noqa: BLE001 - a page mid-navigation reports no window
+        page_facts = {"screen": [0, 0], "chrome": 0, "dpr": 1.0, "viewport": [0, 0]}
+    return {
+        "xdotool": at,
+        "window": win,
+        "page": page_facts,
+        "aim": [round(aim[0], 1), round(aim[1], 1)],
+        "box": box or {},
+        "sent": [sx, sy],
+    }
+
+
+def geometry_line(geometry: dict) -> str:
+    """The window and page geometry of the press, as one row sentence."""
+    geometry = geometry or {}
+    at = geometry.get("xdotool") or {}
+    win = geometry.get("window") or {}
+    facts = geometry.get("page") or {}
+    aim = geometry.get("aim") or [0, 0]
+    sent = geometry.get("sent") or [0, 0]
+    box = geometry.get("box") or {}
+    screen = facts.get("screen") or [0, 0]
+    viewport = facts.get("viewport") or [0, 0]
+    bits = [
+        f"xdotool put the pointer at {at.get('X', '?')} x, {at.get('Y', '?')} y in window "
+        f"{at.get('WINDOW', '?')} at {win.get('X', '?')} x, {win.get('Y', '?')}, "
+        f"{win.get('WIDTH', '?')} x {win.get('HEIGHT', '?')}",
+        f"the page says screen {screen[0]} x, {screen[1]} y, chrome {facts.get('chrome', '?')}, "
+        f"device pixel ratio {float(facts.get('dpr') or 1):g}, viewport {viewport[0]}x{viewport[1]}",
+        f"the aim was {int(aim[0])} x, {int(aim[1])} y, sent as {int(sent[0])} x, {int(sent[1])} y",
+    ]
+    if box:
+        frame = box.get("rect") or {}
+        local = box.get("local") or {}
+        bits.append(
+            f"the box is {int(float(local.get('x') or 0))} x, {int(float(local.get('y') or 0))} y inside a frame at "
+            f"{int(float(frame.get('x') or 0))} x, {int(float(frame.get('y') or 0))} y, "
+            f"{int(float(frame.get('width') or 0))} x {int(float(frame.get('height') or 0))}"
+        )
+    else:
+        bits.append("the box was not read inside a challenge frame, so the aim came from the page")
+    return "; ".join(bits)
+
+
+async def frame_checkbox_point(page) -> dict | None:
+    """The tick box in page CSS pixels, from the challenge frame's own geometry, read now.
+
+    A point on a challenge is the frame's place on the page plus the box's place inside the frame, and both change when
+    the widget moves, scrolls or re-renders. It is read again immediately before every window-system press for that
+    reason: a point measured at the start of the attempt can be a press on page chrome by the time it is sent.
+    """
+    for frame in _child_frames(page)[:6]:
+        if not await frame_is_widget(frame):
+            continue
+        rect = await frame_rect(frame)
+        if rect is None:
+            continue
+        for selector in ("input[type='checkbox']", "[role='checkbox']"):
+            local = await frame_box(frame, selector)
+            if not local or float(local.get("w") or 0) < 2 or float(local.get("h") or 0) < 2:
+                continue
+            x, y = map_frame_point(
+                rect, rect["inner"], (float(local["x"]) + float(local["w"]) / 2, float(local["y"]) + float(local["h"]) / 2)
+            )
+            return {"x": x, "y": y, "local": local, "rect": rect, "how": f"{selector} inside the challenge frame"}
+    return None
+
+
 async def os_press(page, x: float, y: float, rng: random.Random) -> tuple[bool, str]:
     """Press the box with real X input through `xdotool`, and prove the pointer arrived before it presses.
 
@@ -1804,56 +2047,100 @@ async def os_press(page, x: float, y: float, rng: random.Random) -> tuple[bool, 
     try. It needs a display (the image runs headed under Xvfb) and the `xdotool` binary.
 
     Returns `(pressed, note)`: `note` is empty when the press ran, and otherwise the plain reason it did not, for the row.
-    The pointer is moved first and the page's own hover chain is read: when the deepest hovered element is not the
-    challenge, nothing is pressed, the window origin is corrected by the amount the hover proved (once per run), and the
-    note says what the pointer really landed on.
+    The aim is read again from the frame's own geometry, then the pointer is moved in two steps and the page's own hover
+    chain is read: when the deepest hovered element is not the challenge, the window origin is corrected once from what
+    the hover proved and the pointer is placed again. Nothing goes down until the page names the challenge under it.
+
+    Everything that can tell a wrong coordinate from a refused challenge is kept in `OS_EVIDENCE` for the row: the hovered
+    chain, the pointer and window geometry, and the events the press really made in the page and in the frame.
     """
     if not os.environ.get("DISPLAY"):
         return False, "the operating-system press was skipped: the run has no display (DISPLAY is not set)"
     if not shutil.which("xdotool"):
         return False, "the operating-system press was skipped: xdotool is not installed in this image"
+    # The box is measured inside the challenge frame again, right now: a frame that moved or re-rendered since the box was
+    # first found has a different place on the page, and an old point is a press on page chrome.
+    box = await frame_checkbox_point(page)
+    if box is not None:
+        x, y = box["x"], box["y"]
     origin = await viewport_origin(page)
     if origin is None:
         return False, "the operating-system press was skipped: the page would not say where its window is"
+    # The listeners go in before the pointer moves, so every event this press makes is on the record.
+    placed = await install_press_events(page)
+    seen_nav = (CHALLENGE_STATUS.get(id(page)) or {}).get("navigated") or 0
+    OS_EVIDENCE[0] = {
+        "aim": [round(x, 1), round(y, 1)],
+        "places": placed,
+        "navBefore": int(seen_nav),
+        "shift": [round(OS_ORIGIN_SHIFT[0], 1), round(OS_ORIGIN_SHIFT[1], 1)],
+    }
     sx = int(round(origin[0] + OS_ORIGIN_SHIFT[0] + x))
     sy = int(round(origin[1] + OS_ORIGIN_SHIFT[1] + y))
+    # Two steps, the way a hand moves: a hop along the way, a short rest, then the point itself. One jump from the last
+    # place is a teleport, and a widget that watches the movement sees a pointer it did not expect.
+    here = shell_pairs(await xdotool_read("getmouselocation", "--shell"))
+    try:
+        from_x, from_y = int(here.get("X") or sx), int(here.get("Y") or sy)
+    except ValueError:
+        from_x, from_y = sx, sy
+    hop = (int(round(from_x + (sx - from_x) * 0.65)), int(round(from_y + (sy - from_y) * 0.65)))
+    if hop != (sx, sy) and not await xdotool("mousemove", str(hop[0]), str(hop[1])):
+        return False, "the operating-system press was skipped: xdotool could not move the pointer"
+    await asyncio.sleep(rng.uniform(0.03, 0.08))
     if not await xdotool("mousemove", str(sx), str(sy)):
         return False, "the operating-system press was skipped: xdotool could not move the pointer"
     # The pointer needs a moment to settle before the page's hover state is read.
     await asyncio.sleep(rng.uniform(0.06, 0.14))
-    hover = await hover_chain(page)
-    if hover is None:
-        return False, "the operating-system press was skipped: the page would not say what the pointer is over"
-    chain = " > ".join(str(name) for name in (hover.get("chain") or []) if name) or "nothing"
-    OS_EVIDENCE[0] = {"pointer": [sx, sy], "hover": chain, "shift": [round(OS_ORIGIN_SHIFT[0], 1), round(OS_ORIGIN_SHIFT[1], 1)]}
-    if not hover.get("widget"):
-        landed = str(hover.get("last") or "nothing")
+    hover = None
+    correction = ""
+    for attempt in range(2):
+        hover = await hover_chain(page)
+        if hover is None:
+            return False, "the operating-system press was skipped: the page would not say what the pointer is over"
+        if hover.get("widget"):
+            break
         rect = hover.get("rect") or {}
-        note = f"the window system's pointer landed on {landed}, not the box, so no press was sent"
-        if not OS_SHIFT_TRIED[0] and isinstance(rect, dict) and float(rect.get("width") or 0) > 0:
-            # The window position is off by a fixed amount. The hovered element's own box says by how much in each
-            # direction, so the correction is applied once, kept for the run and named in the row.
-            left, top = float(rect.get("x") or 0.0), float(rect.get("y") or 0.0)
-            right, bottom = left + float(rect.get("width") or 0.0), top + float(rect.get("height") or 0.0)
-            dx = x - min(max(x, left), right)
-            dy = y - min(max(y, top), bottom)
-            OS_ORIGIN_SHIFT[0] += dx
-            OS_ORIGIN_SHIFT[1] += dy
-            OS_SHIFT_TRIED[0] = True
-            note += (
-                f"; the window origin was corrected by {int(dx)} x, {int(dy)} y for the next press"
-            )
+        # The window position can be off by a fixed amount. The hovered element's own box says by how much in each
+        # direction, so the correction is applied once, kept for the run, and the pointer is placed again to prove it.
+        if attempt or OS_SHIFT_TRIED[0] or not isinstance(rect, dict) or float(rect.get("width") or 0) <= 0:
+            break
+        left, top = float(rect.get("x") or 0.0), float(rect.get("y") or 0.0)
+        right, bottom = left + float(rect.get("width") or 0.0), top + float(rect.get("height") or 0.0)
+        dx = x - min(max(x, left), right)
+        dy = y - min(max(y, top), bottom)
+        if abs(dx) < 1 and abs(dy) < 1:
+            break
+        OS_ORIGIN_SHIFT[0] += dx
+        OS_ORIGIN_SHIFT[1] += dy
+        OS_SHIFT_TRIED[0] = True
+        correction = f"; the window origin was corrected by {int(dx)} x, {int(dy)} y for every later press"
+        sx = int(round(origin[0] + OS_ORIGIN_SHIFT[0] + x))
+        sy = int(round(origin[1] + OS_ORIGIN_SHIFT[1] + y))
+        if not await xdotool("mousemove", str(sx), str(sy)):
+            break
+        await asyncio.sleep(rng.uniform(0.06, 0.14))
+    chain = " > ".join(str(name) for name in ((hover or {}).get("chain") or []) if name) or "nothing"
+    OS_EVIDENCE[0]["hover"] = chain
+    OS_EVIDENCE[0]["pointer"] = [sx, sy]
+    OS_EVIDENCE[0]["geometry"] = await press_geometry(page, sx, sy, (x, y), box)
+    if not (hover or {}).get("widget"):
+        landed = str((hover or {}).get("last") or "nothing")
+        note = f"the window system's pointer landed on {landed}, not the box, so no press was sent{correction}"
         OS_EVIDENCE[0]["why"] = note
         log(note)
         return False, note
     # The page itself names the challenge under the pointer, so the press is the window system's own: down, hold, up.
     if not await xdotool("mousedown", "1"):
         return False, "the operating-system press was skipped: xdotool could not press the button"
-    await asyncio.sleep(rng.uniform(0.08, 0.16))
+    await asyncio.sleep(rng.uniform(*OS_PRESS_HOLD_S))
     if not await xdotool("mouseup", "1"):
         return False, "the operating-system button was left down: xdotool could not release it"
     OS_EVIDENCE[0]["why"] = ""
-    log(f"pressed {sx} x, {sy} y from the window system through xdotool; the page says the pointer is on {chain}")
+    log(
+        f"pressed {sx} x, {sy} y from the window system through xdotool; the page says the pointer is on {chain}"
+        f"{correction}"
+    )
     return True, ""
 
 
@@ -1866,7 +2153,7 @@ def watch_challenge_status(page) -> None:
     key = id(page)
     if key in CHALLENGE_STATUS:
         return
-    CHALLENGE_STATUS[key] = {"status": 0, "url": ""}
+    CHALLENGE_STATUS[key] = {"status": 0, "url": "", "ray": "", "navigated": 0}
 
     def on_response(response) -> None:
         entry = CHALLENGE_STATUS.get(key)
@@ -1878,11 +2165,31 @@ def watch_challenge_status(page) -> None:
                 return
             entry["status"] = int(getattr(response, "status", 0) or 0)
             entry["url"] = mask_url(url)[:120]
+            # `cf-ray` names this request in Cloudflare's own records: it is the one thing the owner can quote when the
+            # answer itself has to be checked from their side.
+            try:
+                headers = dict(getattr(response, "headers", {}) or {})
+            except Exception:  # noqa: BLE001 - a response already gone has no headers
+                headers = {}
+            ray = str(headers.get("cf-ray") or headers.get("CF-RAY") or "")
+            if ray:
+                entry["ray"] = ray[:40]
         except Exception:  # noqa: BLE001 - a response that is gone has no url
+            return
+
+    def on_navigation(frame) -> None:
+        entry = CHALLENGE_STATUS.get(key)
+        if entry is None:
+            return
+        try:
+            if frame == page.main_frame:
+                entry["navigated"] = int(entry.get("navigated") or 0) + 1
+        except Exception:  # noqa: BLE001 - a frame of a page that went away names nothing
             return
 
     try:
         page.on("response", on_response)
+        page.on("framenavigated", on_navigation)
     except Exception:  # noqa: BLE001 - a page that is already closed cannot be watched
         CHALLENGE_STATUS.pop(key, None)
 
@@ -1904,21 +2211,68 @@ async def has_clearance(page) -> bool:
     return any(str(c.get("name")) == "cf_clearance" and str(c.get("value") or "") for c in cookies or [])
 
 
-async def press_evidence(page, truth: dict | None) -> str:
-    """The facts a refused window-system press is judged by, as one row sentence.
+async def widget_error_text(page) -> str:
+    """The visible text a challenge frame holds: the widget's own error, when it shows one.
 
-    A page press that did nothing leaves four questions open: where the pointer really was, what the box says, whether a
-    clearance cookie exists and what Cloudflare answered the challenge frame. They are named together, so the next step is
-    a decision and not another guess.
+    A widget that refuses a trusted press usually says why in its own frame ("Verification failed", "Please try again").
+    That text is Cloudflare's reason in Cloudflare's words, which is worth more in the row than another guess.
+    """
+    seen: list[str] = []
+    for place in _child_frames(page)[:8]:
+        try:
+            if not await frame_is_widget(place):
+                continue
+            text = str(await place.evaluate(WIDGET_TEXT_JS) or "").strip()
+        except Exception:  # noqa: BLE001 - a frame that refuses a script says nothing
+            continue
+        if text and text not in seen:
+            seen.append(text)
+    return " / ".join(seen)[:200]
+
+
+async def cloudflare_line(page) -> str:
+    """What Cloudflare itself said about the press: the ray, whether the page reloaded, and the widget's own text.
+
+    A trusted event in the challenge frame and a box still unchecked is Cloudflare's answer and not a coordinate problem.
+    These three facts are what turn that answer into a next step instead of another press.
+    """
+    entry = CHALLENGE_STATUS.get(id(page)) or {}
+    before = int((OS_EVIDENCE[0] or {}).get("navBefore") or 0)
+    after = int(entry.get("navigated") or 0)
+    bits = [f"cf-ray {entry['ray']}" if entry.get("ray") else "no cf-ray was read"]
+    bits.append("the page reloaded under the press" if after > before else "the page did not reload")
+    text = await widget_error_text(page)
+    bits.append(f'the widget says "{text}"' if text else "the widget shows no text of its own")
+    return "; ".join(bits)
+
+
+async def press_evidence(page, truth: dict | None) -> str:
+    """The facts a window-system press is judged by, as one row sentence.
+
+    A press that did nothing leaves the real question open: did the press reach the widget, or did Cloudflare refuse it?
+    The events in the frame answer that first, and the geometry says why a point missed. Then come what the box says,
+    whether a clearance cookie exists, what the challenge frame was answered, and what Cloudflare itself said. They are
+    named together, so the next step is a decision and not another guess.
     """
     evidence = OS_EVIDENCE[0] or {}
     truth = truth or {}
     checked = truth.get("checked")
     box = "ticked" if checked is True else "unchecked" if checked is False else "not readable"
-    bits = [f"the pointer's hover chain was {evidence.get('hover') or 'not read'}", f"the box is {box}"]
+    aim = evidence.get("aim") or [0.0, 0.0]
+    top, frames = await press_events(page)
+    bits = [f"the pointer's hover chain was {evidence.get('hover') or 'not read'}"]
+    if evidence.get("why"):
+        # No press was sent, so the frame's silence proves nothing: the row says that instead of blaming the challenge.
+        bits.append("no press was sent, so a silent frame is not evidence")
+    else:
+        bits.append(event_line(top, frames, (float(aim[0] or 0), float(aim[1] or 0))))
+    bits.append(geometry_line(evidence.get("geometry") or {}))
+    bits.append(f"the box is {box}")
     bits.append("the token is there" if truth.get("token") else "no token")
     bits.append("cf_clearance is in the cookies" if await has_clearance(page) else "no cf_clearance cookie")
     bits.append(challenge_status_line(page))
+    if not evidence.get("why"):
+        bits.append(await cloudflare_line(page))
     return "; ".join(bits)
 
 
@@ -2334,10 +2688,11 @@ async def solve_challenge(
             bits.append("a click budget ended unchecked and the box was pressed again")
         if aim:
             bits.append(aim_line(aim))
-        if press_step == "os" and OS_PRESS_NOTE[0]:
-            # A window-system press that did not run must never read as if it did: the row names the reason, and what a
-            # refused one leaves is named too, so the next step is a decision and not another guess.
-            bits.append(OS_PRESS_NOTE[0])
+        if press_step == "os":
+            # A window-system press always names itself in the row: the reason it did not run, or the proof of where the
+            # pointer landed, what the frame saw and what Cloudflare answered. A skipped step is never hidden again.
+            if OS_PRESS_NOTE[0]:
+                bits.append(OS_PRESS_NOTE[0])
             if evidence_note:
                 bits.append(evidence_note)
         if how == "unsolved":
@@ -2664,7 +3019,7 @@ async def solve_challenge(
         press_step = step
         press = truth_sentence(clicks, truth, step)
         # A refused window-system press leaves questions a click readback cannot answer: they travel with the row.
-        evidence_note = await press_evidence(page, truth) if step == "os" and OS_PRESS_NOTE[0] else ""
+        evidence_note = await press_evidence(page, truth) if step == "os" and "navBefore" in OS_EVIDENCE[0] else ""
         if truth.get("checked") or truth.get("token") or not truth.get("widget"):
             escalation = 0
         else:
