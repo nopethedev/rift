@@ -608,11 +608,11 @@ See the real sizes yourself (the numbers the PR quotes come from exactly these c
 ```bash
 # the whole image and the base it sits on
 docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl:sha-<short>
-docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl-base:1
+docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl-base:2
 
 # a measured pull of each, from the registry
 time docker pull ghcr.io/nopethedev/rift-webdl:sha-<short>
-time docker pull ghcr.io/nopethedev/rift-webdl-base:1
+time docker pull ghcr.io/nopethedev/rift-webdl-base:2
 
 # the layers a patch adds above the base
 docker history --no-trunc ghcr.io/nopethedev/rift-webdl:sha-<short> | head

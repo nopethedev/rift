@@ -9,8 +9,8 @@
 #
 # Build and push by hand (CI does the same in .github/workflows/webdl-base.yml):
 #
-#   docker build -f docker/webdl/base.Dockerfile --build-arg BASE_VERSION=1 -t ghcr.io/nopethedev/rift-webdl-base:1 .
-#   docker push ghcr.io/nopethedev/rift-webdl-base:1
+#   docker build -f docker/webdl/base.Dockerfile --build-arg BASE_VERSION=2 -t ghcr.io/nopethedev/rift-webdl-base:2 .
+#   docker push ghcr.io/nopethedev/rift-webdl-base:2
 #
 # The tag is the contract: `docker/webdl/Dockerfile` starts FROM `ghcr.io/nopethedev/rift-webdl-base:${BASE_VERSION}`.
 # Bump BASE_VERSION when, and only when, one of these changes:
@@ -22,18 +22,18 @@
 #
 # Sizes: this image is the big one. See what it really is with
 #
-#   docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl-base:1
-#   time docker pull ghcr.io/nopethedev/rift-webdl-base:1
+#   docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl-base:2
+#   time docker pull ghcr.io/nopethedev/rift-webdl-base:2
 #
 # The second command is the honest one for a patch: after a code commit, pulling `rift-webdl:<sha>` fetches only the
 # layers above this base, and `docker history` shows them.
 # syntax=docker/dockerfile:1
-ARG BASE_VERSION=1
+ARG BASE_VERSION=2
 FROM node:22-bookworm-slim
-ARG BASE_VERSION=1
+ARG BASE_VERSION=2
 LABEL org.opencontainers.image.source="https://github.com/nopethedev/rift" \
       org.opencontainers.image.title="rift-webdl-base" \
-      org.opencontainers.image.description="Rift video-host base: python, Camoufox with its browser build, ffmpeg, Xvfb, the NopeCHA addon" \
+      org.opencontainers.image.description="Rift video-host base: python, Camoufox with its browser build, ffmpeg, Xvfb, xdotool, the NopeCHA addon" \
       org.opencontainers.image.version="$BASE_VERSION" \
       org.opencontainers.image.licenses="MIT"
 ENV NEXT_TELEMETRY_DISABLED=1 \
@@ -52,6 +52,10 @@ RUN apt-get update \
       # A virtual display for headed mode (WEB_DL_HEADLESS=false) plus the X client libraries Firefox draws with.
       # No desktop, no window manager: Xvfb only.
       xvfb libxcb-shm0 libxcb-render0 libxcb-glx0 libxrender1 libxtst6 libxext6 \
+      # `xdotool` moves the real X pointer and presses the real button: the last press escalation needs it, and without it
+      # that step silently fell back to the page's own synthetic click and the owner saw the box stay unchecked.
+      # `x11-utils` (`xwininfo`, `xprop`) is the way to check a window's real position when the press mislands.
+      xdotool x11-utils \
       fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/* \
  # yt-dlp (Rift Music on-demand engine A). Extractors age quickly: rebuild this base (or pull a newer tag) to update.

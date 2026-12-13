@@ -200,14 +200,59 @@ describe("a press that leaves the box unchecked changes the next press", () => {
     // press addresses the element itself, so it is the step right after the plain one.
     expect(py).toContain("async def frame_press(page) -> bool");
     expect(py).toContain("await loc.click(timeout=3000)");
-    // The last step is real X input, and it is skipped cleanly with no display or no tool.
-    expect(py).toContain("async def os_press(page, x: float, y: float, rng: random.Random) -> bool");
-    expect(py).toContain('if not os.environ.get("DISPLAY") or not shutil.which("xdotool"):');
-    expect(py).toContain('"xdotool",');
-    expect(py).toContain('"click",');
+    // The last step is real X input: it needs a display and the tool, and it says so when either is missing.
+    expect(py).toContain("async def os_press(page, x: float, y: float, rng: random.Random) -> tuple[bool, str]");
+    expect(py).toContain('await xdotool("mousedown", "1")');
+    expect(py).toMatch(/await xdotool\("mouseup", "1"\)/);
     // A frame press that finds no box still presses the page, and the row says so.
     expect(py).toContain("no box was found in a frame, so clicked");
-    expect(py).toContain("no operating-system press was possible, so clicked");
+    expect(py).toContain("no operating-system press was possible");
+  });
+
+  it("says in the row when the window-system press was skipped", () => {
+    // The step used to fail silently and fall back to a page press, which is the one press such a widget ignores: three of
+    // the owner's runs ended that way and the row never named it. The reason is now a fact of its own.
+    expect(py).toContain('OS_PRESS_NOTE = [""]');
+    expect(py).toContain("the operating-system press was skipped: the run has no display (DISPLAY is not set)");
+    expect(py).toContain("the operating-system press was skipped: xdotool is not installed in this image");
+    expect(py).toContain('if press_step == "os" and OS_PRESS_NOTE[0]:');
+    expect(py).toContain("bits.append(OS_PRESS_NOTE[0])");
+  });
+
+  it("proves the pointer is on the box before it presses", () => {
+    // Only real input sets `:hover`, so the page's own hover chain is the one readback that says where the window
+    // system's pointer really is. A hover that is off the box sends no press at all.
+    expect(py).toContain("HOVER_CHAIN_JS");
+    expect(py).toContain("document.querySelectorAll(':hover')");
+    expect(py).toContain('if not hover.get("widget"):');
+    expect(py).toContain("the window system's pointer landed on");
+    // The window origin is corrected by what the hover proved, once per run.
+    expect(py).toContain("OS_ORIGIN_SHIFT[0] += dx");
+    expect(py).toContain("OS_SHIFT_TRIED[0] = True");
+    // Move, prove, down, hold, up: a single `xdotool click` is not used any more.
+    const start = py.indexOf("async def os_press(");
+    const end = py.indexOf("def watch_challenge_status(");
+    expect(start).toBeGreaterThan(-1);
+    const press = py.slice(start, end);
+    const at = (needle: string) => press.indexOf(needle);
+    expect(at("await xdotool(\"mousemove\"")).toBeGreaterThan(-1);
+    expect(at("await hover_chain(page)")).toBeGreaterThan(at("await xdotool(\"mousemove\""));
+    expect(at('await xdotool("mousedown", "1")')).toBeGreaterThan(at("await hover_chain(page)"));
+    expect(at("await asyncio.sleep(rng.uniform(0.08, 0.16))")).toBeGreaterThan(at('await xdotool("mousedown", "1")'));
+    expect(at("await xdotool(\"mouseup\"")).toBeGreaterThan(at('await xdotool("mousedown", "1")'));
+    expect(press).not.toContain('"click"');
+  });
+
+  it("carries the evidence a refused window-system press is judged by", () => {
+    // Where the pointer really was, what the box says, whether a clearance cookie exists, and what Cloudflare answered
+    // the challenge frame: together they make the next step a decision.
+    expect(py).toContain("async def press_evidence(page, truth: dict | None) -> str");
+    expect(py).toContain("the pointer's hover chain was");
+    expect(py).toContain("cf_clearance is in the cookies");
+    expect(py).toContain("no cf_clearance cookie");
+    expect(py).toContain("the challenge frame's own request last answered HTTP");
+    expect(py).toContain("watch_challenge_status(page)");
+    expect(py).toContain("evidence_note = await press_evidence(page, truth)");
   });
 
   it("sends the read-back with every challenge event, and the driver keeps it", () => {

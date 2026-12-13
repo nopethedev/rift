@@ -17,7 +17,7 @@ on:
       base_version:
         description: "Base version to publish. docker/webdl/Dockerfile pins this exact tag."
         required: true
-        default: "1"
+        default: "2"
   push:
     branches: [main]
     paths:
@@ -45,7 +45,7 @@ jobs:
       - name: Image name and base version
         run: |
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}-webdl-base" >> "$GITHUB_ENV"
-          echo "BASE_VERSION=${{ github.event.inputs.base_version || vars.WEB_DL_BASE_VERSION || '1' }}" >> "$GITHUB_ENV"
+          echo "BASE_VERSION=${{ github.event.inputs.base_version || vars.WEB_DL_BASE_VERSION || '2' }}" >> "$GITHUB_ENV"
       - name: Say what this run publishes
         run: |
           echo "publishing ${IMAGE}:${BASE_VERSION} and ${IMAGE}:latest"

@@ -4,7 +4,7 @@
 # Python sidecar, and that browser needs the GTK/ALSA/NSS stack. If you do not need host downloads, use the normal
 # Dockerfile: it is smaller and needs none of this.
 #
-#   docker build -f docker/webdl/Dockerfile --build-arg BASE_VERSION=1 -t rift-webdl .
+#   docker build -f docker/webdl/Dockerfile --build-arg BASE_VERSION=2 -t rift-webdl .
 #   docker run -p 3000:3000 -p 4100:4100 -v rift-data:/app/data -v rift-media:/media rift-webdl
 #
 # This file holds the code and the app build only. Python, Camoufox with its browser build, ffmpeg, Xvfb and the NopeCHA
@@ -17,7 +17,7 @@
 # Sizes, after a pull:
 #
 #   docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl:<sha>      # whole image
-#   docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl-base:1     # the part that rarely moves
+#   docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl-base:2     # the part that rarely moves
 #   docker history --no-trunc ghcr.io/nopethedev/rift-webdl:<sha> | head               # the layers a patch adds
 #
 # The last command is the honest one for a patch pull: the layers above the base are what `docker pull` fetches when only
@@ -25,7 +25,7 @@
 #
 # See docs/DOWNLOADER.md.
 # syntax=docker/dockerfile:1
-ARG BASE_VERSION=1
+ARG BASE_VERSION=2
 FROM ghcr.io/nopethedev/rift-webdl-base:${BASE_VERSION} AS deps
 COPY package.json package-lock.json ./
 # The optional speech-to-text dependency ships binaries for every platform plus GPU libraries: keep only what this image
