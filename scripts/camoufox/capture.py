@@ -34,6 +34,7 @@ import asyncio
 import base64
 import json
 import os
+import platform
 import random
 import re
 import sys
@@ -950,6 +951,8 @@ async def press_widget(page, rng: random.Random, until: float, live: bool = Fals
     human: never a double click, never the same gap twice. In a live session (`live`) the admin's own click is checked
     before every press: it wins when it lands first, even in the middle of a round.
     """
+    if not page_alive(page):
+        return 0, page_gone_reason(), False
     await human_fidget(page, rng)
     point = await widget_point(page)
     if point is None:
@@ -967,7 +970,11 @@ async def press_widget(page, rng: random.Random, until: float, live: bool = Fals
         y = point[1] + rng.uniform(-2.0, 2.0)
         try:
             await move_to(page, x, y, rng)
-            await page.mouse.click(x, y)
+            await send_click(page, x, y)
+        except PageClosed as e:
+            # The page went away under the click: the round ends here and the run names the close as its reason.
+            log(f"the click on the tick box stopped: {e}")
+            return clicks, f"the page went away after {clicks} click(s)", admin
         except Exception as e:  # noqa: BLE001 - the page navigated on the last click: there is no box left to press
             # A press that never reached the page is named, never swallowed: the row and the log say it happened.
             log(f"the click on the tick box failed: {type(e).__name__}: {str(e).splitlines()[0][:120]}")
@@ -1126,6 +1133,8 @@ async def solve_challenge(
         )
         return state, reason, how, took
 
+    if not page_alive(page):
+        raise PageClosed(page_gone_reason())
     if not await challenge_present(page):
         return finish("none")
 
@@ -1176,6 +1185,12 @@ async def solve_challenge(
     last_shot = 0.0
     passes = 0
     while time.monotonic() < deadline:
+        # A page that closed cannot be clicked, and must never be read as "cleared" (a closed page has no title and no
+        # widget, which looks like a pass): the run ends here and names the close as its reason.
+        if not page_alive(page):
+            reason = page_gone_reason()
+            log(f"challenge: {reason}; the click path stops")
+            raise PageClosed(reason)
         # A live session: the admin's click can land at any moment, and it wins over the automatic rounds.
         if live and await poll_admin_click(page, "challenge"):
             last_click = "admin"
@@ -1441,6 +1456,77 @@ async def _viewport(page) -> tuple[float, float]:
     return 1280.0, 720.0
 
 
+class PageClosed(RuntimeError):
+    """The page or browser went away while the run was still working: no click can be sent into it."""
+
+
+# Why the page is gone, when it went without us closing it. Written from the browser's own close event, so the row can say
+# the real reason instead of a bare `Mouse.click` error.
+PAGE_CLOSED = [""]
+
+
+def page_alive(page) -> bool:
+    """True while this page can still take a click. A closed page or browser is never clicked into."""
+    try:
+        return not page.is_closed()
+    except Exception:  # noqa: BLE001 - a page with no connection is not alive
+        return False
+
+
+def page_gone_reason() -> str:
+    """The sentence for a page that went away: the browser's own word, or a plain fallback."""
+    return PAGE_CLOSED[0] or "the page was closed while the browser was still working"
+
+
+def watch_page_close(page) -> None:
+    """Record the moment the page closes under the run, so a click never finds out first.
+
+    The close can come from the browser process going away (a crash, a killed child, the container taking memory back).
+    `Mouse.click` on a closed page throws `TargetClosedError`, and that used to reach the row as if it were the reason the
+    challenge failed. From here the close is the reason, and it stops the click path instead of being thrown at it.
+    """
+
+    def closed(_page=None) -> None:
+        if not PAGE_CLOSED[0]:
+            PAGE_CLOSED[0] = "the page was closed while the browser was still working"
+            log("the page closed under the run: no more clicks are sent")
+
+    try:
+        page.on("close", closed)
+    except Exception:  # noqa: BLE001 - a page object already closed has no event emitter
+        pass
+
+
+async def closed_just_after(page, seconds: float = 1.0) -> bool:
+    """Did the page close just after an error?
+
+    A browser that dies reports the failing call first and its close event a moment later, so an error alone cannot tell a
+    real failure from a dead page. This waits that moment out and answers with the page's state, so the reason that travels
+    to the row is the close and not the protocol error it produced.
+    """
+    if PAGE_CLOSED[0] or not page_alive(page):
+        return True
+    end = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < end:
+        await asyncio.sleep(0.1)
+        if PAGE_CLOSED[0] or not page_alive(page):
+            return True
+    return False
+
+
+async def send_click(page, x: float, y: float) -> None:
+    """One real click, only while the page is alive. A close under the click becomes a named failure."""
+    if not page_alive(page):
+        raise PageClosed(page_gone_reason())
+    try:
+        await page.mouse.click(x, y)
+    except Exception as e:  # noqa: BLE001 - the page or the browser closed under this click
+        if not page_alive(page) or "has been closed" in str(e):
+            PAGE_CLOSED[0] = PAGE_CLOSED[0] or "the page was closed while the browser was clicking"
+            raise PageClosed(PAGE_CLOSED[0]) from e
+        raise
+
+
 async def apply_point(page, point: dict) -> bool:
     """Click a saved point, given as a fraction of the frame. False when the point is not usable."""
     try:
@@ -1450,13 +1536,16 @@ async def apply_point(page, point: dict) -> bool:
         return False
     if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
         return False
+    if not page_alive(page):
+        raise PageClosed(page_gone_reason())
     width, height = await _viewport(page)
     # Move like a person first, so the ring in the next frame sits where the click lands, then flash it.
     try:
         await page.mouse.move(x * width, y * height, steps=6)
     except Exception:  # noqa: BLE001 - a page mid-navigation has no pointer target
         pass
-    await page.mouse.click(x * width, y * height)
+    # Only a live page takes the click: a page that closed raises `PageClosed`, which names the close.
+    await send_click(page, x * width, y * height)
     try:
         await place_pointer(page, x, y)
         await page.evaluate("() => { if (window.__riftPointerFlash) window.__riftPointerFlash(); }")
@@ -1517,6 +1606,9 @@ async def live_click(page, rng: random.Random, deadline: float, purpose: str) ->
     rejected = False
     next_motion = time.monotonic()
     while time.monotonic() < end:
+        # The owner can close the page (or its browser can go away) while he decides: the wait then ends with the reason.
+        if not page_alive(page):
+            raise PageClosed(page_gone_reason())
         cmd = pending_click()
         if cmd:
             if not await apply_point(page, cmd):
@@ -1716,6 +1808,9 @@ async def wait_for_content(page, bound_s: float, rng: random.Random | None = Non
     # slow move must never be the reason that signal is missed. After that, the hand moves between two looks.
     next_move = started + 1.5
     while time.monotonic() - started < bound:
+        # A page that closed has no content and never will: end the wait with the close as the reason, not a full budget.
+        if not page_alive(page):
+            raise PageClosed(page_gone_reason())
         signal = await content_signal(page)
         if signal:
             return signal, round(time.monotonic() - started, 1)
@@ -1864,6 +1959,9 @@ async def run_attempt(
             emit({"type": "nopecha", "loaded": False, "detail": detail})
 
         page = await context.new_page()
+        # A fresh attempt starts with no close behind it, and the close of this page is news from the first moment.
+        PAGE_CLOSED[0] = ""
+        watch_page_close(page)
         emit_browser_started()
         await install_pointer(page)
         page.on("response", lambda r: asyncio.create_task(handle_response(r)))
@@ -1877,8 +1975,21 @@ async def run_attempt(
             return await watch_page(
                 page, context, url, start, requests, budget_s, settle_ms, click_text, rng, play=frames, frames=frames
             )
+        except PageClosed as e:
+            # The page went away mid-run: the row gets that sentence, and the exit code says the run failed (see main).
+            reason = str(e) or page_gone_reason()
+            emit_stage("extraction", safe_url(page) or url, reason)
+            emit({"type": "error", "message": reason})
+            log(f"stage extraction ({url}): {reason}")
+            return attempt_failure(page, requests, start, reason, "extraction", url)
         except Exception as e:  # noqa: BLE001 - a broken page names its stage instead of killing the process
-            reason = f"{type(e).__name__}: {str(e).splitlines()[0][:200]}"
+            # When the page is gone, that is the reason: the error under it is only a symptom (a goto or a click on a
+            # graph that no longer exists says "Invalid url" or "Mouse.click", and neither names the close).
+            reason = (
+                page_gone_reason()
+                if await closed_just_after(page)
+                else f"{type(e).__name__}: {str(e).splitlines()[0][:200]}"
+            )
             emit_stage("extraction", safe_url(page) or url, reason)
             log(f"stage extraction ({url}): {reason}")
             return attempt_failure(page, requests, start, reason, "extraction", url)
@@ -1954,7 +2065,12 @@ async def watch_page(
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=nav_ms)
     except Exception as e:  # noqa: BLE001 - a nav timeout is a reason, not a crash
-        reason = f"navigation failed after {round(time.monotonic() - started, 1)} s: {str(e).splitlines()[0][:200]}"
+        # A page that closed under the navigation is named as closed: the protocol error under it only says "Invalid url".
+        reason = (
+            page_gone_reason()
+            if await closed_just_after(page)
+            else f"navigation failed after {round(time.monotonic() - started, 1)} s: {str(e).splitlines()[0][:200]}"
+        )
         emit_stage("nav", url, reason)
         log(f"stage nav ({url}): {reason}")
         return attempt_failure(page, requests, started, reason, "nav", url)
@@ -2182,6 +2298,8 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
     answer: the endpoint URL is kept, and it is requested again once the page is cleared.
     """
     short = mask_url(target)
+    if not page_alive(page):
+        raise PageClosed(page_gone_reason())
     before = page.url
     response = await page.goto(target, wait_until="domcontentloaded", timeout=45_000)
     landed = page.url
@@ -2232,6 +2350,9 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
                 log(f"{short}: the browser could not clear it; asking the owner for one click")
                 await handoff(page, [], rng, "unsolved")
                 state = "solved" if not await challenge_present(page) else "unsolved"
+        # A page that closed during the challenge is named here: its next request would only fail with a protocol error.
+        if not page_alive(page):
+            raise PageClosed(page_gone_reason())
         # The endpoint is asked again, never the root the challenge bounced us to.
         if page.url.rstrip("/") != target.rstrip("/"):
             log(f"{short}: back to the endpoint, not {mask_url(page.url)}")
@@ -2299,7 +2420,10 @@ async def run_api_main(
     # The whole link call has one budget (deadline_ms, the source challenge budget). Attempts split what is left of it,
     # so a blocked challenge answers in seconds and never multiplies the wait by the number of attempts.
     hard_end = time.monotonic() + max(4.0, (deadline_ms or timeout_ms) / 1000.0)
+    # The last thing that went wrong, so a run that never answered says why instead of only "never returned JSON".
+    last_failure = ""
     for n in range(1, attempts + 1):
+        page = None
         left = hard_end - time.monotonic()
         if left <= 1.0:
             log("api attempts stopped: the challenge budget ran out")
@@ -2328,6 +2452,8 @@ async def run_api_main(
                 )
                 log("nopecha: not used on the source endpoint (the humanizer passes the cloudflare challenge)")
                 page = await context.new_page()
+                PAGE_CLOSED[0] = ""
+                watch_page_close(page)
                 emit_browser_started()
                 await install_pointer(page)
                 # The source step is watched too: the owner sees the page the API call really lands on. The pump stops
@@ -2395,8 +2521,16 @@ async def run_api_main(
                 log(f"api attempt {n}: {answered}/{len(urls)} JSON answer(s), challenge {state}")
                 if answered == len(urls):
                     return 0
+        except PageClosed as e:
+            last_failure = str(e) or page_gone_reason()
+            log(f"api attempt {n} failed: {last_failure}")
         except Exception as e:  # noqa: BLE001
-            log(f"api attempt {n} failed: {type(e).__name__}: {e}")
+            # A gone page is the reason; the error under it is only a symptom of the page being gone.
+            gone = page is not None and await closed_just_after(page)
+            last_failure = page_gone_reason() if gone else f"{type(e).__name__}: {str(e).splitlines()[0][:200]}"
+            log(f"api attempt {n} failed: {last_failure}")
+            if gone:
+                continue
             if browser_died_hard(e):
                 log("not retrying: the browser was killed (SIGKILL — out of memory); a second browser would die the same way")
                 emit(
@@ -2407,7 +2541,13 @@ async def run_api_main(
                     }
                 )
                 return 1
-    emit({"type": "error", "message": "the source API never returned JSON from a cleared session"})
+    emit(
+        {
+            "type": "error",
+            "message": "the source API never returned JSON from a cleared session"
+            + (f": the last attempt failed with {last_failure}" if last_failure else ""),
+        }
+    )
     return 1
 
 
@@ -2481,6 +2621,14 @@ async def main() -> int:
     # The first line of the run: which display the browser will use. The Node side repeats it if the sidecar dies.
     emit_start(headless)
     launch: dict = {"headless": headless, "humanize": humanize, "locale": locale}
+    # The canvas is drawn on this machine, so its readback stays stock (`canvas_noise=False`) and the identity claims this
+    # machine's own OS: a randomised canvas is what makes a browser read as a privacy-hardened Firefox, which Cloudflare
+    # treats as a reason to challenge. Nothing else about the fingerprint changes.
+    launch["canvas_noise"] = False
+    host_os = {"linux": "linux", "windows": "windows", "darwin": "macos"}.get(platform.system().lower())
+    if host_os:
+        launch["os"] = host_os
+    log(f"browser identity: {host_os or 'camoufox default'}, canvas readback stock (no noise)")
     # A small box must still hold one browser: no GPU work, no /dev/shm for shared surfaces, and a cache with a hard cap.
     # Without these a headed Camoufox grows until the container kills it (SIGKILL — "out of memory").
     launch["args"] = ["--disable-dev-shm-usage", "--disable-gpu"]
@@ -2562,6 +2710,13 @@ async def main() -> int:
 
     # Report the attempt with media; otherwise the last one (its HTML is still worth a look).
     best = max(results, key=lambda r: (r["media"], r["challenge"] == "solved"))
+    # A run that captured no page at all is a failure, never a success with an empty answer. Exit 0 here is what made a
+    # dead run read as "sidecar exited 0 before stage extraction": the exit code and the row must both say it failed.
+    if not best["html"] and not best["requests"]:
+        reason = (best.get("stage") or {}).get("reason") or best["reason"] or "the page was never captured"
+        log(f"no page was captured: {reason}")
+        emit({"type": "error", "message": reason})
+        return 1
     for request in best["requests"]:
         emit(request)
     emit({"type": "cookies", "value": best["cookies"]})

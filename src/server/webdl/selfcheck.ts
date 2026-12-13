@@ -651,8 +651,12 @@ function realChecks(browserPath: SelfCheckPath, state: RunState): SelfCheckCheck
           headless: browserPath === "headless",
           signal,
         };
-        const automatic = await capturePage({ ...captureOpts, timeoutMs: 12_000 });
-        if (pickOf(gateUrl, automatic)) throw new Error("the automatic search found a stream on the gated page: the miss is not proven");
+        // The automatic run is expected to find nothing, and a capture that reached no page now fails loudly (exit 1)
+        // instead of passing as a silent success: either answer proves the miss, as long as no stream was found.
+        const automatic = await capturePage({ ...captureOpts, timeoutMs: 12_000 }).catch((e: Error) => e);
+        if (!(automatic instanceof Error) && pickOf(gateUrl, automatic)) {
+          throw new Error("the automatic search found a stream on the gated page: the miss is not proven");
+        }
         const clicked = await capturePage({ ...captureOpts, timeoutMs: 25_000, calibration: { x: 0.1, y: 0.2, purpose: "extract" } });
         if (clicked.calibrationUsed !== "extract") throw new Error("the click at 10% / 20% did not open the player");
         const row = await saveCalibration({
