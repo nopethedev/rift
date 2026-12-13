@@ -101,6 +101,8 @@ interface Session {
   startedAt: number;
   waiting: boolean;
   clicked: boolean;
+  /** The page cleared on the browser's own click, not on one of the admin's: nothing of his is saved then. */
+  browserClicked: boolean;
   point: CalibrationPoint | null;
   frame: { data: string; url: string } | null;
   outcome: CalibrationView["outcome"];
@@ -182,6 +184,7 @@ export function startCalibration(input: {
     startedAt: Date.now(),
     waiting: false,
     clicked: false,
+    browserClicked: false,
     point: null,
     frame: null,
     outcome: "running",
@@ -210,16 +213,25 @@ export function startCalibration(input: {
       if (e.phase === "clicked") next.note = "the click went into the browser: the run continues";
       if (e.phase === "rejected") next.error = e.reason || "the click point was outside the frame";
       if (e.phase === "timeout") next.note = "no click arrived, so the session ended";
+      if (e.phase === "browser") next.browserClicked = true;
     },
   });
   next.capture = capture;
   next.done = capture.result
     .then(async (result) => {
       const worked = input.purpose === "challenge" ? result.challengeInfo?.how !== "unsolved" && result.challenge !== "unsolved" : result.requests.length > 0;
-      if (next.point && worked) {
+      if (next.point && worked && !next.browserClicked) {
         next.saved = await saveCalibration({ host: target.host, url: input.pageUrl, purpose: input.purpose, point: next.point });
         next.outcome = "saved";
         next.note = `saved the click for ${next.saved.pattern} (${input.purpose})`;
+      } else if (input.purpose === "challenge" && worked) {
+        // The page cleared on the browser's own click: no point of the admin's went in, so nothing is saved in his name.
+        // The late box is the case that matters: the spinner turned into a tick box while he was still looking.
+        const late = /appeared/i.test(result.challengeInfo?.note ?? "");
+        next.outcome = "failed";
+        next.note = late
+          ? "the browser clicked the tick box itself: it appeared late on the spinner page, so no point was saved — click the box yourself to save it"
+          : "the browser cleared the page with its own click: no point was saved";
       } else {
         next.outcome = "failed";
         next.note = next.point

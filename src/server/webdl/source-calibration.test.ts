@@ -99,10 +99,18 @@ describe("the sidecar applies the source click after its own attempt", () => {
   const py = readFileSync(path.join(process.cwd(), "scripts", "camoufox", "capture.py"), "utf8");
 
   it("keeps the early click for host pages only", () => {
-    // The early block in `solve_challenge` is skipped for a source call.
-    expect(py).toContain('if saved_point.get("purpose") == "challenge" and not calibration_after:');
+    // The early block in `solve_challenge` is skipped for a source call, and for a live calibration session: the stored
+    // point is exactly what the admin is there to replace.
+    expect(py).toContain('if saved_point.get("purpose") == "challenge" and not calibration_after and not live:');
     // So is the one that opens a host page before its own attempt.
     expect(py).toContain('and not JOB.get("calibrationAfter")');
+    expect(py).toContain('and not JOB.get("calibrate")');
+  });
+
+  it("holds a saved host click until a tick box is really on the page", () => {
+    // A spinner page has nothing to hit: the point waits for the box instead of burning the click budget on nothing.
+    expect(py).toContain("if await widget_point(page) is not None:");
+    expect(py).toContain("deferred_saved = True");
   });
 
   it("puts the point down once the automatic attempt has failed, then re-checks the page", () => {

@@ -18,7 +18,7 @@ is reported.
   {"type":"page","finalUrl":...,"title":...,"html":"...","challenge":"solved","userAgent":"..."}
   {"type":"cookies","value":"a=b; c=d"}
   {"type":"error","message":"..."}
-  {"type":"calibrate","phase":"waiting|clicked|rejected|timeout","url":...}   (live calibration session)
+  {"type":"calibrate","phase":"waiting|clicked|rejected|timeout|browser","url":...}   (live calibration session)
   {"type":"calibration","used":"challenge|extract","url":...}                 (a saved click was applied)
 
 The browser is never given the user's real identity: this is a fresh, throwaway profile per run. Exit code 0 means the
@@ -132,6 +132,8 @@ CHALLENGE_WATCH_NOTE = "no tick box yet, the spinner page is still checking — 
 CHALLENGE_LATE_WIDGET_NOTE = "the tick box appeared on the spinner page"
 # How often a spinner page looks again for a tick box, in seconds.
 WATCH_STEP_S = 1.0
+# How often a live calibration looks at the click queue and at the page, in seconds.
+LIVE_CLICK_POLL_S = 0.5
 # A self-resolving interstitial is watched in 1 s steps and photographed this often for the live panel.
 SELF_CHALLENGE_SHOT_S = 4.0
 # The click path's budget when the job names none (`WEB_DL_SOURCE_CHALLENGE_MS` on the Node side).
@@ -739,20 +741,25 @@ async def widget_point(page) -> tuple[float, float] | None:
     return await frame_widget_point(page)
 
 
-async def press_widget(page, rng: random.Random, until: float) -> tuple[int, str]:
+async def press_widget(page, rng: random.Random, until: float, live: bool = False) -> tuple[int, str, bool]:
     """One round of impatient clicking: move about, click the measured tick box a few times, move about again.
 
     The click always lands on the point measured a moment before it. The random movement happens before the aim, never
     between the aim and the click, so a real click is never carried away from the box. The gaps between the clicks are
-    human: never a double click, never the same gap twice.
+    human: never a double click, never the same gap twice. In a live session (`live`) the admin's own click is checked
+    before every press: it wins when it lands first, even in the middle of a round.
     """
     await human_fidget(page, rng)
     point = await widget_point(page)
     if point is None:
-        return 0, "no tick box could be measured on the page"
+        return 0, "no tick box could be measured on the page", False
     clicks = 0
+    admin = False
     for _ in range(rng.randint(*CLICKS_PER_ROUND)):
         if time.monotonic() >= until:
+            break
+        if live and await poll_admin_click(page, "challenge"):
+            admin = True
             break
         # A small jitter around the measured point, then the click: the pointer never wanders away from it.
         x = point[0] + rng.uniform(-2.0, 2.0)
@@ -771,7 +778,7 @@ async def press_widget(page, rng: random.Random, until: float) -> tuple[int, str
         # Between two clicks the hand moves away and comes back: an impatient person, not a double click.
         if rng.random() < 0.5:
             await human_fidget(page, rng, moves=1)
-    return clicks, f"the browser's humanizer clicked the tick box {clicks} time(s)"
+    return clicks, f"the browser's humanizer clicked the tick box {clicks} time(s)", admin
 
 
 async def tick_present(page) -> bool:
@@ -866,6 +873,14 @@ async def solve_challenge(
     saved_point = JOB.get("calibration") or {}
     calibration_after = bool(JOB.get("calibrationAfter"))
     saved_applied = False
+    # A live calibration session: the admin watches this page and may click it himself. His click is checked between
+    # every step, and the browser keeps working meanwhile, because the page can grow a tick box at any moment.
+    live = JOB.get("calibrate") == "challenge"
+    # Who pressed the box last, in a live session: the note must name the click that really ended the page, not his.
+    last_click = ""
+    late_box = False
+    # A saved host click waits for a measurable tick box: see the branch below.
+    deferred_saved = False
     if click_ms is None:
         click_end = deadline
     else:
@@ -876,6 +891,16 @@ async def solve_challenge(
         return round(time.monotonic() - started, 1)
 
     def finish(how: str) -> tuple[str, str, str, float]:
+        nonlocal reason
+        # A live session that ended on the browser's own click must not read as if the admin clicked: the page moved on
+        # under him, and that is what the note has to say.
+        if live and last_click == "browser" and state == "solved":
+            reason = (
+                "the browser clicked the tick box itself: it appeared late on the spinner page"
+                if late_box
+                else "the browser clicked the tick box itself"
+            )
+            emit({"type": "calibrate", "phase": "browser", "url": page.url, "purpose": "challenge"})
         took = seconds()
         log(f"challenge {how} in {took} s" + (f" ({reason})" if reason and how != "none" else ""))
         emit(
@@ -902,33 +927,55 @@ async def solve_challenge(
     log(f"challenge page: {note}")
     emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": seconds()})
 
-    # A saved calibration for this host goes first: the owner already proved where the tick box is. A source call is the
-    # exception: its saved click waits until the automatic attempt has failed, further down.
-    if saved_point.get("purpose") == "challenge" and not calibration_after:
-        if await apply_point(page, saved_point):
-            emit({"type": "calibration", "used": "challenge", "url": page.url})
+    # A saved calibration for this host goes first: the owner already proved where the tick box is. Two exceptions: a
+    # source call waits until its automatic attempt has failed (further down), and a live session never replays it at all
+    # (the stored point is exactly what the admin is there to replace).
+    if saved_point.get("purpose") == "challenge" and not calibration_after and not live:
+        # The point is a click at one real spot. On a spinner page it lands on nothing and its settle time eats the click
+        # budget before the box exists, so it goes down only when the box is measurable now; otherwise it waits for the box.
+        if await widget_point(page) is not None:
+            if await apply_point(page, saved_point):
+                emit({"type": "calibration", "used": "challenge", "url": page.url})
+                if await wait_challenge_cleared(page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))):
+                    state = "solved"
+                    clicked = True
+                    reason = "the saved calibration cleared it"
+                    return finish("click")
+                log("the saved calibration did not clear the challenge: carrying on with the automatic click")
+        else:
+            deferred_saved = True
+            log("the saved click waits: this page shows no tick box yet")
+
+    # A live session: the admin clicks the frame, and the same browser continues from that click. The wait watches the
+    # page too: the moment a real tick box appears the normal click path takes over, and his click still wins if it lands.
+    if live:
+        outcome = await live_click(page, deadline, "challenge")
+        if outcome == "admin":
             if await wait_challenge_cleared(page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))):
                 state = "solved"
                 clicked = True
-                reason = "the saved calibration cleared it"
+                last_click = "admin"
+                reason = "the admin clicked the tick box"
                 return finish("click")
-            log("the saved calibration did not clear the challenge: carrying on with the automatic click")
-
-    # A live session: the admin clicks the frame and the same browser continues from that click.
-    if JOB.get("calibrate") == "challenge":
-        if await live_click(page, deadline, "challenge") and await wait_challenge_cleared(
-            page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))
-        ):
-            state = "solved"
-            clicked = True
-            reason = "the admin clicked the tick box"
-            return finish("click")
+            last_click = "admin"
+            log("the admin's click did not clear the challenge: the browser carries on with its own clicks")
+        elif outcome == "widget":
+            log("the tick box is on the page: the browser clicks it while the admin still decides")
 
     # 2. Watch the page. A tick box is clicked, once it is really there and with its own budget; a spinner-only page is
     #    never clicked into the void, it is watched up to the whole deadline with a picture every few seconds.
     last_shot = 0.0
     passes = 0
     while time.monotonic() < deadline:
+        # A live session: the admin's click can land at any moment, and it wins over the automatic rounds.
+        if live and await poll_admin_click(page, "challenge"):
+            last_click = "admin"
+            clicked = True
+            reason = "the admin clicked the tick box"
+            if await wait_challenge_cleared(page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))):
+                state = "solved"
+                break
+            log("the admin's click did not clear the challenge: the browser carries on")
         # A tick box is watched with the cheap check: reading the page text costs seconds on a heavy page, and those
         # seconds are the click budget. Everything else keeps the full check.
         cleared_now = await challenge_gone(page) if kind == "widget" else not await challenge_present(page)
@@ -977,6 +1024,7 @@ async def solve_challenge(
             kind_now = await challenge_kind(page)
             if kind_now != kind:
                 late = kind == "self" and kind_now == "widget"
+                late_box = late_box or late
                 kind = kind_now
                 note = CHALLENGE_LATE_WIDGET_NOTE if late else challenge_note(kind)
                 reason = note
@@ -1009,6 +1057,18 @@ async def solve_challenge(
             break
 
         if kind == "widget":
+            # A saved host click that had to wait for the box goes down first, once the box is really there.
+            if deferred_saved and not saved_applied:
+                saved_applied = True
+                if await apply_point(page, saved_point):
+                    emit({"type": "calibration", "used": "challenge", "url": page.url})
+                    log("the tick box is on the page now: the saved click goes down first")
+                    if await wait_challenge_cleared(page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))):
+                        state = "solved"
+                        clicked = True
+                        reason = "the saved calibration cleared it"
+                        break
+                    log("the saved calibration did not clear the challenge: carrying on with the automatic click")
             now = time.monotonic()
             # A round is several clicks with human gaps, then a move around and a watch. A second round follows while
             # budget is left, so one click that does not clear the page is not the end. It never spins forever: the
@@ -1023,10 +1083,16 @@ async def solve_challenge(
                 break
             rounds += 1
             round_started = time.monotonic()
-            made, why = await press_widget(page, rng, min(click_end, deadline))
+            made, why, admin = await press_widget(page, rng, min(click_end, deadline), live)
             clicks += made
             clicked = clicked or made > 0
             reason = why
+            if live and made > 0:
+                last_click = "browser"
+            if admin:
+                last_click = "admin"
+                clicked = True
+                reason = "the admin clicked the tick box"
             log(
                 f"challenge round {rounds}/{MAX_CLICK_ROUNDS}: {why} "
                 f"in {int((time.monotonic() - round_started) * 1000)} ms, {int(max(0.0, click_end - time.monotonic()))} ms of the click budget left"
@@ -1054,6 +1120,7 @@ async def solve_challenge(
             log(f"challenge watch {passes}: no tick box yet ({int(time.monotonic() - started)} s)")
         else:
             kind = "widget"
+            late_box = True
             note = CHALLENGE_LATE_WIDGET_NOTE
             reason = note
             log(
@@ -1158,14 +1225,22 @@ async def wait_click(seconds: float) -> dict | None:
         return None
 
 
-async def live_click(page, deadline: float, purpose: str) -> bool:
-    """Pause, tell the admin to click the frame, apply the click, and say whether one arrived."""
-    emit({"type": "calibrate", "phase": "waiting", "url": page.url, "purpose": purpose})
-    log(f"waiting for the admin's click ({purpose})")
-    cmd = await wait_click(min(120.0, max(0.0, deadline - time.monotonic())))
+def pending_click() -> dict | None:
+    """The admin's click if one is waiting right now. Never blocks: this runs between other work."""
+    try:
+        return CLICKS.get_nowait()
+    except asyncio.QueueEmpty:
+        return None
+
+
+async def poll_admin_click(page, purpose: str) -> bool:
+    """Apply an admin click that is already waiting, without blocking. True when one went into the page.
+
+    A live session must stay clickable while the browser does its own work: the owner's click wins whenever it lands.
+    The empty check costs nothing when no click is waiting, so this is called between rounds and between clicks.
+    """
+    cmd = pending_click()
     if not cmd:
-        emit({"type": "calibrate", "phase": "timeout", "url": page.url, "purpose": purpose})
-        log("no click arrived: the calibration session ends")
         return False
     if not await apply_point(page, cmd):
         emit({"type": "calibrate", "phase": "rejected", "url": page.url, "purpose": purpose, "reason": "the point is outside the frame"})
@@ -1173,6 +1248,43 @@ async def live_click(page, deadline: float, purpose: str) -> bool:
         return False
     emit({"type": "calibrate", "phase": "clicked", "url": page.url, "purpose": purpose})
     return True
+
+
+async def live_click(page, deadline: float, purpose: str) -> str:
+    """Wait for the admin's click, and keep watching the page while the wait runs.
+
+    The page moves under the owner: Cloudflare shows a spinner first and mounts the tick box seconds later. A wait that
+    only reads the click queue leaves him watching a box nobody presses, so every short poll looks at the page too.
+
+    Returns `admin` (his click went into the page), `widget` (a real tick box is on the page now: the normal click path
+    takes it from here, with the same measured box, rounds and budget), `rejected` or `timeout`.
+    """
+    emit({"type": "calibrate", "phase": "waiting", "url": page.url, "purpose": purpose})
+    log(f"waiting for the admin's click ({purpose}); the page is watched too")
+    end = time.monotonic() + min(120.0, max(0.0, deadline - time.monotonic()))
+    rejected = False
+    while time.monotonic() < end:
+        cmd = pending_click()
+        if cmd:
+            if not await apply_point(page, cmd):
+                emit({"type": "calibrate", "phase": "rejected", "url": page.url, "purpose": purpose, "reason": "the point is outside the frame"})
+                log("the click point was outside the frame: ignored")
+                rejected = True
+            else:
+                emit({"type": "calibrate", "phase": "clicked", "url": page.url, "purpose": purpose})
+                return "admin"
+        # Between two polls: is there a tick box to click now? A spinner page grows one at a random moment.
+        if purpose == "challenge":
+            try:
+                if await widget_point(page) is not None:
+                    log("a tick box is on the page: the browser clicks it while the admin still decides")
+                    return "widget"
+            except Exception:  # noqa: BLE001 - a page mid-navigation has no DOM
+                pass
+        await asyncio.sleep(LIVE_CLICK_POLL_S)
+    emit({"type": "calibrate", "phase": "timeout", "url": page.url, "purpose": purpose})
+    log("no click arrived: the calibration session ends")
+    return "rejected" if rejected else "timeout"
 
 
 async def handoff(page, requests: list[dict], rng: random.Random, state: str) -> str:
@@ -1588,10 +1700,12 @@ async def watch_page(
     # hand-off: one saved click that matches must never cost him a second wait.
     signal, waited = "", 0.0
     saved_point = JOB.get("calibration") or {}
-    # A source call never puts the point down here: it waits for its own attempt to fail (see solve_challenge).
+    # A source call never puts the point down here: it waits for its own attempt to fail (see solve_challenge). A live
+    # calibration session never replays it either: the stored point is exactly what the admin is there to replace.
     if (
         saved_point.get("purpose") in ("challenge", "extract")
         and not JOB.get("calibrationAfter")
+        and not JOB.get("calibrate")
         and await apply_point(page, saved_point)
     ):
         signal, waited = await wait_for_content(page, min(10.0, content_budget))
@@ -1657,12 +1771,12 @@ async def watch_page(
     # No media request: a saved extraction click, a live one, or nothing. Both get the same extra wait afterwards.
     if not requests:
         saved = JOB.get("calibration") or {}
-        if saved.get("purpose") == "extract" and not JOB.get("calibrationAfter"):
+        if saved.get("purpose") == "extract" and not JOB.get("calibrationAfter") and not JOB.get("calibrate"):
             if await apply_point(page, saved):
                 emit({"type": "calibration", "used": "extract", "url": page.url})
                 await extra_media_wait(page, requests, (settle_ms / 1000) + 12, rng)
         elif JOB.get("calibrate") == "extract":
-            if await live_click(page, deadline, "extract"):
+            if await live_click(page, deadline, "extract") == "admin":
                 await extra_media_wait(page, requests, (settle_ms / 1000) + 12, rng)
 
     # A real job that is stuck: pause on this page and let the owner click. The same page goes on afterwards.
