@@ -55,10 +55,19 @@ ENV NODE_ENV=production \
     CAMOUFOX_SCRIPT=/app/scripts/camoufox/capture.py \
     CAMOUFOX_ADDONS=/opt/camoufox-addons/noptcha \
     WEB_DL_HEADLESS=true \
+    WEB_DL_VNC_PORT=6080 \
     WEB_DL_ENGINE=on
 ENV WHISPER_MODEL_DIR=/opt/whisper-models \
     WHISPER_CACHE_DIR=/whisper-models
 COPY docker/webdl/entrypoint.sh /usr/local/bin/rift-webdl-entrypoint
+
+# Screen sharing for the headed browser. x11vnc shows the Xvfb display and websockify serves it with noVNC, so the owner
+# can open the real browser in his own browser and press a challenge box himself with a real click. The entrypoint starts
+# them only when WEB_DL_HEADLESS=false and WEB_DL_VNC_PASSWORD is set; the packages sit here, in the thin layer, because a
+# feature the app can live without must not move the base tag.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends x11vnc novnc websockify \
+ && rm -rf /var/lib/apt/lists/*
 
 # voe-dl (https://github.com/p4ul17/voe-dl): Voe changes its player and breaks frozen copies of its decoder. So this
 # image carries no copy of that code: the newest `main` commit is installed here, into the same Python the Camoufox
@@ -126,7 +135,7 @@ RUN mkdir -p /app/data /app/.next/cache /media /transcode /music-cache /sink /la
  && (node scripts/fetch-whisper-model.mjs Xenova/whisper-tiny /opt/whisper-models || echo "Whisper model not baked in (offline build?): it is downloaded on first use") \
  && chown -R node:node /app/data /app/.next/cache /media /transcode /music-cache /sink /lavalink-config /opt/whisper-models /whisper-models
 USER node
-EXPOSE 3000 4100
+EXPOSE 3000 4100 6080
 # -g: a stop signal goes to the app and to Xvfb; the entrypoint starts Xvfb only when WEB_DL_HEADLESS=false.
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/rift-webdl-entrypoint"]
 # web: `npm start` (applies DB migrations, then next start) | worker: `npm run start:worker`

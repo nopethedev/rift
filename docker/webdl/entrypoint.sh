@@ -53,6 +53,57 @@ else
   exec "$@"
 fi
 
+# ---- Screen sharing: only in headed mode, and only with a password ----------------------------------------------------
+#
+# A challenge that a synthetic press never clears needs a person. With this the owner opens the real browser in his own
+# browser and clicks the tick box himself, and that click is a real click on the page. No password means no VNC: an open
+# screen is a remote keyboard on the container, so there is no default one.
+vnc_password="${WEB_DL_VNC_PASSWORD:-}"
+vnc_port="${WEB_DL_VNC_PORT:-6080}"
+vnc_pid=""
+ws_pid=""
+
+stop_vnc() {
+  if [ -n "$ws_pid" ]; then kill "$ws_pid" 2>/dev/null || true; fi
+  if [ -n "$vnc_pid" ]; then kill "$vnc_pid" 2>/dev/null || true; fi
+  if [ -n "$ws_pid" ]; then wait "$ws_pid" 2>/dev/null || true; fi
+  if [ -n "$vnc_pid" ]; then wait "$vnc_pid" 2>/dev/null || true; fi
+  ws_pid=""
+  vnc_pid=""
+}
+
+start_vnc() {
+  pass_file="/tmp/.rift-vnc-pass"
+  if ! x11vnc -storepasswd "$vnc_password" "$pass_file" >/dev/null 2>&1; then
+    echo "screen sharing: off (x11vnc could not write its password file)" >&2
+    return 0
+  fi
+  # `-localhost` keeps the raw VNC server on the loopback: only websockify reaches it, and it still asks for the password.
+  x11vnc -display "$display" -rfbauth "$pass_file" -rfbport 5900 -localhost -forever -shared -noxdamage -quiet &
+  vnc_pid=$!
+  sleep 0.5
+  if ! kill -0 "$vnc_pid" 2>/dev/null; then
+    echo "screen sharing: off (x11vnc exited: the display $display did not accept it)" >&2
+    vnc_pid=""
+    return 0
+  fi
+  websockify --web /usr/share/novnc "$vnc_port" 127.0.0.1:5900 &
+  ws_pid=$!
+  sleep 0.3
+  if ! kill -0 "$ws_pid" 2>/dev/null; then
+    echo "screen sharing: off (websockify exited: is port $vnc_port in use?)" >&2
+    stop_vnc
+    return 0
+  fi
+  echo "screen sharing: display $display on port $vnc_port (open /vnc.html on that port; the password is WEB_DL_VNC_PASSWORD)"
+}
+
+if [ -n "$vnc_password" ]; then
+  start_vnc
+else
+  echo "screen sharing: off (WEB_DL_VNC_PASSWORD is not set)"
+fi
+
 # Keep this script as the parent so Xvfb never outlives the app, and pass a stop signal on to both.
 # Stop Xvfb and never wait on it for more than about 5 s (a stuck server must not hold the container open).
 stop_xvfb() {
@@ -70,6 +121,7 @@ stop_xvfb() {
 app=""
 stop() {
   if [ -n "$app" ]; then kill -TERM "$app" 2>/dev/null || true; fi
+  stop_vnc
   stop_xvfb
 }
 trap stop TERM INT
@@ -80,5 +132,6 @@ exec 3<&0
 app=$!
 wait "$app" && status=0 || status=$?
 
+stop_vnc
 stop_xvfb
 exit "$status"

@@ -2630,6 +2630,10 @@ async def solve_challenge(
     OS_PRESS_NOTE[0] = ""
     OS_EVIDENCE[0] = {}
     evidence_note = ""
+    # A live session only: the last real press the page saw, and one sentence for the row. A click through VNC is a real
+    # click in the browser, so it is recorded by the same listener the window-system press uses.
+    human_note = ""
+    human_point: dict | None = None
 
     def seconds() -> float:
         return round(time.monotonic() - started, 1)
@@ -2651,6 +2655,78 @@ async def solve_challenge(
             return None
         width, height = await _viewport(page)
         return x * width, y * height
+
+    async def human_press() -> tuple[str, dict | None]:
+        """The last real press the page saw, and the spot it landed on as a fraction of the page.
+
+        A live calibration is the one place where a person presses the page himself, through VNC. Those presses are real
+        to the browser, so the same listener the window-system press uses records them. A press inside the challenge frame
+        is moved onto the page with that frame's own rectangle, because the saved spot is a fraction of the page and that
+        is the space every later press uses.
+        """
+        width = height = 0.0
+        try:
+            width, height = await _viewport(page)
+        except Exception:  # noqa: BLE001 - a page mid-navigation reports no size
+            pass
+
+        def fraction(x: float, y: float) -> dict | None:
+            if not width or not height or not (0.0 <= x <= width and 0.0 <= y <= height):
+                return None
+            return {"x": round(x / width, 4), "y": round(y / height, 4), "width": int(width), "height": int(height)}
+
+        frames: list[str] = []
+        top: list[str] = []
+        spot: dict | None = None
+        for place in _child_frames(page)[:8]:
+            try:
+                found = await place.evaluate("() => window.__riftPressEvents || []")
+            except Exception:  # noqa: BLE001 - a frame that went away took its record with it
+                continue
+            if not isinstance(found, list):
+                continue
+            seen = [item for item in found if isinstance(item, dict)]
+            if not seen:
+                continue
+            frames.append(event_summary(seen))
+            if spot is not None:
+                continue
+            for item in reversed(seen):
+                if not item.get("trusted") or item.get("type") not in ("mousedown", "click"):
+                    continue
+                try:
+                    handle = await place.frame_element()
+                    box = await handle.bounding_box()
+                except Exception:  # noqa: BLE001 - a detached frame has no box
+                    box = None
+                if not box:
+                    continue
+                spot = fraction(
+                    float(item.get("x") or 0) + float(box.get("x") or 0),
+                    float(item.get("y") or 0) + float(box.get("y") or 0),
+                )
+                if spot:
+                    break
+        try:
+            found = await page.evaluate("() => window.__riftPressEvents || []")
+        except Exception:  # noqa: BLE001 - a closed page has no record
+            found = None
+        if isinstance(found, list):
+            seen = [item for item in found if isinstance(item, dict)]
+            if seen:
+                top.append(event_summary(seen))
+                if spot is None:
+                    for item in reversed(seen):
+                        if not item.get("trusted") or item.get("type") not in ("mousedown", "click"):
+                            continue
+                        spot = fraction(float(item.get("x") or 0), float(item.get("y") or 0))
+                        if spot:
+                            break
+        if frames:
+            return f"a trusted press reached the challenge frame ({frames[-1]})", spot
+        if top:
+            return f"no trusted press reached the challenge frame; the page saw {top[-1]}", spot
+        return "no trusted press reached the page", spot
 
     def aim_line(record: dict) -> str:
         """One line for the last attempt: where the click aimed, where the pointer really was, and what was under it."""
@@ -2695,6 +2771,9 @@ async def solve_challenge(
                 bits.append(OS_PRESS_NOTE[0])
             if evidence_note:
                 bits.append(evidence_note)
+        if human_note:
+            # A live session: whether a real press reached the challenge frame. A VNC click shows up here.
+            bits.append(human_note)
         if how == "unsolved":
             if not clicks:
                 bits.append("the click budget ended with no tick box found")
@@ -2733,6 +2812,9 @@ async def solve_challenge(
                 press = f"clicked {clicks} time{plural}, the page cleared after the press{label}"
         took = seconds()
         log(f"challenge {how} in {took} s" + (f" ({reason})" if reason and how != "none" else ""))
+        # One line per challenge, cleared or not, with the trusted input the page saw in it.
+        if human_note:
+            log(f"challenge {how}: {human_note}")
         emit(
             {
                 "type": "challenge",
@@ -2789,7 +2871,35 @@ async def solve_challenge(
     # A live session: the admin clicks the frame, and the same browser continues from that click. The wait watches the
     # page too: the moment a real tick box appears the normal click path takes over, and his click still wins if it lands.
     if live:
+        # A click through VNC is a real press in the browser: record the presses the page sees, so the row can name the one
+        # that ended the challenge and keep the spot it landed on.
+        placed_events = await install_press_events(page)
+        log(f"calibration: press recording in {placed_events} place(s)")
         outcome = await live_click(page, rng, deadline, "challenge")
+        if outcome == "vnc":
+            # The page cleared while he was looking, and no click command came from the frame: his own click on the shared
+            # screen did it. Its spot is read from the press the page recorded, and the next run presses there.
+            state = "solved"
+            clicked = True
+            last_click = "admin"
+            human_note, human_point = await human_press()
+            if human_point:
+                emit(
+                    {
+                        "type": "calibrate",
+                        "phase": "clicked",
+                        "url": page.url,
+                        "purpose": "challenge",
+                        "point": human_point,
+                        "source": "vnc",
+                    }
+                )
+                log(
+                    f"the challenge cleared on a real click on the screen at {human_point['x']:.3f}, "
+                    f"{human_point['y']:.3f} of the page: that spot is kept for this host"
+                )
+            reason = "a real click on the shared screen cleared the challenge"
+            return finish("click")
         if outcome == "admin":
             if await wait_challenge_cleared(page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))):
                 state = "solved"
@@ -2826,6 +2936,25 @@ async def solve_challenge(
         cleared_now = await challenge_gone(page) if kind == "widget" else not await challenge_present(page)
         if cleared_now:
             state = "solved"
+            # A live session: the clear may be the owner's own click through VNC. Name it, and keep the spot it landed on.
+            if live and last_click != "browser" and not human_note:
+                human_note, human_point = await human_press()
+                if human_point:
+                    last_click = "admin"
+                    emit(
+                        {
+                            "type": "calibrate",
+                            "phase": "clicked",
+                            "url": page.url,
+                            "purpose": "challenge",
+                            "point": human_point,
+                            "source": "vnc",
+                        }
+                    )
+                    log(
+                        f"the challenge cleared on a real click on the screen at {human_point['x']:.3f}, "
+                        f"{human_point['y']:.3f} of the page: that spot is kept for this host"
+                    )
             log(f"challenge passed ({reason or 'no click was needed'})")
             break
         state = "unsolved"
@@ -2929,6 +3058,9 @@ async def solve_challenge(
                 # The new document has no ring until the init script runs: draw it and forget the old measurement.
                 await install_pointer(page)
                 await place_pointer(page)
+                if live:
+                    # The press record lived in the old document: a VNC click on the new one must be recorded too.
+                    await install_press_events(page)
                 last_point = None
                 box_seen_at = 0.0
             else:
@@ -3062,6 +3194,13 @@ async def solve_challenge(
             last_shot = time.monotonic()
             await emit_frame(page, "challenge")
         continue
+
+    if live and not human_note:
+        # One sentence for the row either way: the trusted input the page saw, so a silent frame reads as silent.
+        if last_click == "browser":
+            human_note = "the last trusted press in the challenge was the browser's own"
+        else:
+            human_note, _ = await human_press()
 
     # The last chance for the saved source click: a page whose automatic attempt ended without a full round (the click
     # budget was already spent) still gets it, once, and only while the challenge is really up.
@@ -3283,8 +3422,9 @@ async def live_click(page, rng: random.Random, deadline: float, purpose: str) ->
     only reads the click queue leaves him watching a box nobody presses, so every short poll looks at the page too, the
     hand keeps drifting, and the spinner's motion says when the widget is ready.
 
-    Returns `admin` (his click went into the page), `widget` (a real tick box is on the page now: the normal click path
-    takes it from here, with the same measured box, rounds and budget), `rejected` or `timeout`.
+    Returns `admin` (his click went into the page), `vnc` (a real click on the shared screen cleared the challenge),
+    `widget` (a real tick box is on the page now: the normal click path takes it from here, with the same measured box,
+    rounds and budget), `rejected` or `timeout`.
     """
     emit({"type": "calibrate", "phase": "waiting", "url": page.url, "purpose": purpose})
     log(f"waiting for the admin's click ({purpose}); the page is watched too")
@@ -3304,6 +3444,16 @@ async def live_click(page, rng: random.Random, deadline: float, purpose: str) ->
             else:
                 emit({"type": "calibrate", "phase": "clicked", "url": page.url, "purpose": purpose})
                 return "admin"
+        # A person pressing the tick box through VNC sends no click command: the page clears instead. That moment is when
+        # the wait ends, so his click is named and its spot kept while the page still remembers it. The press record says
+        # whether a real press did it: a page that cleared itself is not his click, and nothing is saved in his name.
+        if purpose == "challenge" and await challenge_gone(page):
+            top_events, frame_events = await press_events(page)
+            if any(item.get("trusted") for item in frame_events + top_events):
+                log("the challenge cleared while the admin was looking: a real click on the shared screen did it")
+                return "vnc"
+            log("the challenge cleared while the admin was looking, and no press reached the page: it cleared itself")
+            return "itself"
         # Between two polls: is there a tick box to click now? A spinner page grows one at a random moment, and the
         # spinner's motion is what says the widget has finished loading.
         if purpose == "challenge":

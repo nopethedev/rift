@@ -39,6 +39,14 @@ interface Resp {
   ffmpeg: { ffmpeg: string | null; ffprobe: string | null; worker: { hwaccels: string[] } | null };
   /** One row per downloader setting: the value in force, and whether it came from the database, the env or the default. */
   webdl?: WebdlEffective[];
+  /** The screen sharing of the headed browser, when the container runs it. */
+  vnc?: { running: boolean; port: number; display: string | null; note: string };
+}
+
+/** The address of the shared screen, on the host this page is already open on. */
+function vncUrl(port: number): string {
+  if (typeof window === "undefined") return `/vnc.html?autoconnect=1&resize=scale`;
+  return `${window.location.protocol === "https:" ? "https" : "http"}://${window.location.hostname}:${port}/vnc.html?autoconnect=1&resize=scale`;
 }
 
 const WHISPER_LANGS: [string, string][] = [["en", "English"], ["es", "Spanish"], ["fr", "French"], ["de", "German"], ["it", "Italian"], ["pt", "Portuguese"], ["nl", "Dutch"], ["ru", "Russian"], ["pl", "Polish"], ["tr", "Turkish"], ["ar", "Arabic"], ["hi", "Hindi"], ["ja", "Japanese"], ["ko", "Korean"], ["zh", "Chinese"], ["sv", "Swedish"], ["uk", "Ukrainian"], ["id", "Indonesian"]];
@@ -274,6 +282,22 @@ export default function SettingsPage() {
             variable of the same name; an empty field means &ldquo;use the environment variable, else the built-in
             default&rdquo;. The badge says which value is in force now.
           </p>
+          {data?.vnc && (
+            <p className="text-xs text-muted">
+              {data.vnc.running ? (
+                <>
+                  Screen sharing is on: open{" "}
+                  <a className="font-mono text-violet-300 underline" href={vncUrl(data.vnc.port)} target="_blank" rel="noreferrer">
+                    {vncUrl(data.vnc.port)}
+                  </a>{" "}
+                  on display {data.vnc.display} (password from WEB_DL_VNC_PASSWORD). A click there is a real click in the
+                  browser: press the tick box yourself, and the spot is saved for this host.
+                </>
+              ) : (
+                data.vnc.note
+              )}
+            </p>
+          )}
           <div className="grid gap-4 md:grid-cols-2">
             {(data?.webdl ?? []).map((w) => {
               const field = WEBDL_FIELD[w.key];

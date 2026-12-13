@@ -149,8 +149,18 @@ export interface CaptureOptions {
    * link came out). The page sends the click point with `click()`; the same browser continues from it.
    */
   calibrate?: "challenge" | "extract";
-  /** A calibration session changed phase (waiting for a click, clicked, rejected, timed out). */
-  onCalibrate?: (event: { phase: string; url: string; purpose?: string; reason?: string }) => void;
+  /**
+   * A calibration session changed phase (waiting for a click, clicked, rejected, timed out). A `clicked` event with a
+   * point and `source: "vnc"` is a real click the owner made on the shared screen, not one from the frame.
+   */
+  onCalibrate?: (event: {
+    phase: string;
+    url: string;
+    purpose?: string;
+    reason?: string;
+    point?: { x: number; y: number; width: number; height: number };
+    source?: "vnc";
+  }) => void;
   /**
    * Pause a real job on the page and wait for the owner's click (0 = off). The page stays open, so after a click that
    * works the same page gives the media request and the HTML: the job carries on where it stopped.
@@ -722,15 +732,27 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
           case "strategy":
             log.push(`strategy ${ev.name}: ${ev.outcome}`);
             break;
-          case "calibrate":
+          case "calibrate": {
             log.push(`calibration: ${String(ev.phase ?? "?")}`);
+            // A real click on the shared screen comes with the spot it landed on: the page sends it as page fractions,
+            // the same units a saved calibration uses.
+            const raw = ev.point as { x?: unknown; y?: unknown; width?: unknown; height?: unknown } | undefined;
+            const px = raw ? Number(raw.x) : NaN;
+            const py = raw ? Number(raw.y) : NaN;
+            const point =
+              raw && Number.isFinite(px) && Number.isFinite(py) && px >= 0 && px <= 1 && py >= 0 && py <= 1
+                ? { x: px, y: py, width: Number(raw.width) || 0, height: Number(raw.height) || 0 }
+                : undefined;
             opts.onCalibrate?.({
               phase: String(ev.phase ?? ""),
               url: String(ev.url ?? ""),
               purpose: ev.purpose ? String(ev.purpose) : undefined,
               reason: ev.reason ? String(ev.reason) : undefined,
+              point,
+              source: ev.source === "vnc" ? "vnc" : undefined,
             });
             break;
+          }
           case "calibration":
             calibrationUsed = ev.used === "extract" ? "extract" : "challenge";
             if (typeof ev.cleared === "boolean") calibrationCleared = ev.cleared;

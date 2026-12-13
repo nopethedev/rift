@@ -224,6 +224,16 @@ export function startCalibration(input: {
       if (e.phase === "rejected") next.error = e.reason || "the click point was outside the frame";
       if (e.phase === "timeout") next.note = "no click arrived, so the session ended";
       if (e.phase === "browser") next.browserClicked = true;
+      // A real click on the shared screen (VNC): the page cleared, and the press the page saw is the spot to keep. It is
+      // saved exactly like the admin's own frame click, so the next run presses there without him.
+      if (e.phase === "clicked" && e.source === "vnc" && e.point) {
+        next.point = e.point;
+        next.clicked = true;
+        next.note = "a real click on the shared screen cleared the page: saving that spot for this host";
+        console.log(
+          `[webdl] calibration ${next.id}: VNC click at ${e.point.x.toFixed(3)} x, ${e.point.y.toFixed(3)} y of the page`,
+        );
+      }
     },
     // The browser clicks the tick box on its own every few seconds while the admin decides. Each attempt is one line:
     // where it aimed, where the pointer really was, and what was under it. The panel shows the last one.

@@ -12,7 +12,12 @@ services:
     image: *image
     pull_policy: always
     restart: unless-stopped
-    ports: ["${RIFT_PORT:-3000}:3000"]
+    ports:
+      - "${RIFT_PORT:-3000}:3000"
+      # Screen sharing for the headed browser (WEB_DL_HEADLESS=false): the real Xvfb screen on port 6080. It starts only
+      # when WEB_DL_VNC_PASSWORD is set, and the password is asked when the page opens. Remove this line to keep the port
+      # closed; the downloader works the same without it.
+      - "${WEB_DL_VNC_PORT:-6080}:6080"
     # The downloader runs one headed Camoufox. It needs /dev/shm bigger than Docker's 64 MB default, plus about 1.5 GB:
     # without this the browser is SIGKILLed (usually "out of memory") in the middle of a resolve.
     shm_size: 1gb
@@ -23,6 +28,10 @@ services:
       WORKER_TOKEN: ${WORKER_TOKEN:?set WORKER_TOKEN in .env}
       TMDB_API_KEY: ${TMDB_API_KEY:-}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      # Headed mode plus this password turns on the screen sharing above. No password means no VNC, never a default one.
+      WEB_DL_HEADLESS: ${WEB_DL_HEADLESS:-true}
+      WEB_DL_VNC_PASSWORD: ${WEB_DL_VNC_PASSWORD:-}
+      WEB_DL_VNC_PORT: ${WEB_DL_VNC_PORT:-6080}
       # Rift Music: with `--profile lavalink` put LAVALINK_URL=http://lavalink:2333 (and LAVALINK_PASSWORD) in .env
       LAVALINK_URL: ${LAVALINK_URL:-}
       LAVALINK_PASSWORD: ${LAVALINK_PASSWORD:-youshallnotpass}

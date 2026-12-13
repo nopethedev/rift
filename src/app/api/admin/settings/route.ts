@@ -5,6 +5,7 @@ import { route, body, HttpError } from "@/server/api";
 import { getSettings, publicSettings, updateSettings, type Settings } from "@/server/settings";
 import { probeFfmpeg } from "@/server/transcode";
 import { applyWebdlSettings, nopechaKeyOrigin, webdlConfig, webdlEffective } from "@/server/webdl/config";
+import { vncView } from "@/server/webdl/vnc";
 
 const abs = z.string().trim().min(1).refine((p) => path.isAbsolute(p), "Must be an absolute path");
 
@@ -59,6 +60,8 @@ export const GET = route("admin", async () => ({
   ffmpeg: await probeFfmpeg(),
   // Which downloader value is in force for each setting (database, environment or built-in), with the secrets masked.
   webdl: webdlEffective(),
+  // The screen sharing of the headed browser: one line the owner can open and click through.
+  vnc: vncView(),
 }));
 
 export const PUT = route("admin", async ({ req }) => {
