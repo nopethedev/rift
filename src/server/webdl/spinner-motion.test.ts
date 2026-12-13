@@ -62,7 +62,7 @@ describe("the click is the end of a curved path", () => {
     );
     // The click is sent after the pointer reached the target: never mid-path.
     const finalHop = py.indexOf("await asyncio.wait_for(pointer_move(page, x, y, rng, steps=2), MOVEMENT_GUARD_S)");
-    const click = py.indexOf("await send_click(page, x, y)");
+    const click = py.indexOf("await send_click(page, x, y, rng)");
     expect(finalHop).toBeGreaterThan(-1);
     expect(click).toBeGreaterThan(finalHop);
   });

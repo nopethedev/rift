@@ -156,7 +156,7 @@ export interface ChallengeInfo {
   checked?: boolean | null;
   /** Did a Turnstile response token appear after the press? */
   token?: boolean;
-  /** The press that ran last: `plain`, `off-centre`, `space`, `enter`, `hold`, `frame`. */
+  /** The press that ran last: `plain`, `frame`, `off-centre`, `space`, `enter`, `hold`, `os`. */
   escalation?: string;
   /** What the generic engine found, in plain words: `found hls playlist, 1080p, 214 segments`. */
   generic?: string;

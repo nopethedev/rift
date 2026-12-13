@@ -28,7 +28,7 @@ interface Host {
   blockLinkUrl(key?: string): string;
   /** A source endpoint whose box ignores the first presses, so only the retry and the reload can clear it. */
   deadWidgetLinkUrl(key?: string): string;
-  /** A box that ignores a plain and an off-centre press, and ticks on a Space press or a held press. */
+  /** A box that ignores every short press, and ticks on a Space press or a long hold. */
   stubbornWidgetLinkUrl(key?: string): string;
   close(): Promise<void>;
 }
@@ -214,8 +214,8 @@ describe.skipIf(!LIVE)("one click every 5 s, each after a curved move onto the b
   it(
     "reads the box back after each press and escalates until one ticks it",
     async () => {
-      // The owner's last report: the aim is right and the box stays unchecked. This page refuses a plain click and an
-      // off-centre click at the centre; it ticks on a Space press after the box takes the focus.
+      // The owner's last report: the aim is right and the box stays unchecked. This page refuses every short press (the
+      // plain press, the frame press and the off-centre press); it ticks on a Space press after the box takes the focus.
       const capture = await run(host.stubbornWidgetLinkUrl("stubborn-live1"));
       const info = report("stubborn box", capture);
       if (!info) throw new Error("the capture reported no challenge result");
@@ -225,8 +225,9 @@ describe.skipIf(!LIVE)("one click every 5 s, each after a curved move onto the b
       expect(info.escalation).toBe("space");
       // Each refused press is read back in the owner's words, and the winning step is named.
       expect(log).toMatch(/press 1: clicked 1 time, checkbox still unchecked, no token/);
-      expect(log).toMatch(/press 2: clicked 2 times, checkbox still unchecked, no token, after a click 2 to 3 px off the centre inside the box/);
-      expect(log).toMatch(/clicked 3 times, the box is ticked/);
+      expect(log).toMatch(/after a click through the box's own frame/);
+      expect(log).toMatch(/after a click 2 to 3 px off the centre inside the box/);
+      expect(log).toMatch(/clicked \d+ times, the box is ticked/);
       expect(info.summary).toMatch(/after focus on the box and the Space key/);
       expect(capture.json[0]?.status).toBe(200);
     },

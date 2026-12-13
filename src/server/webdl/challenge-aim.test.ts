@@ -127,6 +127,12 @@ describe("the fixtures prove the cases", () => {
     expect(fixture).toContain("fixture-press");
   });
 
+  it("serves a box that a short press cannot tick", () => {
+    // The plain press holds for 70 to 160 ms: this box needs 250 ms, so the first press is refused and the next one
+    // has to be a different press. That is what the escalation order is proved on.
+    expect(fixture).toContain("if (Date.now() - downAt >= 250) accept();");
+  });
+
   it("serves a box that only a keyboard press or a held press ticks", () => {
     expect(fixture).toContain("const stubbornWidget = gate === \"stubborn\"");
     // The frame ignores a plain click and takes a Space press or a held press, so the escalation is proved by the box ticking.
@@ -150,14 +156,58 @@ describe("a press that leaves the box unchecked changes the next press", () => {
   });
 
   it("escalates in the order a person tries, and never repeats the refused press", () => {
-    expect(py).toContain('PRESS_STEPS = ("plain", "off-centre", "space", "enter", "hold", "frame")');
+    expect(py).toContain('PRESS_STEPS = ("plain", "frame", "off-centre", "space", "enter", "hold", "os")');
+    expect(py).toContain('"frame": "a click through the box\'s own frame"');
     expect(py).toContain('"space": "focus on the box and the Space key"');
-    expect(py).toContain('"hold": "a press held down for 120 to 200 ms"');
+    expect(py).toContain('"hold": "a press held down for 300 to 400 ms"');
+    expect(py).toContain('"os": "a press from the operating system through xdotool"');
     expect(py).toContain("step = PRESS_STEPS[min(escalation, len(PRESS_STEPS) - 1)]");
-    expect(py).toContain("escalation = min(escalation + 1, len(PRESS_STEPS) - 1)");
+    // A refused press moves to the next step, and the end of the list walks back one: the same press never runs twice.
+    expect(py).toContain("escalation = next_press_index(escalation)");
+    const order = ["plain", "frame", "off-centre", "space", "enter", "hold", "os"];
+    const steps = py.match(/PRESS_STEPS = \((.*)\)/);
+    expect(steps && JSON.parse(`[${steps[1]}]`)).toEqual(order);
     // A real press always ends an interval, with jitter and never a metronome.
     expect(py).toContain("CLICK_INTERVAL_JITTER = (0.75, 1.4)");
     expect(py).toContain("CLICK_INTERVAL_MIN_S = 3.2");
+  });
+
+  it("sends each press as a person does: rest, down, hold, up", () => {
+    // `Mouse.click` is an instant down and up, and the owner watched exactly that get ignored: the pointer was on the
+    // box and the box stayed unchecked. The one press every attempt uses now goes down, stays down and comes up.
+    const start = py.indexOf("async def send_click(");
+    const end = py.indexOf("async def apply_point(");
+    expect(start).toBeGreaterThan(-1);
+    const press = py.slice(start, end);
+    const at = (needle: string) => press.indexOf(needle);
+    expect(at("page.mouse.move(x, y, steps=2)")).toBeGreaterThan(-1);
+    expect(at("await asyncio.sleep(settle)")).toBeGreaterThan(at("page.mouse.move(x, y, steps=2)"));
+    expect(at("await page.mouse.down()")).toBeGreaterThan(at("await asyncio.sleep(settle)"));
+    expect(at("await asyncio.sleep(down_for)")).toBeGreaterThan(at("await page.mouse.down()"));
+    expect(at("await page.mouse.up()")).toBeGreaterThan(at("await asyncio.sleep(down_for)"));
+    // The waits are jittered every time, and the down time is a real hold and not zero.
+    expect(py).toContain("PRESS_SETTLE_S = (0.04, 0.12)");
+    expect(py).toContain("PRESS_HOLD_S = (0.07, 0.16)");
+    expect(py).toContain("HOLD_S = (0.3, 0.4)");
+    // `page.mouse.click` is gone from the press: nothing else is an instant down and up.
+    expect(py).not.toContain("await page.mouse.click(");
+    // A close under the press is still the named reason.
+    expect(press).toContain("raise PageClosed(PAGE_CLOSED[0]) from e");
+  });
+
+  it("presses inside the box's own frame first, then from the window system", () => {
+    // The page-level press computes a point in the page's viewport and hopes the frame puts the box there. The frame
+    // press addresses the element itself, so it is the step right after the plain one.
+    expect(py).toContain("async def frame_press(page) -> bool");
+    expect(py).toContain("await loc.click(timeout=3000)");
+    // The last step is real X input, and it is skipped cleanly with no display or no tool.
+    expect(py).toContain("async def os_press(page, x: float, y: float, rng: random.Random) -> bool");
+    expect(py).toContain('if not os.environ.get("DISPLAY") or not shutil.which("xdotool"):');
+    expect(py).toContain('"xdotool",');
+    expect(py).toContain('"click",');
+    // A frame press that finds no box still presses the page, and the row says so.
+    expect(py).toContain("no box was found in a frame, so clicked");
+    expect(py).toContain("no operating-system press was possible, so clicked");
   });
 
   it("sends the read-back with every challenge event, and the driver keeps it", () => {

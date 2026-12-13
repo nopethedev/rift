@@ -15,13 +15,15 @@ describe("a click never runs against a closed page", () => {
   it("checks the page before every click, and names a close instead of throwing Mouse.click", () => {
     expect(py).toContain("class PageClosed(RuntimeError)");
     expect(py).toContain("def page_alive(page) -> bool:");
-    expect(py).toContain("async def send_click(page, x: float, y: float) -> None:");
+    expect(py).toContain("async def send_click(");
     expect(py).toContain("raise PageClosed(page_gone_reason())");
     // The two click sites go through it: the saved/admin point and the tick box rounds.
     expect(py).toContain("await send_click(page, x * width, y * height)");
-    expect(py).toContain("await send_click(page, x, y)");
-    // One raw click is left, and it is inside `send_click` itself: no other place can click a closed page.
-    expect(py.split("await page.mouse.click(").length - 1).toBe(1);
+    expect(py).toContain("await send_click(page, x, y, rng)");
+    // No instant down and up is left anywhere: every press goes down, holds and comes up inside `send_click`.
+    expect(py.split("await page.mouse.click(").length - 1).toBe(0);
+    expect(py).toContain("await page.mouse.down()");
+    expect(py).toContain("await page.mouse.up()");
   });
 
   it("hears the close itself, on both browser paths, before a click finds out", () => {

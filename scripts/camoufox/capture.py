@@ -37,6 +37,7 @@ import os
 import platform
 import random
 import re
+import shutil
 import sys
 import threading
 import time
@@ -147,18 +148,43 @@ CLICK_INTERVAL_S = 5.0
 CLICK_INTERVAL_JITTER = (0.75, 1.4)
 CLICK_INTERVAL_MIN_S = 3.2
 # The press escalations, in the order a person tries them after a press that left the box unchecked. The first attempt is
-# the plain press that worked before; after that each attempt changes the press instead of repeating the same one.
-PRESS_STEPS = ("plain", "off-centre", "space", "enter", "hold", "frame")
+# the plain press; after that each attempt changes the press instead of repeating the same one: the box's own frame first
+# (it addresses the box in the frame's coordinates and not the page's), then a point off its centre, then the keyboard,
+# then a long hold, and last real X input from the window system when the run has a display.
+PRESS_STEPS = ("plain", "frame", "off-centre", "space", "enter", "hold", "os")
 PRESS_LABELS = {
     "plain": "a plain click on the box",
+    "frame": "a click through the box's own frame",
     "off-centre": "a click 2 to 3 px off the centre inside the box",
     "space": "focus on the box and the Space key",
     "enter": "focus on the box and the Enter key",
-    "hold": "a press held down for 120 to 200 ms",
-    "frame": "a click through the box's own frame",
+    "hold": "a press held down for 300 to 400 ms",
+    "os": "a press from the operating system through xdotool",
 }
+# The press itself: a hand rests on the box, presses, keeps the button down, then lets go. `Mouse.click` is an instant
+# down and up in the same millisecond, and the owner watched exactly that get ignored. Every wait is jittered.
+PRESS_SETTLE_S = (0.04, 0.12)
+PRESS_HOLD_S = (0.07, 0.16)
+# With the button down the hand sometimes shifts a pixel or two, and stays inside the box.
+PRESS_SHIFT_CHANCE = 0.5
 # How long a held press stays down, in seconds: a widget can ignore an instant down/up and take a press a person holds.
-HOLD_S = (0.12, 0.2)
+HOLD_S = (0.3, 0.4)
+# A press through `xdotool` is real X input, which is as trusted as it gets: it is the last step, and only under a display.
+OS_PRESS_TIMEOUT_S = 3.0
+# The randomness one press without an `rng` of its own uses, and the timings of the last press for the log.
+PRESS_RNG = random.Random()
+PRESS_LAST = [{}]
+
+
+def next_press_index(index: int) -> int:
+    """The press to try after `index` left the box unchecked: the next one, and never the same one twice in a row.
+
+    The order is `PRESS_STEPS`. At the end of the list the press walks back one step, so a page that refuses the last one
+    still sees a different press next time instead of the same press again.
+    """
+    if index + 1 < len(PRESS_STEPS):
+        return index + 1
+    return max(0, len(PRESS_STEPS) - 2)
 
 # The catalogue page: PrimeWire's own item page, rendered here so its script fills each source row with its gos link.
 # The root is the site's home page, where the search box lives; the search runs in this page because the site's own JS
@@ -1605,20 +1631,10 @@ async def box_in_frame(page):
     return None
 
 
-async def hold_click(page, x: float, y: float, rng: random.Random) -> None:
-    """One press that stays down for 120-200 ms: a widget that ignores an instant down/up takes a held press."""
-    if not page_alive(page):
-        raise PageClosed(page_gone_reason())
-    try:
-        await page.mouse.move(x, y, steps=2)
-        await page.mouse.down()
-        await asyncio.sleep(rng.uniform(*HOLD_S))
-        await page.mouse.up()
-    except Exception as e:  # noqa: BLE001 - the page or the browser closed under this press
-        if not page_alive(page) or "has been closed" in str(e):
-            PAGE_CLOSED[0] = PAGE_CLOSED[0] or "the page was closed while the browser was pressing the box"
-            raise PageClosed(PAGE_CLOSED[0]) from e
-        raise
+async def hold_click(page, x: float, y: float, rng: random.Random) -> dict:
+    """One press that stays down for 300-400 ms: a widget that ignores an instant down/up takes a held press."""
+    await send_click(page, x, y, rng, hold=HOLD_S)
+    return PRESS_LAST[0]
 
 
 async def key_press_box(page, key: str, point: tuple[float, float]) -> bool:
@@ -1659,7 +1675,11 @@ async def key_press_box(page, key: str, point: tuple[float, float]) -> bool:
 
 
 async def frame_press(page) -> bool:
-    """Click the tick box through its own frame element, at the element's own coordinates. False when none is found."""
+    """Click the tick box through its own frame element, at the element's own coordinates. False when none is found.
+
+    The page-level press computes a point in the page's viewport and hopes the frame puts the box there. A locator inside
+    the frame addresses the element itself, so a scaled, scrolled or offset frame still gets a press on its box.
+    """
     found = await box_in_frame(page)
     if not found:
         return False
@@ -1669,6 +1689,65 @@ async def frame_press(page) -> bool:
         return True
     except Exception:  # noqa: BLE001 - a frame that refuses the click is reported as no press
         return False
+
+
+VIEWPORT_ORIGIN_JS = """
+() => {
+  const chrome = Math.max(0, (window.outerWidth | 0) - (window.innerWidth | 0)) / 2;
+  const top = Math.max(0, (window.outerHeight | 0) - (window.innerHeight | 0));
+  return [Math.round(window.screenX + chrome), Math.round(window.screenY + top)];
+}
+"""
+
+
+async def viewport_origin(page) -> tuple[float, float] | None:
+    """Where the page's viewport starts on the screen, for a press the window system has to send.
+
+    The mouse's coordinates are CSS pixels of the inner viewport, and `xdotool` speaks screen pixels of the whole
+    desktop. The window's own position plus its border and chrome is the difference. None when the page will not say.
+    """
+    try:
+        found = await page.evaluate(VIEWPORT_ORIGIN_JS)
+        left, top = float(found[0]), float(found[1])
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no script
+        return None
+    return left, top
+
+
+async def os_press(page, x: float, y: float, rng: random.Random) -> bool:
+    """Press the box with real X input through `xdotool`. False when there is no display, tool or answer.
+
+    A page-level press is a synthetic event, and a widget that does not trust the page can ignore it. A press from the
+    window system arrives as an ordinary mouse event before the page's own script sees it, which is the one thing left to
+    try. It needs a display (the image runs headed under Xvfb) and the `xdotool` binary; without either it reports no
+    press and the caller falls back to a page-level one.
+    """
+    if not os.environ.get("DISPLAY") or not shutil.which("xdotool"):
+        return False
+    origin = await viewport_origin(page)
+    if origin is None:
+        return False
+    sx, sy = int(round(origin[0] + x)), int(round(origin[1] + y))
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "xdotool",
+            "mousemove",
+            str(sx),
+            str(sy),
+            "click",
+            "1",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.wait(), OS_PRESS_TIMEOUT_S)
+    except Exception as e:  # noqa: BLE001 - no tool, no display or a killed child leaves the page-level press
+        log(f"the operating-system press did not run: {type(e).__name__}: {str(e).splitlines()[0][:80]}")
+        return False
+    if proc.returncode != 0:
+        log(f"the operating-system press failed (xdotool exit {proc.returncode})")
+        return False
+    await asyncio.sleep(rng.uniform(0.06, 0.14))
+    return True
 
 
 async def click_onto(page, rng: random.Random, target: tuple[float, float], budget_s: float, step: str = "plain") -> str:
@@ -1725,25 +1804,39 @@ async def click_onto(page, rng: random.Random, target: tuple[float, float], budg
             f"the pointer reported itself at {int(pointer[0])} x, {int(pointer[1])} y after the move onto "
             f"{int(x)} x, {int(y)} y; the click still goes down on the aim point"
         )
-    if step == "hold":
-        await hold_click(page, x, y, rng)
-        log(f"pressed ({int(x)}, {int(y)}) and held it down; under the pointer: {landed}")
+    if step == "frame":
+        if await frame_press(page):
+            log(f"pressed the tick box through its own frame; under the pointer: {landed}")
+        else:
+            await send_click(page, x, y, rng)
+            log(f"no box was found in a frame, so clicked ({int(x)}, {int(y)}); under the pointer: {landed}")
     elif step == "off-centre":
-        await send_click(page, x, y)
+        await send_click(page, x, y, rng)
         log(f"pressed 2 to 3 px off the box centre at ({int(x)}, {int(y)}); under the pointer: {landed}")
     elif step in ("space", "enter"):
         key = "Space" if step == "space" else "Enter"
         await key_press_box(page, key, (x, y))
         log(f"focused the tick box and pressed {key}; under the pointer: {landed}")
-    elif step == "frame":
-        if await frame_press(page):
-            log(f"pressed the tick box through its own frame; under the pointer: {landed}")
+    elif step == "hold":
+        timings = await hold_click(page, x, y, rng)
+        log(
+            f"pressed ({int(x)}, {int(y)}) and held it down for {int(timings.get('down', 0) * 1000)} ms; "
+            f"under the pointer: {landed}"
+        )
+    elif step == "os":
+        if await os_press(page, x, y, rng):
+            log(f"pressed the tick box from the window system through xdotool; under the pointer: {landed}")
         else:
-            await send_click(page, x, y)
-            log(f"no box was found in a frame, so clicked ({int(x)}, {int(y)}); under the pointer: {landed}")
+            # No display, no `xdotool` or a refused call: the press still happens, with the hand that is left.
+            await send_click(page, x, y, rng)
+            log(f"no operating-system press was possible, so clicked ({int(x)}, {int(y)}); under the pointer: {landed}")
     else:
-        await send_click(page, x, y)
-        log(f"clicked ({int(x)}, {int(y)}) at the end of a curved move; under the pointer: {landed}")
+        await send_click(page, x, y, rng)
+        timings = PRESS_LAST[0]
+        log(
+            f"pressed ({int(x)}, {int(y)}) after a rest and held it {int(timings.get('down', 0) * 1000)} ms; "
+            f"under the pointer: {landed}"
+        )
     return landed
 
 def off_centre_point(target: tuple[float, float], rect: dict | None, rng: random.Random) -> tuple[float, float]:
@@ -2383,7 +2476,7 @@ async def solve_challenge(
         if truth.get("checked") or truth.get("token") or not truth.get("widget"):
             escalation = 0
         else:
-            escalation = min(escalation + 1, len(PRESS_STEPS) - 1)
+            escalation = next_press_index(escalation)
         log(f"press {clicks}: {press}")
         # The proof of this attempt, for the row, the live event and the picture the admin can open.
         aim = await aim_record(page, rounds, found, press_target, landed, evidence=CLICK_EVIDENCE[0], picture=picture)
@@ -2532,17 +2625,45 @@ async def closed_just_after(page, seconds: float = 1.0) -> bool:
     return False
 
 
-async def send_click(page, x: float, y: float) -> None:
-    """One real click, only while the page is alive. A close under the click becomes a named failure."""
+async def send_click(
+    page,
+    x: float,
+    y: float,
+    rng: random.Random | None = None,
+    hold: tuple[float, float] | None = None,
+) -> None:
+    """One press a person makes: rest on the point, go down, hold the button, then let go.
+
+    An instant down and up in the same millisecond is what a Turnstile box ignores: the owner watched the pointer sit on
+    the box and the box stay unchecked. A hand rests on the element first, keeps the button down for a moment, and lifts
+    it. Every wait is jittered, and the whole press is one guarded call, so a page or browser that closes under the press
+    still becomes `PageClosed` and not a mouse error.
+    """
     if not page_alive(page):
         raise PageClosed(page_gone_reason())
+    rng = rng or PRESS_RNG
+    settle = rng.uniform(*PRESS_SETTLE_S)
+    down_for = rng.uniform(*(hold or PRESS_HOLD_S))
+    shift = (0.0, 0.0)
+    if rng.random() < PRESS_SHIFT_CHANCE:
+        shift = (rng.choice((-2.0, -1.0, 1.0, 2.0)), rng.choice((-2.0, -1.0, 1.0, 2.0)))
     try:
-        await page.mouse.click(x, y)
-    except Exception as e:  # noqa: BLE001 - the page or the browser closed under this click
+        # Onto the exact point, a rest, then the button. Nothing goes down until the pointer has settled on the box.
+        await page.mouse.move(x, y, steps=2)
+        await asyncio.sleep(settle)
+        await page.mouse.down()
+        await asyncio.sleep(down_for)
+        if shift[0] or shift[1]:
+            # A hand is never perfectly still with the button down; the pointer stays well inside the box.
+            await page.mouse.move(x + shift[0], y + shift[1], steps=1)
+            await asyncio.sleep(rng.uniform(0.01, 0.03))
+        await page.mouse.up()
+    except Exception as e:  # noqa: BLE001 - the page or the browser closed under this press
         if not page_alive(page) or "has been closed" in str(e):
             PAGE_CLOSED[0] = PAGE_CLOSED[0] or "the page was closed while the browser was clicking"
             raise PageClosed(PAGE_CLOSED[0]) from e
         raise
+    PRESS_LAST[0] = {"settle": round(settle, 3), "down": round(down_for, 3), "shift": shift}
 
 
 async def apply_point(page, point: dict) -> bool:

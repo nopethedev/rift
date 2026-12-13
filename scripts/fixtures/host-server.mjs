@@ -348,8 +348,9 @@ window.__fixtureChallengeFor = ${JSON.stringify(to)};
 }
 
 /**
- * `/turnstile/stubborn`: a real tick box that ignores a plain click at its centre. It takes a Space/Enter key press or a
- * press held down for 100 ms or more. It proves the escalation order on a press that is refused, not only on a budget.
+ * `/turnstile/stubborn`: a real tick box that ignores a short press at its centre, which is what the plain press, the
+ * frame press and the off-centre press are. It takes a Space/Enter key press or a press held down for 250 ms or more. It
+ * proves the escalation order on a press that is refused, not only on a budget.
  */
 function turnstileStubbornPage() {
       return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Turnstile</title>
@@ -368,10 +369,10 @@ function accept() {
   tick.setAttribute('aria-checked', 'true');
   parent.postMessage('fixture-tick', '*');
 }
-// A plain click at the centre is ignored on purpose: nothing changes unless the press was held down long enough.
+// A short press at the centre is ignored on purpose: nothing changes unless the press was held down long enough.
 tick.addEventListener('mousedown', function () { downAt = Date.now(); report(); });
 tick.addEventListener('click', function () {
-  if (Date.now() - downAt >= 100) accept();
+  if (Date.now() - downAt >= 250) accept();
 });
 // A focused box takes the keyboard: the Space key or Enter is what a person presses when a click does nothing.
 tick.addEventListener('keydown', function (e) {
