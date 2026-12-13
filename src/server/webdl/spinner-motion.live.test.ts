@@ -22,6 +22,12 @@ interface Host {
   foreverSpinLinkUrl(key?: string): string;
   /** No tick box ever appears and the page never clears. */
   stuckLinkUrl(key?: string): string;
+  /** A challenge whose box sits in a frame drawn at 0.5 times (`scaled1`) or 2 times (`scaled2`). */
+  scaledLinkUrl(key?: string): string;
+  /** A video host page whose first answer is a 403 with a tick box, then the normal page. */
+  blockLinkUrl(key?: string): string;
+  /** A source endpoint whose box ignores the first presses, so only the retry and the reload can clear it. */
+  deadWidgetLinkUrl(key?: string): string;
   close(): Promise<void>;
 }
 
@@ -53,11 +59,23 @@ describe.skipIf(!LIVE)("one click every 5 s, each after a curved move onto the b
       headless: true,
     });
 
+  // A video host page: no endpoint, so the page itself is captured, and its block is handled before the extraction.
+  const runPage = (url: string) =>
+    capturePage({
+      pageUrl: url,
+      host: "fixture",
+      timeoutMs: 90_000,
+      attempts: 1,
+      settleMs: 800,
+      headless: true,
+    });
+
   const report = (label: string, capture: Awaited<ReturnType<typeof capturePage>>) => {
     const info = capture.challengeInfo;
     console.log(
       `[${label}] kind ${info?.kind} · ${info?.how} in ${info?.seconds} s · motion ${info?.motion} · ` +
-        `${info?.clicks ?? 0} click(s) · summary: ${info?.summary}\n  log: ${capture.log.slice(-6).join(" | ")}`,
+        `${info?.clicks ?? 0} click(s) · summary: ${info?.summary}\n` +
+        `  aim: ${JSON.stringify(info?.aim)}\n  log: ${capture.log.slice(-6).join(" | ")}`,
     );
     return info;
   };
@@ -113,6 +131,80 @@ describe.skipIf(!LIVE)("one click every 5 s, each after a curved move onto the b
       expect(info.summary).toMatch(/the click budget ended with no tick box found/);
       // A challenge page answers 403, never the link JSON.
       expect(capture.json[0]?.status).not.toBe(200);
+    },
+    150_000,
+  );
+
+  it(
+    "clicks the box in a frame drawn at half size and at double size",
+    async () => {
+      // The coordinate space the owner's miss looked like: the frame's page rect is not its own layout size, so a point
+      // measured inside it has to be mapped through the frame's scale. Both scales must land on the box.
+      for (const key of ["scaled1", "scaled2"]) {
+        const capture = await runPage(host.scaledLinkUrl(key));
+        const info = report(`scaled ${key}`, capture);
+        if (!info) throw new Error("the capture reported no challenge result");
+        expect(info.how).toBe("click");
+        expect(info.clicks ?? 0).toBeGreaterThanOrEqual(1);
+        // The page itself named the challenge under the aim point: the click did not fall on page chrome.
+        expect(info.aim?.onWidget).toBe(true);
+        expect(String(info.aim?.under ?? "")).toMatch(/iframe|tick/i);
+        expect(info.summary).toMatch(/curved move onto the box/);
+        // The page cleared, so its own script saw the click on the box.
+        expect(capture.html ?? "").toContain("/file/");
+      }
+    },
+    240_000,
+  );
+
+  it(
+    "keeps pressing past one click budget, and reloads when the box ignores the presses",
+    async () => {
+      // `dw`: the first presses do nothing. One budget of a few seconds ends unchecked, so the retry path runs; after a
+      // few failed budgets the page is reloaded and the challenge starts again with a fresh counter.
+      const capture = await capturePage({
+        pageUrl: host.deadWidgetLinkUrl("dw-retry1"),
+        host: "source",
+        json: [host.deadWidgetLinkUrl("dw-retry1")],
+        strategies: ["navigate"],
+        timeoutMs: 150_000,
+        deadlineMs: 150_000,
+        // Five seconds per budget: two presses are ignored, so the first budget ends unchecked, the retry runs, and a
+        // second failed budget makes the run reload the page and start the challenge again.
+        challengeClickMs: 5_000,
+        challengeOuterMs: 150_000,
+        attempts: 1,
+        settleMs: 800,
+        headless: true,
+      });
+      const info = report("dead widget", capture);
+      if (!info) throw new Error("the capture reported no challenge result");
+      expect(info.how).toBe("click");
+      // More than one budget was spent: a run that gives up after the first budget cannot clear this page.
+      expect(info.clicks ?? 0).toBeGreaterThanOrEqual(3);
+      // The reload path ran: the counter lives in a cookie, so it survives the reload and the row admits it.
+      expect(info.summary).toMatch(/the page was reloaded 1 time\(s\) to start the challenge again/);
+      const log = capture.log.join("\n");
+      // The budget before it ended unchecked and the next round started, which is the retry the row shortens to one line.
+      expect(log).toMatch(/the box is still unchecked after \d+ click\(s\); the next round starts/);
+      expect(log).toMatch(/reloading the page to start the challenge again/);
+      expect(capture.json[0]?.status).toBe(200);
+    },
+    240_000,
+  );
+
+  it(
+    "clears a 403 with a tick box before the page is read",
+    async () => {
+      // A video host page whose first answer is a block: the challenge handler runs first, and the file link is only read
+      // once it is clear. Every host uses this one path, so no adapter names the block.
+      const capture = await runPage(host.blockLinkUrl("block-live1"));
+      const info = report("403 then page", capture);
+      if (!info) throw new Error("the capture reported no challenge result");
+      expect(info.how).toBe("click");
+      expect(info.clicks ?? 0).toBeGreaterThanOrEqual(1);
+      expect(capture.log.join("\n")).toMatch(/the challenge handler runs before any extraction/);
+      expect(capture.html ?? "").toContain("/file/block-live1.mp4");
     },
     150_000,
   );

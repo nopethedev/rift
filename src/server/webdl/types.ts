@@ -142,8 +142,51 @@ export interface ChallengeInfo {
    * `4 clicks on a 5 s interval, each after a curved move onto the box · challenge cleared after 21.0 s`.
    */
   summary?: string;
+  /**
+   * The last click attempt, as the sidecar photographed it: the aim point, the pointer the page reported, and what the
+   * page says is under it. A miss is then a picture (`file`) and not only a sentence.
+   */
+  aim?: ChallengeAim;
   /** What the generic engine found, in plain words: `found hls playlist, 1080p, 214 segments`. */
   generic?: string;
+}
+
+/**
+ * One click attempt on a tick box, in the page's own units. `x`/`y` are the aim point in CSS pixels of the viewport (the
+ * same units the mouse moves in), so a wrong coordinate space shows up here as a pointer that is nowhere near the aim.
+ */
+export interface ChallengeAim {
+  /** Which attempt of the current round this was, from 1. */
+  n?: number;
+  /** The aim point: the measured box centre, or the frame point mapped into page pixels. */
+  x: number;
+  y: number;
+  /** The pointer position the page itself reported at the click, when it reported one. */
+  pointer?: [number, number];
+  /** What `elementFromPoint` returned under the aim point: `iframe[challenges.cloudflare.com]`, `div#tick`, `body`. */
+  under?: string;
+  /** True when that element belongs to the challenge widget, not page chrome and not our own pointer ring. */
+  onWidget?: boolean;
+  /** The inner viewport size, in CSS pixels. */
+  viewport?: [number, number];
+  /** The page's device pixel ratio at the shot. */
+  dpr?: number;
+  /** The viewport picture with the aim point drawn on it, as a path the admin can open. */
+  file?: string;
+}
+
+/**
+ * The row's sentence for one attempt: `aim 512x340 · pointer at 512x340 · under it iframe[…] · picture perf/…png`. Null
+ * when the sidecar sent no attempt, so a row with no photograph says nothing rather than an empty aim.
+ */
+export function aimSentence(aim: ChallengeAim | null | undefined): string | null {
+  if (!aim) return null;
+  const at = `${Math.round(aim.x)}x${Math.round(aim.y)}`;
+  const bits = [`aim ${at}`];
+  if (aim.pointer) bits.push(`pointer at ${Math.round(aim.pointer[0])}x${Math.round(aim.pointer[1])}`);
+  if (aim.under) bits.push(`under it ${aim.under}${aim.onWidget === false ? " (not the widget)" : ""}`);
+  if (aim.file) bits.push(`picture ${aim.file}`);
+  return bits.join(" · ");
 }
 
 /** The plain sentence for each kind of challenge page. Null for an unknown kind: the page said nothing about itself. */
@@ -207,8 +250,13 @@ export function challengeSentence(info: ChallengeInfo | null | undefined): strin
   const took = `${info.seconds.toFixed(1)} s`;
   const outcome = challengeOutcome(info, took);
   // The sidecar's own sentence about its clicks is appended to every outcome, so a row that never clicked says why
-  // without the container log: `no click was placed · the tick box was never found …`.
-  return info.summary ? `${outcome} · ${info.summary}` : outcome;
+  // without the container log: `no click was placed · the tick box was never found …`. The aim sentence follows it:
+  // where the pointer went and what the page saw under it, so a missed box is readable in the row itself.
+  const parts = [outcome];
+  if (info.summary) parts.push(info.summary);
+  const aim = aimSentence(info.aim);
+  if (aim) parts.push(aim);
+  return parts.join(" · ");
 }
 
 /** The words for one challenge outcome, without the sidecar's click sentence. */

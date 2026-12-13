@@ -382,8 +382,37 @@ interface FixtureHost {
   foreverSpinLinkUrl(key?: string): string;
   /** No tick box ever appears and the page never clears: the honest "nothing was clicked" case. */
   stuckLinkUrl(key?: string): string;
+  /** A video host page whose first answer is a 403 with a Turnstile: the challenge must clear it before the page is read. */
+  blockLinkUrl(key?: string): string;
+  /** The challenge page whose tick box sits in a frame scaled to 0.5 (`scaled…`) or 2 (`scaled2…`). */
+  scaledLinkUrl(key?: string): string;
+  /** A spinner that never stops above a box that ignores its first two presses: only a later press clears it. */
+  deadWidgetLinkUrl(key?: string): string;
   close(): Promise<void>;
 }
+
+/**
+ * The sidecar's record of one aim attempt: where it aimed, where the page says the pointer was, and what the page reports
+ * under that point. A miss is then a picture and a sentence, not a guess.
+ */
+interface AimRecord {
+  n?: number;
+  x?: number;
+  y?: number;
+  pointer?: [number, number];
+  under?: string;
+  onWidget?: boolean;
+  viewport?: [number, number];
+  dpr?: number;
+  /** The debug picture, beside the other run artifacts. */
+  file?: string;
+}
+
+/** The aim record of a challenge, read defensively: an older sidecar sends none. */
+const aimOf = (info: unknown): AimRecord | null => {
+  const aim = (info as { aim?: AimRecord } | null | undefined)?.aim;
+  return aim && typeof aim === "object" ? aim : null;
+};
 
 const ID = "abZBM";
 
@@ -639,6 +668,106 @@ function realChecks(browserPath: SelfCheckPath, state: RunState): SelfCheckCheck
           `${info.summary} · spinner motion ${info.motion} · ${moves} pointer moves · ` +
           `JSON 200 from the endpoint`
         );
+      },
+    },
+    {
+      id: "block-first",
+      name: "A 403 with a Turnstile: cleared before extraction",
+      path: browserPath,
+      run: async (signal) => {
+        const h = await host();
+        // The first answer to this video host page is a 403 with a challenge whose tick box sits in a frame. The page's
+        // own link may only be read after that challenge is cleared, never after a failed extraction.
+        const url = h.blockLinkUrl("block1");
+        const capture = await capturePage({
+          pageUrl: url,
+          host: FIXTURE_ID,
+          timeoutMs: 60_000,
+          attempts: 1,
+          settleMs: 800,
+          headless: browserPath === "headless",
+          signal,
+        });
+        const info = capture.challengeInfo;
+        if (capture.challenge !== "solved") throw new Error(`the 403 block was not cleared: ${challengeSentence(info)}`);
+        if (info?.how !== "click") throw new Error(`no click cleared the 403 page: ${challengeSentence(info)}`);
+        if (!/click/i.test(info.summary ?? "")) throw new Error(`the row does not name the click: ${challengeSentence(info)}`);
+        if (!/href="[^"]*\.mp4"/.test(capture.html)) {
+          throw new Error("the page was not read after the challenge: its file link is not in the capture");
+        }
+        return `${challengeSentence(info)} · the 403 page's file link was read after the challenge`;
+      },
+    },
+    {
+      id: "scaled-frame",
+      name: "Scaled frame: the click lands on the box",
+      path: browserPath,
+      run: async (signal) => {
+        const h = await host();
+        // The box sits in a frame that a CSS transform scales to half, then to double: its page rect and its own layout
+        // size disagree, so a click can land right in one space and miss in the other. Both must hit the box.
+        const notes: string[] = [];
+        for (const key of ["scaled1", "scaled2"]) {
+          const capture = await capturePage({
+            pageUrl: h.scaledLinkUrl(key),
+            host: FIXTURE_ID,
+            timeoutMs: 60_000,
+            attempts: 1,
+            settleMs: 800,
+            headless: browserPath === "headless",
+            signal,
+          });
+          const info = capture.challengeInfo;
+          const aim = aimOf(info);
+          if (capture.challenge !== "solved") throw new Error(`${key}: the page did not clear: ${challengeSentence(info)}`);
+          if (info?.how !== "click") throw new Error(`${key}: no click cleared it: ${challengeSentence(info)}`);
+          if (aim?.onWidget !== true) {
+            throw new Error(`${key}: the aim was not on the challenge widget (${aim?.under ?? "no aim recorded"}): ${challengeSentence(info)}`);
+          }
+          if (!/challenges\.cloudflare\.com|tick/i.test(aim.under ?? "")) {
+            throw new Error(`${key}: the element under the aim is not the box: ${aim.under ?? "nothing"}`);
+          }
+          notes.push(`${key}: aim ${aim.x ?? "?"} × ${aim.y ?? "?"} on ${aim.under}`);
+        }
+        return `${notes.join(" · ")} · both clicks landed on the box`;
+      },
+    },
+    {
+      id: "dead-widget",
+      name: "A box that ignores the first presses",
+      path: browserPath,
+      run: async (signal) => {
+        const h = await host();
+        // A spinner that never stops above a box that ignores its first two presses: a run that presses once and gives up
+        // stays blocked, so only a run that keeps pressing clears it.
+        const url = h.deadWidgetLinkUrl("dw1");
+        const capture = await capturePage({
+          pageUrl: url,
+          host: "source",
+          json: [url],
+          strategies: ["navigate"],
+          timeoutMs: 70_000,
+          deadlineMs: 70_000,
+          challengeClickMs: 30_000,
+          attempts: 1,
+          settleMs: 800,
+          headless: browserPath === "headless",
+          signal,
+        });
+        const info = capture.challengeInfo;
+        const aim = aimOf(info);
+        const answer = capture.json[0];
+        if (info?.how !== "click") throw new Error(`the page ignored the presses: ${challengeSentence(info)}`);
+        if ((info.clicks ?? 0) < 2) {
+          throw new Error(`only ${info.clicks ?? 0} click(s) went down, and the box ignores its first two: ${challengeSentence(info)}`);
+        }
+        if (aim?.onWidget !== true) {
+          throw new Error(`the aim was not on the challenge widget (${aim?.under ?? "no aim recorded"}): ${challengeSentence(info)}`);
+        }
+        if (answer?.status !== 200 || !(answer.body ?? "").trim().startsWith("[")) {
+          throw new Error(`the endpoint answered HTTP ${answer?.status ?? "nothing"}, not the link JSON`);
+        }
+        return `${info.summary} · aim on ${aim.under} · JSON 200 from the endpoint`;
       },
     },
     {

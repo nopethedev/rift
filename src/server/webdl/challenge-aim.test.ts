@@ -1,0 +1,129 @@
+/**
+ * Guards on the sidecar's aim point: what it measures, what it proves before a click, and what it records afterwards.
+ *
+ * The owner's page circled and never pressed the box. Each guard here names one of the facts that made that possible:
+ * a click on a point the page does not call the challenge, a point inside a scaled frame mapped as if it were not
+ * scaled, a ring of our own counted as a hit, and a run that stopped after a single click budget.
+ */
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+
+const py = readFileSync(path.join(process.cwd(), "scripts/camoufox/capture.py"), "utf8");
+const fixture = readFileSync(path.join(process.cwd(), "scripts/fixtures/host-server.mjs"), "utf8");
+
+describe("the aim point is measured and checked before a click", () => {
+  it("measures the box inside the frame, in the frame's own document", () => {
+    expect(py).toContain("async def frame_box(frame, selector: str)");
+    expect(py).toContain("const r = el.getBoundingClientRect();");
+    expect(py).toContain("async def frame_rect(frame) -> dict | None");
+    expect(py).toContain("element = await frame.frame_element()");
+    expect(py).toContain('inner = await frame.evaluate("() => [window.innerWidth, window.innerHeight]")');
+  });
+
+  it("maps a point through the frame's scale and its place on the page, in CSS pixels", () => {
+    expect(py).toContain("def map_frame_point(rect: dict, inner: tuple[float, float], local: tuple[float, float])");
+    expect(py).toContain("scale_x = rect[\"width\"] / width if width > 0 else 1.0");
+    expect(py).toContain("return rect[\"x\"] + local[0] * scale_x, rect[\"y\"] + local[1] * scale_y");
+    expect(py).toContain("The device pixel\n    ratio never enters here");
+  });
+
+  it("accepts a point only when the page names the challenge under it", () => {
+    expect(py).toContain("async def verified_target(page) -> dict | None");
+    expect(py).toContain("const sel = \"iframe[src*='challenges.cloudflare.com']");
+    expect(py).toContain("on_widget = bool(hit.get(\"widget\")) or under.startswith(\"iframe\")");
+    expect(py).toContain("if on_widget and not hit.get(\"ours\"):");
+  });
+
+  it("excludes our own ring from the hit test and hides it for the picture", () => {
+    expect(py).toContain("node.getAttribute('data-rift-pointer') !== null");
+    expect(py).toContain("data-rift-aim");
+    expect(py).toContain("pointer-events:none");
+    expect(py).toContain("await set_ring(page, False)\n        await aim_mark(page, x, y, True)");
+  });
+
+  it("re-measures instead of clicking a point that is not the challenge", () => {
+    expect(py).toContain("if not (hit.get(\"widget\") or str(hit.get(\"under\") or \"\").startswith(\"iframe\")):");
+    expect(py).toContain('spot_note = "the aim point was not on the challenge, so no click was placed"');
+    // The verified target is what the cadence clicks, and the plain measurement is only for detection.
+    expect(py).toContain("found = await verified_target(page)");
+    expect(py).toContain("return await measured_point(page)");
+  });
+});
+
+describe("every attempt leaves a record and a picture", () => {
+  it("writes a viewport PNG with the aim drawn on it, into the run's debug folder", () => {
+    expect(py).toContain("CHALLENGE_DEBUG_SUFFIX = \"-challenge\"");
+    expect(py).toContain("async def aim_shot(page, x: float, y: float, name: str) -> str");
+    expect(py).toContain("shot = await page.screenshot(type=\"png\", scale=\"css\", timeout=6000)");
+    // The picture is taken just before the click, so it can show the box under the aim and not the page after it.
+    expect(py).toContain('path = picture or await aim_shot(page, x, y, f"attempt-{n}.png")');
+    expect(py).toContain('picture = await aim_shot(page, target[0], target[1], f"attempt-{rounds}.png")');
+  });
+
+  it("records the rect, the pointer the page reports, what is under it and the viewport", () => {
+    expect(py).toContain("async def aim_record(");
+    expect(py).toContain("\"pointer\": [round(pointer[0], 1), round(pointer[1], 1)] if pointer else None,");
+    expect(py).toContain("\"under\": str(hit.get(\"under\") or \"unknown\")[:80],");
+    expect(py).toContain("\"viewport\": [facts[\"width\"], facts[\"height\"]],");
+    expect(py).toContain("\"rect\": (target or {}).get(\"rect\"),");
+  });
+
+  it("puts the last attempt in the row and the live event", () => {
+    expect(py).toContain("def aim_line(record: dict) -> str:");
+    expect(py).toContain("if aim:\n            bits.append(aim_line(aim))");
+    expect(py).toContain('"aim": aim,');
+    expect(py).toContain("pointer at {int(pointer[0])} x, {int(pointer[1])} y");
+  });
+
+  it("reads the device pixel ratio, the window and the scroll for the log", () => {
+    expect(py).toContain("async def pixel_facts(page) -> dict:");
+    expect(py).toContain("window.outerWidth | 0, window.outerHeight | 0]");
+    expect(py).toContain("f\"dpr {facts['dpr']:g}, viewport {facts['width']}x{facts['height']}, \"");
+  });
+});
+
+describe("the loop keeps trying past one budget", () => {
+  it("has an outer limit as a setting, a retry and a reload", () => {
+    expect(py).toContain("CHALLENGE_OUTER_MS_DEFAULT = 180_000");
+    expect(py).toContain('JOB.get("challengeOuterMs") or os.environ.get("WEB_DL_CHALLENGE_OUTER_MS")');
+    expect(py).toContain("async def reload_page(page) -> bool");
+    expect(py).toContain("if failed_rounds >= CHALLENGE_ROUNDS_BEFORE_RELOAD:");
+    expect(py).toContain("click_end = min(outer_end, time.monotonic() + round_s)");
+    expect(py).toContain("bits.append(f\"the page was reloaded {reloads} time(s) to start the challenge again\")");
+  });
+
+  it("checks the answer for a block before any extraction", () => {
+    expect(py).toContain("async def blocked_answer(page, response) -> str");
+    expect(py).toContain('if "challenge" in headers.get("cf-mitigated", "").lower():');
+    expect(py).toContain("blocked = await blocked_answer(page, response)");
+    expect(py).toContain("the challenge handler runs before any extraction");
+    // The source endpoint's own 403 goes through the same handler before its answer is read.
+    expect(py).toContain("if answer_status in (403, 503) and time.monotonic() < deadline:");
+  });
+
+  it("uses that one handler for every page it opens", () => {
+    // A host page and the source endpoint both call the same solver: a new host with a Turnstile needs no adapter.
+    const calls = [...py.matchAll(/await solve_challenge\(/g)].length;
+    expect(calls).toBeGreaterThanOrEqual(4);
+    expect(py).toContain("state, click_reason, _how, _secs = await solve_challenge(page, rng, deadline)");
+  });
+});
+
+describe("the fixtures prove the cases", () => {
+  it("serves a 403 with a tick box before the page", () => {
+    expect(fixture).toContain("function blockChallengePage(id)");
+    expect(fixture).toContain('fixture_block=1');
+  });
+
+  it("serves a box in a frame scaled to 0.5 and to 2", () => {
+    expect(fixture).toContain("function scaledChallengePage(id, origin)");
+    expect(fixture).toContain("const factor = /^scaled2/i.test(id) ? 2 : 0.5;");
+    expect(fixture).toContain("transform:scale(${factor})");
+  });
+
+  it("serves a box that ignores the first presses", () => {
+    expect(fixture).toContain("deadWidgetLinkUrl");
+    expect(fixture).toContain("fixture-press");
+  });
+});

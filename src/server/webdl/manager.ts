@@ -28,7 +28,7 @@ import { maskSourceUrl } from "./mask";
 import { clickHandoff, handoffSeconds, openHandoff, type HandoffHandle } from "./handoff";
 import { findCalibration, saveCalibration, SOURCE_CALIBRATION_HOST } from "./calibration";
 import { SOURCE_CLICK_CLEARED } from "./sources/session";
-import { challengeSentence, nopechaLine } from "./types";
+import { aimSentence, challengeSentence, nopechaLine, type ChallengeAim } from "./types";
 import { adapterForSourceName, mapSourceServers, type SourceServerView } from "./hosts";
 import { downloadFile } from "./transfer";
 import { JobQueue, browserConcurrencyFrom, maxJobsFrom, planSweep } from "./queue";
@@ -204,7 +204,7 @@ export interface RowSourceLive {
   onFrameError?: (reason: string) => void;
   handoffMs: number;
   /** The page was classified: the row says which Cloudflare page it met while it still waits. */
-  onChallenge?: (info: { note: string }) => void;
+  onChallenge?: (info: { note: string; aim?: ChallengeAim }) => void;
 }
 
 export async function linkFromSourceRow(key: string, live: RowSourceLive): Promise<SourceLink> {
@@ -233,6 +233,27 @@ export const tempFileFor = (downloadDir: string, id: string) => path.join(tempDi
  */
 export const frameFileFor = (downloadDir: string, id: string) => path.join(tempDirFor(downloadDir), `${id}.frame.jpg`);
 export const frameMetaFileFor = (downloadDir: string, id: string) => path.join(tempDirFor(downloadDir), `${id}.frame.json`);
+
+/**
+ * The folder the sidecar writes its challenge pictures to, relative to the repo: one viewport PNG per click attempt, with
+ * the aim point drawn on it. A missed click is then an image the admin can open, not only a sentence in the log.
+ */
+export const CHALLENGE_DEBUG_PREFIX = "perf/";
+
+/**
+ * The absolute path of one challenge picture the sidecar named, or null when the name is not a file under `perf/`.
+ *
+ * The admin page uses this to open the picture of a missed aim. Only a plain relative path that stays inside `perf/` is
+ * accepted: no absolute path, no `..`, no empty part, and the resolved file must really sit under `perf/`.
+ */
+export function challengeDebugFile(named: string | null | undefined): string | null {
+  const raw = (named ?? "").trim().replace(/\\/g, "/");
+  if (!raw.startsWith(CHALLENGE_DEBUG_PREFIX)) return null;
+  if (raw.split("/").some((part) => part === "" || part === "." || part === "..")) return null;
+  const root = path.resolve(process.cwd(), "perf");
+  const file = path.resolve(process.cwd(), raw);
+  return file.length > root.length + 1 && file.startsWith(root + path.sep) ? file : null;
+}
 
 /**
  * The failure a row shows. A challenge failure ends with the one thing the owner can do about it: open Calibrations.
@@ -727,8 +748,14 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
           handoffMs: handoffSeconds() * 1000,
           onHandoff,
           // The classification goes into the row at once: "challenge: waiting for cloudflare to clear itself (no
-          // checkbox on the page)" while it waits, instead of one silent minute.
-          onChallenge: (info: { note: string }) => void note(`challenge: ${info.note}`),
+          // checkbox on the page)" while it waits, instead of one silent minute. Each automatic click attempt adds its
+          // own line: the aim point, where the pointer really was, and what the page said was under it.
+          onChallenge: (info: { note: string; aim?: ChallengeAim }) => {
+            const sentence = aimSentence(info.aim);
+            const aim = sentence ? `${info.aim?.n ? `attempt ${info.aim.n} — ` : ""}${sentence}` : null;
+            if (aim) console.log(`[webdl] ${jobId}: ${aim}`);
+            void note(joinNotes([`challenge: ${info.note}`, aim]) ?? `challenge: ${info.note}`);
+          },
           session: (options: CaptureOptions) => (ctx.live = startCaptureSession(options)),
         };
         const r = input.source

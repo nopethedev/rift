@@ -34,11 +34,12 @@ describe("one attempt every 5 s", () => {
     expect(py).toContain("async def watch_between_clicks(page, rng: random.Random, seconds: float) -> bool");
     expect(py).toContain("motion_due and end - time.monotonic() >= CLICK_MOTION_ROOM_S");
     // The wait is never longer than the time to the next attempt, so it cannot delay one.
-    expect(py).toContain("wait_s = min(next_click_at, click_end, deadline) - now");
+    expect(py).toContain("wait_s = min(next_click_at, click_end, loop_end) - now");
   });
 
   it("measures the box afresh, then falls back to the last spot, then to the saved point", () => {
-    expect(cadence).toContain("fresh = await widget_point(page)");
+    // The verified target is the one the cadence clicks: a spot the page does not call the challenge is re-measured.
+    expect(cadence).toContain("found = await verified_target(page)");
     expect(cadence).toContain("target = fresh");
     expect(cadence).toContain("target = last_point or await saved_spot()");
     expect(py).toContain("async def saved_spot() -> tuple[float, float] | None");
@@ -63,7 +64,7 @@ describe("the click is the end of a curved path", () => {
 
   it("caps the move so the click always goes down on the interval", () => {
     expect(py).toContain("CLICK_PATH_MAX_S = 2.0");
-    expect(cadence).toContain("min(CLICK_PATH_MAX_S, max(0.6, min(click_end, deadline) - now))");
+    expect(cadence).toContain("min(CLICK_PATH_MAX_S, max(0.6, min(click_end, loop_end) - now))");
     // The path stops at the cap and the pointer goes straight onto the box: the click is never swallowed.
     expect(py).toContain("        if end - time.monotonic() <= 0:\n            break");
   });
@@ -102,7 +103,9 @@ describe("a run that never clicked says why", () => {
     expect(py).toContain(
       'f"{clicks} click{plural} on a {CLICK_INTERVAL_S:g} s interval, each after a curved move onto the box"',
     );
-    expect(py).toContain('"the click budget ended with the page still up" if clicks else "the click budget ended with no tick box found"');
+    expect(py).toContain('"the click budget ended with the page still up"');
+    expect(py).toContain('"the click budget ended with no tick box found"');
+    expect(py).toContain('"the outer limit ended with the box still unchecked"');
     expect(py).toContain('"summary": click_line(how) if how != "none" else ""');
   });
 

@@ -232,6 +232,19 @@ export function webdlRaw(key: WebdlSettingKey): string {
   return resolveOne(key, dbValues, process.env).raw;
 }
 
+/**
+ * How long the browser may keep working on one challenge page, across every click budget and every reload, in ms.
+ *
+ * This is the hard outer limit: a tick box that is still unchecked after one click budget no longer ends the run, the
+ * sidecar waits, clicks again and reloads the page. `WEB_DL_CHALLENGE_OUTER_MS`, default 180 s, clamped to 20..900 s.
+ * Env only on purpose: it is a safety limit for a stuck page, not a number a row changes day to day.
+ */
+export function challengeOuterMs(raw: string | undefined = process.env.WEB_DL_CHALLENGE_OUTER_MS): number {
+  const n = Math.floor(Number((raw ?? "").trim()));
+  if (!Number.isFinite(n) || n <= 0) return 180_000;
+  return Math.min(900_000, Math.max(20_000, n));
+}
+
 /** The database values of a `Settings` row, as text. Only keys the owner set are returned. */
 function dbValuesOf(settings: Partial<Settings>): Partial<Record<WebdlSettingKey, string>> {
   const out: Partial<Record<WebdlSettingKey, string>> = {};

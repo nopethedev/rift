@@ -14,7 +14,42 @@ import path from "node:path";
 import type { CapturedRequest, ChallengeInfo } from "./types";
 import { WebdlError } from "./types";
 import { boxProblem, readBoxSize } from "./resources";
-import { webdlConfig, webdlSidecarEnv } from "./config";
+import { challengeOuterMs, webdlConfig, webdlSidecarEnv } from "./config";
+
+/**
+ * The aim record the sidecar sent with a challenge event, or undefined.
+ *
+ * A record without a numeric aim point is dropped: a row must never print an aim it cannot trust, and the sidecar only
+ * sends this object once it has measured and photographed an attempt.
+ */
+function aimOf(value: unknown): ChallengeInfo["aim"] | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const x = Number(raw.x);
+  const y = Number(raw.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return undefined;
+  const pair = (v: unknown): [number, number] | undefined => {
+    if (!Array.isArray(v) || v.length !== 2) return undefined;
+    const a = Number(v[0]);
+    const b = Number(v[1]);
+    return Number.isFinite(a) && Number.isFinite(b) ? [a, b] : undefined;
+  };
+  const n = Number(raw.n);
+  const dpr = Number(raw.dpr);
+  const pointer = pair(raw.pointer);
+  const viewport = pair(raw.viewport);
+  return {
+    x,
+    y,
+    ...(Number.isFinite(n) ? { n } : {}),
+    ...(pointer ? { pointer } : {}),
+    ...(raw.under ? { under: String(raw.under) } : {}),
+    ...(typeof raw.onWidget === "boolean" ? { onWidget: raw.onWidget } : {}),
+    ...(viewport ? { viewport } : {}),
+    ...(Number.isFinite(dpr) ? { dpr } : {}),
+    ...(raw.file ? { file: String(raw.file) } : {}),
+  };
+}
 
 export interface CaptureOptions {
   pageUrl: string;
@@ -82,6 +117,11 @@ export interface CaptureOptions {
    * budget. A self-resolving interstitial is never cut by this: it may use the capture deadline.
    */
   challengeClickMs?: number;
+  /**
+   * The hard outer limit for the whole challenge loop, in ms (`WEB_DL_CHALLENGE_OUTER_MS`). The sidecar clicks on its
+   * interval, clicks again after a budget ends with the box unchecked, and reloads the page — all inside this limit.
+   */
+  challengeOuterMs?: number;
   /**
    * The page was classified (`waiting for cloudflare to clear itself (no checkbox on the page)`), so a row can say which
    * Cloudflare page it met while it is still waiting, not only when the call ends.
@@ -365,6 +405,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     calibrate: opts.calibrate ?? null,
     handoffMs: opts.handoffMs ?? 0,
     challengeClickMs: opts.challengeClickMs ?? 0,
+    challengeOuterMs: opts.challengeOuterMs ?? challengeOuterMs(),
     generic: opts.generic ?? false,
     playMs: opts.playMs ?? 0,
     humanize: process.env.WEB_DL_HUMANIZE !== "false",
@@ -518,6 +559,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
                 ...(Number(ev.moves ?? 0) > 0 ? { moves: Number(ev.moves) } : {}),
                 ...(ev.motion ? { motion: String(ev.motion) } : {}),
                 ...(ev.summary ? { summary: String(ev.summary) } : {}),
+                ...(aimOf(ev.aim) ? { aim: aimOf(ev.aim) } : {}),
               };
               log.push(`challenge: ${challengeInfo.how} in ${challengeInfo.seconds} s`);
             } else {

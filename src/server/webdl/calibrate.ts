@@ -14,6 +14,7 @@ import { HttpError } from "@/server/api";
 import { db } from "@/server/db";
 import { findAdapter } from "./hosts";
 import { lastPageForHost, pageUrlFromMagnet, type HostPage, type HostPageDeps } from "./calibrate-page";
+import { aimSentence, type ChallengeAim } from "./types";
 import { startCaptureSession, type CaptureSession } from "./engine";
 import {
   readPoint,
@@ -87,6 +88,11 @@ export interface CalibrationView {
   /** One plain line: what happened. */
   note: string | null;
   error: string | null;
+  /**
+   * The last click attempt the browser made on its own, in one line: the aim point, where the pointer was, and what the
+   * page said was under it. Null until an attempt goes down, so the panel says nothing rather than something made up.
+   */
+  aim: string | null;
   /** The calibration this session saved (only when the click worked). */
   saved: SavedCalibration | null;
 }
@@ -108,6 +114,7 @@ interface Session {
   outcome: CalibrationView["outcome"];
   note: string | null;
   error: string | null;
+  aim: string | null;
   saved: SavedCalibration | null;
   capture: CaptureSession | null;
   done: Promise<void> | null;
@@ -128,6 +135,7 @@ const idle = (): CalibrationView => ({
   outcome: null,
   note: null,
   error: null,
+  aim: null,
   saved: null,
 });
 
@@ -147,6 +155,7 @@ export function calibrationView(): CalibrationView {
     outcome: session.outcome,
     note: session.note,
     error: session.error,
+    aim: session.aim,
     saved: session.saved,
   };
 }
@@ -190,6 +199,7 @@ export function startCalibration(input: {
     outcome: "running",
     note: "opening the page in the browser",
     error: null,
+    aim: null,
     saved: null,
     capture: null,
     done: null,
@@ -214,6 +224,15 @@ export function startCalibration(input: {
       if (e.phase === "rejected") next.error = e.reason || "the click point was outside the frame";
       if (e.phase === "timeout") next.note = "no click arrived, so the session ended";
       if (e.phase === "browser") next.browserClicked = true;
+    },
+    // The browser clicks the tick box on its own every few seconds while the admin decides. Each attempt is one line:
+    // where it aimed, where the pointer really was, and what was under it. The panel shows the last one.
+    onChallenge: (info: { note: string; aim?: ChallengeAim }) => {
+      const sentence = aimSentence(info.aim);
+      if (!sentence) return;
+      const which = info.aim?.n ? `attempt ${info.aim.n} — ` : "";
+      next.aim = `${which}${sentence}`;
+      console.log(`[webdl] calibration ${next.id}: ${next.aim}`);
     },
   });
   next.capture = capture;

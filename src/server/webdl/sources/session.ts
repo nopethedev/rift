@@ -27,7 +27,7 @@ import { WebdlError, isWebdlError, type FrameSink } from "../types";
 import { fetchWithClearance, persistSourceFailure } from "./http";
 import { describeRequestFailure, proxyForSource } from "./errors";
 import { isChallengeBody, sourceFailureText, type JsonResponse, type PageJson } from "./types";
-import { CHALLENGE_IP_HINT, challengeKindNote, nopechaLine } from "../types";
+import { CHALLENGE_IP_HINT, aimSentence, challengeKindNote, nopechaLine } from "../types";
 import { maskSourceUrl } from "../mask";
 import { webdlRaw } from "../config";
 
@@ -423,7 +423,10 @@ export async function fetchJsonFromPage(
   // How many clicks and rounds the humanizer really spent, so a failed row can be compared with the next try.
   // The sidecar's own sentence about its clicks: a row that never clicked says why here, so the container log is never
   // needed to explain it.
-  const tried = info?.summary ? ` · ${info.summary}` : "";
+  const tried = [info?.summary, aimSentence(info?.aim)]
+    .filter((line): line is string => !!line)
+    .map((line) => ` · ${line}`)
+    .join("");
   const withPair = preset ? " (the saved clearance was used)" : "";
   // A page that only shows a spinner cannot be clicked by anyone: the likely reason is the container's address, and the
   // owner can act on that with his own proxy. Said as a hint, never as a cause we did not see.

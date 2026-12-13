@@ -195,6 +195,10 @@ function sourceChallengePage(apiPath, origin, gate) {
   // `late` mounts the box after 5 s (the owner's own page). `later` mounts it after 12 s, which is after the browser's
   // first look, so only a wait that looks again can ever click it.
   const lateDelay = gate === "later" ? 12000 : 5000;
+  // `dw` (dead widget): a spinner that never stops above a box inside a cross-origin frame that ignores its first two
+  // presses. Only a third click clears it, so a run that presses once and gives up stays blocked.
+  const deadWidget = gate === "deadw";
+  const boxFrameSrc = `${origin.replace("127.0.0.1", "localhost")}/turnstile/box`;
   const frameSrc = `${origin.replace("127.0.0.1", "localhost")}/turnstile/tick`;
   const clear =
     gate === "1"
@@ -205,7 +209,7 @@ function sourceChallengePage(apiPath, origin, gate) {
         ? "var spot = document.getElementById('spot');\nif (spot) spot.addEventListener('click', clearIt);"
         : selfOnly
           ? "setTimeout(clearIt, 8000);"
-        : twoRounds || lateBox || stuckSpin
+        : twoRounds || lateBox || stuckSpin || deadWidget
           ? ""
           : "setTimeout(clearIt, 900);";
   const late = lateBox
@@ -234,6 +238,28 @@ hot.addEventListener('click', function () {
   if (note) note.textContent = 'Still verifying... (' + presses + ' click(s))';
 });`
     : "";
+  // The dead widget: the box is a real frame from another origin, and the page counts the presses it reports. The first
+  // two presses do nothing; the third clears the challenge. The count lives in a cookie, so it survives a reload: the run
+  // that reloads the page still needs three presses in total, and the reload path is proven, not skipped.
+  const dead = deadWidget
+    ? `
+function pressesSoFar() {
+  var m = /(?:^|;\\s*)fixture_press=(\\d+)/.exec(document.cookie || '');
+  return m ? Number(m[1]) : 0;
+}
+addEventListener('message', function (e) {
+  if (e.data !== 'fixture-press') return;
+  var presses = pressesSoFar() + 1;
+  document.cookie = 'fixture_press=' + presses + '; path=/';
+  var note = document.getElementById('note');
+  if (note) note.textContent = 'Still verifying... (' + presses + ' press(es))';
+  if (presses >= 3) clearIt();
+});`
+    : "";
+  const deadFrame = deadWidget
+    ? `<iframe id="deadbox" title="Challenge" src="${boxFrameSrc}" style="position:absolute;left:540px;top:300px;width:300px;height:100px;border:0"></iframe>
+  <div id="note" style="position:absolute;left:540px;top:410px;font-size:13px;color:#888"></div>`
+    : "";
   const spinner = `<div id="checking" style="align-items:center;justify-content:center;flex-direction:column;gap:18px">
     <div id="ring" style="width:44px;height:44px;border:3px solid #555;border-top-color:#e6e6ee;border-radius:50%"></div>
     <div>Performing security verification</div>
@@ -247,6 +273,8 @@ hot.addEventListener('click', function () {
   // A spinner page, the late box page and the stuck page show only the loading icon; the owner's real shape shows the
   // icon still turning above a tick box that is already clickable.
   const widget = foreverSpin ? `${spinner}${tick}` : selfOnly || lateBox || manual || stuckSpin ? spinner : tick;
+  // The dead widget page shows the spinner and the box's own frame, and no page-level box of ours.
+  const widgetPage = deadWidget ? `${spinner}${deadFrame}` : widget;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Just a moment...</title>
 <style>${STAGE_CSS}
 #tick{position:absolute;left:600px;top:330px;width:28px;height:28px;border:2px solid #555;border-radius:4px;background:#17171f;cursor:pointer}
@@ -254,7 +282,7 @@ hot.addEventListener('click', function () {
 ${manual ? "#spot{position:fixed;left:50%;top:40%;width:34px;height:34px;margin:-17px 0 0 -17px;border:2px solid #555;border-radius:4px;background:#17171f;box-sizing:border-box;cursor:pointer}\n#spotlabel{position:fixed;left:calc(50% + 26px);top:calc(40% - 9px);font-size:15px;color:#ddd}" : ""}
 </style></head><body>
 <div id="stage">
-  ${widget}
+  ${widgetPage}
   ${manual ? '<div id="spot" role="presentation"></div><div id="spotlabel">Tap the box</div>' : ""}
 </div>
 <script>
@@ -263,7 +291,7 @@ function clearIt() {
   document.cookie = 'fixture_clear=1; path=/';
   location.replace('${apiPath}');
 }
-${clear}${rounds}${late}
+${clear}${rounds}${late}${dead}
 </script>
 </body></html>`;
 }
@@ -388,6 +416,89 @@ document.getElementById('tick').addEventListener('click', function () {
 </script></body></html>`;
 }
 
+/** `/turnstile/box`: a Turnstile-shaped box inside its own frame, from another origin. It reports every press and every
+ * click to the page around it, because a frame from another origin cannot touch that page itself. */
+function turnstileBoxPage() {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Turnstile</title>
+<style>html,body{margin:0;background:#fff;color:#222;font:13px system-ui,sans-serif}
+#tick{position:absolute;left:34px;top:44px;width:24px;height:24px;margin:0;border:2px solid #555;cursor:pointer}
+#label{position:absolute;left:68px;top:46px}</style></head><body>
+<input type="checkbox" id="tick" aria-label="Verify you are human">
+<div id="label">Verify you are human</div>
+<script>
+var tick = document.getElementById('tick');
+tick.addEventListener('mousedown', function () { parent.postMessage('fixture-press', '*'); });
+tick.addEventListener('click', function () { parent.postMessage('fixture-tick', '*'); });
+</script></body></html>`;
+}
+
+/**
+ * `/block/<id>`: a video host page whose FIRST answer is a 403 with a Cloudflare-shaped challenge, whose tick box sits in
+ * an inline frame. A click on the box sets the cookie and reloads; with the cookie the same URL answers the link page.
+ */
+function blockChallengePage(id) {
+  const frameDoc = `<input type="checkbox" id="tick" aria-label="Verify you are human"
+ style="position:absolute;left:34px;top:44px;width:24px;height:24px;margin:0;cursor:pointer">
+<div style="position:absolute;left:68px;top:46px;font:13px system-ui,sans-serif">Verify you are human</div>
+<script>document.getElementById('tick').addEventListener('click', function () {
+  document.cookie = 'fixture_block=1; path=/';
+  parent.location.reload();
+});</script>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Just a moment...</title>
+<style>${STAGE_CSS}</style></head><body>
+<div id="stage">
+  <div id="challenge-stage">
+    <iframe title="Challenge" style="position:absolute;left:560px;top:300px;width:300px;height:100px;border:0"
+      srcdoc="${escapeHtml(frameDoc)}"></iframe>
+  </div>
+</div>
+</body></html>`;
+}
+
+/** `/block/<id>` after the challenge: the normal link page, which holds the file link the extraction reads. */
+function blockLinkPage(id) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Fixture link ${escapeHtml(id)}</title>
+<style>${STAGE_CSS}</style></head><body>
+<div id="stage"><h1>Download ${escapeHtml(id)}</h1>
+<a id="file" href="/file/${encodeURIComponent(id)}.mp4">Download the file</a></div>
+</body></html>`;
+}
+
+/**
+ * `/scaled/<key>`: a challenge page whose tick box sits in a frame wrapped in a CSS transform: `scaled…` is scaled to 0.5,
+ * `scaled2…` to 2. The frame's page rect is then not its own layout size, which is the case that made a curved move end
+ * on the right CSS point while the click went down somewhere else.
+ */
+function scaledChallengePage(id, origin) {
+  const factor = /^scaled2/i.test(id) ? 2 : 0.5;
+  const left = factor === 2 ? 300 : 560;
+  const top = factor === 2 ? 150 : 300;
+  const src = `${origin.replace("127.0.0.1", "localhost")}/turnstile/box`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Just a moment...</title>
+<style>${STAGE_CSS}</style></head><body>
+<div id="stage">
+  <div id="challenge-stage"></div>
+  <div id="scaled" style="position:absolute;left:${left}px;top:${top}px;width:300px;height:100px;transform:scale(${factor});transform-origin:0 0">
+    <iframe title="Challenge" src="${src}" style="width:300px;height:100px;border:0"></iframe>
+  </div>
+</div>
+<script>
+addEventListener('message', function (e) {
+  if (e.data !== 'fixture-tick') return;
+  document.cookie = 'fixture_scale=1; path=/';
+  location.reload();
+});
+</script></body></html>`;
+}
+
+/** `/scaled/<key>` once the box was clicked: the page the browser then works on, with a real video element. */
+function scaledPlainPage(id) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Fixture ${escapeHtml(id)}</title>
+<style>${STAGE_CSS}</style></head><body>
+<div id="stage"><video controls width="1280" height="720" src="/file/${encodeURIComponent(id)}.mp4"></video></div>
+</body></html>`;
+}
+
 /** `/blocked/<id>`: the challenge text never goes away and no player ever appears. */
 function blockedPage(id) {
   return `<!doctype html><html><head><meta charset="utf-8"><title>Fixture blocked ${escapeHtml(id)}</title>
@@ -486,7 +597,9 @@ export async function startFixtureHost(opts = {}) {
                     ? "forever"
                     : /^stuck/i.test(key)
                       ? "stuck"
-                      : /^later/i.test(key)
+                      : /^dw/i.test(key)
+                    ? "deadw"
+                    : /^later/i.test(key)
                         ? "later"
                         : /^late/i.test(key)
                           ? "late"
@@ -553,6 +666,40 @@ export async function startFixtureHost(opts = {}) {
     if (kind === "turnstile" && segments[1] === "tick") {
       const body = Buffer.from(turnstileTickPage(), "utf8");
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store" });
+      return res.end(body);
+    }
+
+    // The box inside its own frame: the page around it hears each press and each click as a message.
+    if (kind === "turnstile" && segments[1] === "box") {
+      const body = Buffer.from(turnstileBoxPage(), "utf8");
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store" });
+      return res.end(body);
+    }
+
+    // A video host page that answers 403 with a challenge first: the same URL is the link page once the cookie is set.
+    if (kind === "block") {
+      const cleared = /(?:^|;\s*)fixture_block=1/.test(req.headers.cookie ?? "");
+      const body = Buffer.from(cleared ? blockLinkPage(id) : blockChallengePage(id), "utf8");
+      res.writeHead(cleared ? 200 : 403, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": body.length,
+        "Cache-Control": "no-store",
+        ...(cleared ? {} : { "cf-mitigated": "challenge" }),
+      });
+      return res.end(body);
+    }
+
+    // The challenge whose tick box sits in a scaled frame: the page around it clears on the frame's own message.
+    if (kind === "scaled") {
+      const origin = `http://${req.headers.host ?? "127.0.0.1"}`;
+      const cleared = /(?:^|;\s*)fixture_scale=1/.test(req.headers.cookie ?? "");
+      const body = Buffer.from(cleared ? scaledPlainPage(id) : scaledChallengePage(id, origin), "utf8");
+      res.writeHead(cleared ? 200 : 403, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": body.length,
+        "Cache-Control": "no-store",
+        ...(cleared ? {} : { "cf-mitigated": "challenge" }),
+      });
       return res.end(body);
     }
 
@@ -646,6 +793,21 @@ export async function startFixtureHost(opts = {}) {
     foreverSpinLinkUrl: (key = "forever1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     /** The link call that never shows a tick box and never clears: the honest "nothing was clicked" case. */
     stuckLinkUrl: (key = "stuck1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
+    /**
+     * A video host page whose first answer is a 403 with a Cloudflare challenge (its tick box sits in a frame), and which
+     * answers the normal link page once that box is clicked: the block that must be met before any extraction.
+     */
+    blockLinkUrl: (key = "block1") => `${origin}/block/${encodeURIComponent(key)}`,
+    /**
+     * The challenge page whose tick box sits in a frame scaled to 0.5 (`scaled…`) or to 2 (`scaled2…`): the page rect and
+     * the frame's own layout size disagree, which is the coordinate case that made a click miss the box.
+     */
+    scaledLinkUrl: (key = "scaled1") => `${origin}/scaled/${encodeURIComponent(key)}`,
+    /**
+     * The source page whose spinner never stops above a box that ignores its first two presses: only a run that presses
+     * more than once clears it.
+     */
+    deadWidgetLinkUrl: (key = "dw1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     /** The link call that 302s to the site root, where a click-only challenge waits: the redirected-endpoint case. */
     redirectedLinkUrl: (key = "redir1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     close: () =>

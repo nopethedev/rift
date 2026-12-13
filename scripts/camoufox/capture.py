@@ -151,6 +151,16 @@ MOVEMENT_GUARD_S = 1.5
 # The spinner reading takes this long at most, and only in a wait that has this much room. It is text for the row.
 CLICK_MOTION_GUARD_S = 1.6
 CLICK_MOTION_ROOM_S = 1.9
+# The whole challenge loop, not one click budget. A box that is still unchecked when a budget ends is clicked again after
+# a short gap, and after a few failed budgets the page is reloaded so a widget that ignores the first presses gets a fresh
+# challenge. The outer limit is generous and is a setting on the Node side (`WEB_DL_CHALLENGE_OUTER_MS`): a run never says
+# "unsolved" while the admin is still watching.
+CHALLENGE_OUTER_MS_DEFAULT = 180_000
+CHALLENGE_ROUND_GAP_S = 1.5
+CHALLENGE_ROUNDS_BEFORE_RELOAD = 2
+# The aim pictures of every attempt: the folder the other run artifacts use, and the folder name for one run.
+CHALLENGE_DEBUG_PARENT = "perf"
+CHALLENGE_DEBUG_SUFFIX = "-challenge"
 SPINNER_STAGE_SELECTORS = (
     "#challenge-stage",
     "#cf-challenge-running",
@@ -207,8 +217,10 @@ POINTER_JS = """
     }
     return ring;
   };
+  let lastAt = 0;
   const place = (x, y) => {
     last = [x, y];
+    lastAt = Date.now();
     const el = ensure();
     if (!el) return;
     el.style.left = x + 'px';
@@ -222,6 +234,9 @@ POINTER_JS = """
   };
   window.__riftPointer = place;
   window.__riftPointerGet = () => (last ? [last[0], last[1]] : null);
+  // When the last move arrived. A frame keeps its own reading, and the newest one across the page and its frames is the
+  // pointer's real last position: a move that ends inside a cross-site frame never reaches the page's own document.
+  window.__riftPointerWhen = () => lastAt;
   window.__riftPointerFlash = () => {
     const el = ensure();
     if (!el) return;
@@ -278,6 +293,41 @@ async def pointer_report(page) -> tuple[float, float] | None:
         return float(found[0]), float(found[1])
     except (TypeError, ValueError):
         return None
+
+
+async def pointer_anywhere(page) -> tuple[tuple[float, float] | None, str]:
+    """The newest pointer position the page reports, and where it was read: `the page`, `a frame` or `''`.
+
+    A move that ends inside a cross-site frame belongs to that frame's document, so the page's own last reading is stale
+    by exactly the distance to the box, which reads as a miss that never happened. Every frame keeps its own reading with
+    a timestamp; the newest wins, and a point inside a frame is mapped through the frame's place and scale into page
+    pixels, the same space the mouse clicks in.
+    """
+    best: tuple[float, tuple[float, float], str] | None = None
+    try:
+        point = await pointer_report(page)
+        when = float(await page.evaluate("() => (window.__riftPointerWhen ? window.__riftPointerWhen() : 0)") or 0)
+        if point is not None:
+            best = (when, point, "the page")
+    except Exception:  # noqa: BLE001 - a page mid-navigation reports nothing
+        pass
+    for frame in _child_frames(page)[:6]:
+        try:
+            if await frame.evaluate("() => typeof window.__riftPointerGet") != "function":
+                await frame.evaluate(POINTER_JS)
+            local = await frame.evaluate("() => (window.__riftPointerGet ? window.__riftPointerGet() : null)")
+            at = float(await frame.evaluate("() => (window.__riftPointerWhen ? window.__riftPointerWhen() : 0)") or 0)
+            if not isinstance(local, (list, tuple)) or len(local) != 2 or not at:
+                continue
+            rect = await frame_rect(frame)
+            if rect is None:
+                continue
+            seen = map_frame_point(rect, rect["inner"], (float(local[0]), float(local[1])))
+            if best is None or at > best[0]:
+                best = (at, seen, "a frame")
+        except Exception:  # noqa: BLE001 - a frame that refuses a script is skipped
+            continue
+    return (best[1], best[2]) if best else (None, "")
 
 
 async def place_pointer(page, x: float | None = None, y: float | None = None) -> None:
@@ -801,7 +851,382 @@ async def frame_widget_point(page) -> tuple[float, float] | None:
     return None
 
 
+# -------------------------------------------------------- The aim point, and the page's proof that it is on the box
+
+# The aim mark: our own element, drawn where the click will go. It carries `pointer-events:none` and its own attribute, so
+# it is never what the hit test reports, and the hit test hides it with the ring.
+AIM_MARK_JS = """
+([x, y, show]) => {
+  let el = document.querySelector('[data-rift-aim]');
+  if (!show || x === null || y === null) { if (el && el.parentNode) el.parentNode.removeChild(el); return; }
+  if (!document.body) return;
+  const R = 22;
+  if (!el) {
+    el = document.createElement('div');
+    el.setAttribute('data-rift-aim', '1');
+    el.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483645;box-sizing:border-box;border-radius:50%;' +
+      'opacity:.95;border:3px solid #ff2d2d;' +
+      'background:linear-gradient(to right,transparent 48%,#ff2d2d 48%,#ff2d2d 52%,transparent 52%),' +
+      'linear-gradient(to bottom,transparent 48%,#ff2d2d 48%,#ff2d2d 52%,transparent 52%);';
+    document.body.appendChild(el);
+  }
+  el.style.left = (x - R) + 'px';
+  el.style.top = (y - R) + 'px';
+  el.style.width = (R * 2) + 'px';
+  el.style.height = (R * 2) + 'px';
+}
+"""
+
+# What the page itself reports under a point: the element, its path, and whether any of that path is the challenge widget.
+# A hit on our own ring is named, so the caller can reject it instead of counting it as a hit on the box.
+ELEMENT_AT_JS = """
+([x, y]) => {
+  const desc = (el) => {
+    if (!el || !el.tagName) return 'nothing';
+    const tag = el.tagName.toLowerCase();
+    const id = el.id ? '#' + el.id : '';
+    let host = '';
+    if (tag === 'iframe') {
+      const src = el.getAttribute('src') || '';
+      const m = /^https?:\\/\\/([^/]+)/i.exec(src);
+      host = m ? '[' + m[1] + ']' : src ? '[srcdoc]' : '[no src]';
+      const title = el.getAttribute('title') || '';
+      if (!host && title) host = '[' + title.slice(0, 20) + ']';
+    }
+    const role = el.getAttribute ? el.getAttribute('role') : null;
+    return tag + id + host + (role ? '[' + role + ']' : '');
+  };
+  const sel = "iframe[src*='challenges.cloudflare.com'],iframe[src*='hcaptcha.com'],iframe[title*='challenge' i]," +
+    "#challenge-stage,[id^='cf-chl-widget-'],input[type='checkbox'],[role='checkbox'],.h-captcha," +
+    "input[name='cf-turnstile-response']";
+  let el = document.elementFromPoint(x, y);
+  const chain = [];
+  let widget = '';
+  let ours = false;
+  for (let node = el, i = 0; node && i < 10; node = node.parentElement, i++) {
+    chain.push(desc(node));
+    if (node.getAttribute) {
+      if (node.getAttribute('data-rift-pointer') !== null || node.getAttribute('data-rift-flash') !== null ||
+          node.getAttribute('data-rift-aim') !== null) ours = true;
+    }
+    try { if (!widget && node.matches && node.matches(sel)) widget = desc(node); } catch (e) {}
+  }
+  return { under: desc(el), chain: chain, widget: widget, ours: ours };
+}
+"""
+
+# A box inside a frame, in that frame's own document: never touched by a parent transform, so a frame drawn at half or
+# double size still reports the box where the box really is.
+FRAME_BOX_JS = """
+(selector) => {
+  const el = document.querySelector(selector);
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  if (r.width < 2 || r.height < 2) return null;
+  const style = getComputedStyle(el);
+  if (style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0) return null;
+  return { x: r.left, y: r.top, w: r.width, h: r.height };
+}
+"""
+
+
+async def aim_mark(page, x: float | None, y: float | None, show: bool = True) -> None:
+    """Draw the aim point into the page for a debug picture, or remove it. Never raises."""
+    try:
+        await page.evaluate(AIM_MARK_JS, [x, y, bool(show) and x is not None and y is not None])
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no body to draw on
+        pass
+
+
+# The folder of this run's aim pictures, made on first use: `perf/webdl-<stamp>-challenge`.
+CHALLENGE_DIR: list[str] = [""]
+
+
+def challenge_debug_dir() -> str:
+    """The folder the admin can open for this run's aim pictures. Empty when it cannot be made."""
+    if not CHALLENGE_DIR[0]:
+        stamp = time.strftime("%Y-%m-%dT%H-%M-%S", time.gmtime())
+        directory = os.path.join(CHALLENGE_DEBUG_PARENT, f"webdl-{stamp}{CHALLENGE_DEBUG_SUFFIX}")
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except OSError as e:
+            log(f"the challenge picture folder was not made: {e}")
+            return ""
+        CHALLENGE_DIR[0] = directory
+    return CHALLENGE_DIR[0]
+
+
+async def aim_shot(page, x: float, y: float, name: str) -> str:
+    """One viewport PNG with the aim point drawn on it, at one pixel per CSS pixel. Empty when it cannot be taken.
+
+    The ring is hidden and the aim mark is drawn, so the picture shows the point the click will use and no ring of ours
+    under it. A miss is then visible as an image: the crosshair sits off the box, or on page chrome.
+    """
+    directory = challenge_debug_dir()
+    if not directory:
+        return ""
+    path = os.path.join(directory, name)
+    try:
+        await set_ring(page, False)
+        await aim_mark(page, x, y, True)
+        await asyncio.sleep(0.05)
+        shot = await page.screenshot(type="png", scale="css", timeout=6000)
+        with open(path, "wb") as fh:
+            fh.write(shot)
+        return path
+    except Exception as e:  # noqa: BLE001 - a picture that cannot be taken is said, never hidden
+        log(f"the aim picture was not taken: {type(e).__name__}: {str(e).splitlines()[0][:120]}")
+        return ""
+    finally:
+        try:
+            await aim_mark(page, None, None, False)
+            await set_ring(page, True)
+        except Exception:  # noqa: BLE001 - a page mid-navigation has no body
+            pass
+
+
+async def element_at(page, x: float, y: float) -> dict:
+    """What the page reports under a point, and whether that belongs to the challenge widget."""
+    try:
+        found = await page.evaluate(ELEMENT_AT_JS, [x, y])
+        if isinstance(found, dict):
+            return found
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no script
+        pass
+    return {"under": "unknown", "chain": [], "widget": "", "ours": False}
+
+
+async def page_box(page, selector: str) -> dict | None:
+    """A box in the page's own document, in viewport CSS pixels, or None when it is absent or hidden."""
+    try:
+        found = await page.evaluate(FRAME_BOX_JS, selector)
+        return found if isinstance(found, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def frame_box(frame, selector: str) -> dict | None:
+    """The same box read inside a child frame, in that frame's own document."""
+    try:
+        found = await frame.evaluate(FRAME_BOX_JS, selector)
+        return found if isinstance(found, dict) else None
+    except Exception:  # noqa: BLE001 - a cross-origin frame that refuses a script
+        return None
+
+
+async def frame_rect(frame) -> dict | None:
+    """The frame's own place on the page, and the size its document lays out in.
+
+    `frame_element().bounding_box()` is the visual rectangle of the iframe, so a CSS `transform: scale()` on its wrapper
+    is already in it. The document inside still believes it has its own size, so the ratio between the two is the scale a
+    point inside the frame is mapped through: without that ratio a box in a half-size frame is clicked at double distance
+    from the frame's corner.
+    """
+    try:
+        element = await frame.frame_element()
+        rect = await element.bounding_box()
+        if not rect or rect["width"] < 8 or rect["height"] < 8:
+            return None
+        inner = await frame.evaluate("() => [window.innerWidth, window.innerHeight]")
+        if not isinstance(inner, (list, tuple)) or len(inner) != 2 or not inner[0] or not inner[1]:
+            inner = (rect["width"], rect["height"])
+        return {
+            "x": float(rect["x"]),
+            "y": float(rect["y"]),
+            "width": float(rect["width"]),
+            "height": float(rect["height"]),
+            "inner": (float(inner[0]), float(inner[1])),
+        }
+    except Exception:  # noqa: BLE001 - a frame mid-navigation has no element yet
+        return None
+
+
+def map_frame_point(rect: dict, inner: tuple[float, float], local: tuple[float, float]) -> tuple[float, float]:
+    """A point inside a frame, in page CSS pixels: scaled by the frame's own size, then moved by its place on the page.
+
+    Both spaces are CSS pixels of the page viewport, which is what the mouse and `elementFromPoint` use. The device pixel
+    ratio never enters here: it changes the screenshot's pixels, not the click's. Pure on purpose, so the mapping can be
+    checked without a browser.
+    """
+    width, height = inner
+    scale_x = rect["width"] / width if width > 0 else 1.0
+    scale_y = rect["height"] / height if height > 0 else 1.0
+    return rect["x"] + local[0] * scale_x, rect["y"] + local[1] * scale_y
+
+
+async def frame_is_widget(frame) -> bool:
+    """Does this child frame hold the challenge widget? A Turnstile frame says so in its url or its title."""
+    url = (frame.url or "").lower()
+    if "challenges.cloudflare.com" in url or "turnstile" in url or "hcaptcha.com" in url:
+        return True
+    try:
+        element = await frame.frame_element()
+        title = (await element.get_attribute("title") or "").lower()
+        src = (await element.get_attribute("src") or "").lower()
+        if "challenge" in title or "turnstile" in src or "captcha" in src:
+            return True
+    except Exception:  # noqa: BLE001 - a frame with no element yet
+        pass
+    try:
+        text = await frame.evaluate("() => (document.body ? document.body.innerText : '').slice(0, 200).toLowerCase()")
+        return "verify you are human" in text or "challenge" in text
+    except Exception:  # noqa: BLE001 - a frame that refuses a script is judged by its url only
+        return False
+
+
+async def widget_targets(page) -> list[dict]:
+    """Every place the tick box can be, measured and named, best first.
+
+    In the order a person would try them: the tick box itself, the left side of the frame it sits in (where a Turnstile box
+    is drawn), then the middle of that frame. A box inside a child frame is read in the frame's own document and mapped
+    through the frame's place on the page, so a frame drawn at half or double size still lands on its box.
+    """
+    out: list[dict] = []
+    seen: set[tuple[int, int]] = set()
+
+    def add(x: float, y: float, how: str, rect: dict | None = None, kind: str = "page") -> None:
+        key = (int(x), int(y))
+        if key in seen or x < 0 or y < 0:
+            return
+        seen.add(key)
+        out.append({"x": float(x), "y": float(y), "how": how, "kind": kind, "rect": rect})
+
+    for selector in ("input[type='checkbox']", "[role='checkbox']"):
+        box = await page_box(page, selector)
+        if box:
+            add(box["x"] + box["w"] / 2, box["y"] + box["h"] / 2, f"{selector} itself", box)
+    # A handful of frames at most: a page full of ad frames must not spend the click interval being read.
+    for frame in _child_frames(page)[:6]:
+        if not await frame_is_widget(frame):
+            continue
+        rect = await frame_rect(frame)
+        if rect is None:
+            continue
+        for selector in ("input[type='checkbox']", "[role='checkbox']"):
+            local = await frame_box(frame, selector)
+            if local:
+                x, y = map_frame_point(
+                    rect, rect["inner"], (local["x"] + local["w"] / 2, local["y"] + local["h"] / 2)
+                )
+                add(x, y, f"{selector} inside the challenge frame", rect, "frame")
+        add(
+            rect["x"] + max(6.0, rect["width"] * 0.12),
+            rect["y"] + rect["height"] / 2,
+            "the left side of the challenge frame",
+            rect,
+            "frame",
+        )
+        add(
+            rect["x"] + rect["width"] / 2,
+            rect["y"] + rect["height"] / 2,
+            "the middle of the challenge frame",
+            rect,
+            "frame",
+        )
+    for selector in ("#challenge-stage", "#cf-challenge-running", "[id^='cf-chl-widget-']"):
+        box = await page_box(page, selector)
+        if box and box["w"] >= 10 and box["h"] >= 10:
+            add(box["x"] + box["w"] / 2, box["y"] + box["h"] / 2, f"the middle of {selector}", box)
+    return out
+
+
+async def verified_target(page) -> dict | None:
+    """The point to click, with the page's own proof that it belongs to the challenge widget.
+
+    A tick box somewhere on the page is not enough: the element under the aim point must be the box, the frame it sits in,
+    or the stage that holds it. Page chrome and our own red ring are rejected. When no candidate passes, None is returned
+    and the caller re-measures or waits instead of pressing a spot the page does not call the challenge.
+    """
+    await set_ring(page, False)
+    try:
+        for target in await widget_targets(page):
+            hit = await element_at(page, target["x"], target["y"])
+            under = str(hit.get("under") or "")
+            on_widget = bool(hit.get("widget")) or under.startswith("iframe")
+            if on_widget and not hit.get("ours"):
+                target["hit"] = hit
+                target["onWidget"] = True
+                return target
+    finally:
+        await set_ring(page, True)
+    return None
+
+
+# What the last click really did: the aim, the pointer the page itself reported just before the click, and the element
+# under the aim. Read before the page moves on, because a click that clears the page takes its own evidence with it.
+CLICK_EVIDENCE: list[dict] = [{}]
+
+
+async def aim_record(
+    page,
+    n: int,
+    target: dict | None,
+    point: tuple[float, float] | None,
+    landed: str = "",
+    evidence: dict | None = None,
+    picture: str = "",
+) -> dict | None:
+    """One record of one attempt: the aim point, the pointer the page reports, what is under it, and a picture.
+
+    The picture is the proof the owner asked for: a viewport shot at one pixel per CSS pixel with the aim point drawn on
+    it, saved in `perf/webdl-<stamp>-challenge`, so a miss is visible as an image and not only as a line of text. The
+    pointer is read from the page after the move, so a move that never reached the box shows up as another number.
+    """
+    if point is None:
+        return None
+    x, y = point
+    # The evidence taken at the moment of the click first: the pointer reported by the page then, and the element the
+    # page named under the aim then. Reading them now would describe the page after the click, which may be a new page.
+    pointer = (evidence or {}).get("pointer")
+    pointer_from = (evidence or {}).get("pointerFrom") or ""
+    if pointer is None:
+        pointer, pointer_from = await pointer_anywhere(page)
+    facts = await pixel_facts(page)
+    hit = (target or {}).get("hit") or (evidence or {}).get("hit") or await element_at(page, x, y)
+    drift = (evidence or {}).get("drift")
+    # The picture is the one taken just before the click: after it the page may already be the cleared page, and a picture
+    # of that shows nothing about where the click went. A miss has no click, so it takes its own picture here.
+    path = picture or await aim_shot(page, x, y, f"attempt-{n}.png")
+    record = {
+        "n": n,
+        "x": round(x, 1),
+        "y": round(y, 1),
+        "pointer": [round(pointer[0], 1), round(pointer[1], 1)] if pointer else None,
+        "pointerFrom": pointer_from,
+        "drift": drift,
+        "under": str(hit.get("under") or "unknown")[:80],
+        "chain": [str(part)[:40] for part in (hit.get("chain") or [])][:6],
+        "onWidget": bool(target and target.get("onWidget")) or bool(hit.get("widget")),
+        "viewport": [facts["width"], facts["height"]],
+        "dpr": facts["dpr"],
+        "rect": (target or {}).get("rect"),
+        "file": path,
+    }
+    if landed:
+        record["landed"] = landed[:80]
+    log(
+        f"aim {n}: {int(x)} x, {int(y)} y"
+        + (f", pointer at {int(pointer[0])} x, {int(pointer[1])} y" if pointer else ", pointer not reported")
+        + f", under it {record['under']}"
+        + f", viewport {facts['width']}x{facts['height']} at dpr {facts['dpr']:g}"
+        + (f", picture {path}" if path else ", no picture")
+    )
+    return record
+
+
 async def widget_point(page) -> tuple[float, float] | None:
+    """A point a click can use: the verified target when the page confirms it, else the plain measurement.
+
+    The cadence uses `verified_target` directly, because it must not click a spot the page does not call the challenge.
+    Detection call sites (`is there a box yet?`) use this: a box the page cannot confirm is still a box to look at again.
+    """
+    found = await verified_target(page)
+    if found is not None:
+        return found["x"], found["y"]
+    return await measured_point(page)
+
+
+async def measured_point(page) -> tuple[float, float] | None:
     """Where a person would click: the tick box itself, or the left edge of the Turnstile frame it sits in."""
     try:
         for selector, fx, fy in (
@@ -984,21 +1409,39 @@ async def pointer_target(page, x: float, y: float) -> str:
         return "unknown"
 
 
-async def pixel_scale(page) -> str:
-    """The page's own pixel facts, for the log: device pixel ratio, viewport size and scroll offset.
+async def pixel_facts(page) -> dict:
+    """The page's own pixel facts: device pixel ratio, inner viewport, whole window, and scroll offset.
 
-    The mouse moves in CSS pixels of the viewport and `bounding_box()` reports the same units, so a click can only miss
-    if those two ever disagree. Saying them out loud makes a missed click explainable instead of a guess.
+    Two spaces are in play and they are not the same: the screenshot is in device pixels (the device pixel ratio times the
+    CSS pixels), while the mouse and `getBoundingClientRect()` are in CSS pixels of the inner viewport. The window size is
+    read too, because a headed window has browser chrome around the viewport and a click computed from the window instead
+    of the viewport lands tens of pixels off. Saying all of it out loud makes a missed click explainable, not a guess.
     """
     try:
-        facts = await page.evaluate(
+        dpr, width, height, scroll_x, scroll_y, outer_w, outer_h = await page.evaluate(
             "() => [window.devicePixelRatio || 1, window.innerWidth, window.innerHeight,"
-            " window.scrollX | 0, window.scrollY | 0]"
+            " window.scrollX | 0, window.scrollY | 0, window.outerWidth | 0, window.outerHeight | 0]"
         )
-        dpr, width, height, scroll_x, scroll_y = facts
-        return f"dpr {dpr}, viewport {int(width)}x{int(height)}, scroll {int(scroll_x)}x{int(scroll_y)}"
+        return {
+            "dpr": float(dpr or 1),
+            "width": int(width),
+            "height": int(height),
+            "window": f"{int(outer_w)}x{int(outer_h)}",
+            "scroll": f"{int(scroll_x)}x{int(scroll_y)}",
+        }
     except Exception:  # noqa: BLE001 - a page mid-navigation has no script
+        return {"dpr": 1.0, "width": 0, "height": 0, "window": "unknown", "scroll": "unknown"}
+
+
+async def pixel_scale(page) -> str:
+    """The same facts as one log line: `dpr 2, viewport 1288x631, window 1288x631, scroll 0x0`."""
+    facts = await pixel_facts(page)
+    if not facts["width"]:
         return "pixel scale unknown"
+    return (
+        f"dpr {facts['dpr']:g}, viewport {facts['width']}x{facts['height']}, "
+        f"window {facts['window']}, scroll {facts['scroll']}"
+    )
 
 
 async def click_onto(page, rng: random.Random, target: tuple[float, float], budget_s: float) -> str:
@@ -1039,6 +1482,22 @@ async def click_onto(page, rng: random.Random, target: tuple[float, float], budg
     # A short settle on the box, then the click at the end of the path.
     await asyncio.sleep(min(rng.uniform(0.05, 0.16), max(0.0, end - time.monotonic()) + 0.12))
     landed = await pointer_target(page, x, y)
+    # Where the page says the pointer is, at the instant of the click: the proof that the move arrived where the aim
+    # point was, taken before the click can navigate the page away.
+    pointer, pointer_from = await pointer_anywhere(page)
+    drift = round(((pointer[0] - x) ** 2 + (pointer[1] - y) ** 2) ** 0.5, 1) if pointer else None
+    CLICK_EVIDENCE[0] = {
+        "aim": (x, y),
+        "pointer": pointer,
+        "pointerFrom": pointer_from,
+        "under": landed,
+        "drift": drift,
+    }
+    if drift is not None and drift > 6:
+        log(
+            f"the pointer reported itself at {int(pointer[0])} x, {int(pointer[1])} y after the move onto "
+            f"{int(x)} x, {int(y)} y; the click still goes down on the aim point"
+        )
     await send_click(page, x, y)
     log(f"clicked ({int(x)}, {int(y)}) at the end of a curved move; under the pointer: {landed}")
     return landed
@@ -1079,6 +1538,51 @@ async def challenge_gone(page) -> bool:
     except Exception:  # noqa: BLE001
         pass
     return True
+
+
+async def reload_page(page) -> bool:
+    """Load the page again so a widget that ignores presses starts its challenge afresh. False when it cannot.
+
+    The page object stays the same, so the admin's live frame and the rest of the run carry on: only the document is new.
+    """
+    if not page_alive(page):
+        raise PageClosed(page_gone_reason())
+    try:
+        await page.reload(wait_until="domcontentloaded", timeout=30_000)
+        log(f"page reloaded: {mask_url(page.url)}")
+        return True
+    except Exception as e:  # noqa: BLE001 - a reload that fails is a reason, not a crash
+        if await closed_just_after(page):
+            raise PageClosed(page_gone_reason()) from e
+        log(f"the reload failed: {type(e).__name__}: {str(e).splitlines()[0][:140]}")
+        return False
+
+
+async def blocked_answer(page, response) -> str:
+    """A name for the block a page answered with, or '' when it did not block it.
+
+    A 403, a `cf-mitigated: challenge` header or a Cloudflare challenge page means one thing on every page — the source
+    URL, a host link page, a video host page — and it is the same handler that clears it: `solve_challenge`, with its
+    measured box, its 5 s cadence and its retries. Checking the answer first means a block is never left to fail later as
+    an empty extraction.
+    """
+    status = 0
+    headers: dict[str, str] = {}
+    try:
+        status = int(getattr(response, "status", 0) or 0) if response is not None else 0
+        headers = {str(k).lower(): str(v) for k, v in ((response.headers or {}) if response is not None else {}).items()}
+    except Exception:  # noqa: BLE001 - a navigation with no response object
+        pass
+    if "challenge" in headers.get("cf-mitigated", "").lower():
+        return "cf-mitigated: challenge"
+    if status in (403, 503):
+        return f"HTTP {status}"
+    try:
+        if await challenge_present(page):
+            return "a cloudflare challenge page"
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no DOM
+        pass
+    return ""
 
 
 
@@ -1164,11 +1668,29 @@ async def solve_challenge(
     # When a tick box was first measurable, and what the last attempt did: both are row text.
     box_seen_at = 0.0
     spot_note = ""
+    # How long one click budget lasts, and how long the whole loop may run. The second is a setting (`WEB_DL_CHALLENGE_OUTER_MS`
+    # on the Node side, unless the job names one), so retries and reloads have room and never end after a single budget.
+    round_s = max(5.0, (click_ms or CHALLENGE_CLICK_MS_DEFAULT) / 1000.0)
+    try:
+        outer_ms = int(
+            JOB.get("challengeOuterMs") or os.environ.get("WEB_DL_CHALLENGE_OUTER_MS") or CHALLENGE_OUTER_MS_DEFAULT
+        )
+    except (TypeError, ValueError):
+        outer_ms = CHALLENGE_OUTER_MS_DEFAULT
+    outer_end = started + max(round_s, outer_ms / 1000.0)
+    # A page with a tick box may run to the outer limit. A spinner-only page is never extended: there is nothing to press
+    # on it, so its own wait is all it gets.
+    loop_end = max(deadline, outer_end)
     if click_ms is None:
         click_end = deadline
     else:
-        budget = click_ms if click_ms > 0 else CHALLENGE_CLICK_MS_DEFAULT
-        click_end = min(deadline, started + max(5.0, budget / 1000.0))
+        click_end = min(deadline, started + round_s)
+    # Budgets that ended unchecked, and pages reloaded to restart the challenge: both are row text.
+    failed_rounds = 0
+    reloads = 0
+    retried = False
+    # The last attempt's own record: aim point, pointer position, what was under it, and its picture.
+    aim: dict | None = None
 
     def seconds() -> float:
         return round(time.monotonic() - started, 1)
@@ -1191,6 +1713,16 @@ async def solve_challenge(
         width, height = await _viewport(page)
         return x * width, y * height
 
+    def aim_line(record: dict) -> str:
+        """One line for the last attempt: where the click aimed, where the pointer really was, and what was under it."""
+        pointer = record.get("pointer")
+        seen = f" (read in {record.get('pointerFrom')})" if record.get("pointerFrom") == "a frame" else ""
+        at = f"pointer at {int(pointer[0])} x, {int(pointer[1])} y{seen}" if pointer else "pointer not reported"
+        return (
+            f"aim {int(record['x'])} x, {int(record['y'])} y · {at} · under it {record.get('under') or 'unknown'}"
+            + (f" · picture {record['file']}" if record.get("file") else "")
+        )
+
     def click_line(how: str) -> str:
         """The row's own sentence: how many clicks the browser sent, on what interval, and how the attempt ended.
 
@@ -1208,10 +1740,19 @@ async def solve_challenge(
             bits.append(spot_note)
         if box_seen_at:
             bits.append(f"box in view from {round(box_seen_at - started, 1)} s")
+        if reloads:
+            bits.append(f"the page was reloaded {reloads} time(s) to start the challenge again")
+        elif retried:
+            bits.append("a click budget ended unchecked and the box was pressed again")
+        if aim:
+            bits.append(aim_line(aim))
         if how == "unsolved":
-            bits.append(
-                "the click budget ended with the page still up" if clicks else "the click budget ended with no tick box found"
-            )
+            if not clicks:
+                bits.append("the click budget ended with no tick box found")
+            elif reloads or retried:
+                bits.append("the outer limit ended with the box still unchecked")
+            else:
+                bits.append("the click budget ended with the page still up")
         elif how != "none":
             bits.append(f"challenge cleared after {seconds()} s")
         return " · ".join(bits)
@@ -1242,6 +1783,7 @@ async def solve_challenge(
                 "moves": MOVES[0],
                 "motion": LAST_MOTION[0],
                 "summary": click_line(how) if how != "none" else "",
+                "aim": aim,
             }
         )
         return state, reason, how, took
@@ -1295,7 +1837,7 @@ async def solve_challenge(
     # 2. Watch the page. A tick box is clicked, once it is really there and with its own budget; a spinner-only page is
     #    never clicked into the void, it is watched up to the whole deadline with a picture every few seconds.
     last_shot = 0.0
-    while time.monotonic() < deadline:
+    while time.monotonic() < loop_end:
         # A page that closed cannot be clicked, and must never be read as "cleared" (a closed page has no title and no
         # widget, which looks like a pass): the run ends here and names the close as its reason.
         if not page_alive(page):
@@ -1396,12 +1938,43 @@ async def solve_challenge(
         # box, and the next click time is compared with the clock, so a slow screenshot or a slow move can never skip one.
         now = time.monotonic()
         if now >= click_end:
-            # The budget or the capture deadline ended with the page still up: the row says how many clicks went down.
-            reason = click_line("unsolved")
-            log(f"challenge: {reason}")
-            break
+            # One click budget ended with the page still up, and that is not the end of the run. The next round waits a
+            # moment and presses again; after a few failed rounds the page is reloaded so a widget that ignores the first
+            # presses gets a fresh challenge. The loop stops only when the page clears, the page goes away, or the outer
+            # limit (a setting) is reached: never after a single budget while the admin is still watching.
+            if now >= outer_end or kind != "widget" or not await challenge_present(page):
+                reason = click_line("unsolved")
+                log(f"challenge: {reason}")
+                break
+            failed_rounds += 1
+            if failed_rounds >= CHALLENGE_ROUNDS_BEFORE_RELOAD:
+                failed_rounds = 0
+                reloads += 1
+                log(
+                    f"challenge: {clicks} click(s) and the box is still unchecked: reloading the page to start the "
+                    f"challenge again (reload {reloads})"
+                )
+                if not await reload_page(page):
+                    reason = click_line("unsolved")
+                    log(f"challenge: {reason}")
+                    break
+                # The new document has no ring until the init script runs: draw it and forget the old measurement.
+                await install_pointer(page)
+                await place_pointer(page)
+                last_point = None
+                box_seen_at = 0.0
+            else:
+                retried = True
+                log(
+                    f"challenge: the box is still unchecked after {clicks} click(s); the next round starts in "
+                    f"{CHALLENGE_ROUND_GAP_S:g} s"
+                )
+            await asyncio.sleep(min(CHALLENGE_ROUND_GAP_S, max(0.0, outer_end - time.monotonic())))
+            click_end = min(outer_end, time.monotonic() + round_s)
+            next_click_at = 0.0
+            continue
         if now < next_click_at:
-            wait_s = min(next_click_at, click_end, deadline) - now
+            wait_s = min(next_click_at, click_end, loop_end) - now
             if wait_s > 0 and await watch_between_clicks(page, rng, wait_s):
                 state = "solved"
                 log(f"challenge cleared between two clicks after {clicks} click(s)")
@@ -1412,15 +1985,22 @@ async def solve_challenge(
         # not, the last spot is used (the measured box centre from an earlier attempt, else the host's saved point), so a
         # page whose box the detector cannot see is still clicked on the interval.
         rounds += 1
-        fresh = await widget_point(page)
-        if fresh is not None and not box_seen_at:
-            box_seen_at = time.monotonic()
-            log(
-                f"challenge attempt {rounds}: a tick box is measurable at {int(fresh[0])} x, {int(fresh[1])} y "
-                f"({await pixel_scale(page)})"
-            )
+        # The target is measured and checked before the click: a box the page does not call the challenge is never pressed.
+        found = await verified_target(page)
+        aim = None
+        if found is not None:
+            fresh: tuple[float, float] | None = (found["x"], found["y"])
+            if not box_seen_at:
+                box_seen_at = time.monotonic()
+                log(
+                    f"challenge attempt {rounds}: a tick box is measurable at {int(fresh[0])} x, {int(fresh[1])} y "
+                    f"({await pixel_scale(page)}), on {found.get('how')}"
+                )
+        else:
+            fresh = None
         target = fresh
         if target is None:
+            # No candidate the page calls the challenge this time: the last verified spot is used, else the host's point.
             target = last_point or await saved_spot()
         if target is None:
             spot_note = "the tick box was never found, and no spot was saved for this page"
@@ -1429,15 +2009,35 @@ async def solve_challenge(
             log(f"challenge attempt {rounds}: {spot_note}; the next attempt is in {CLICK_INTERVAL_S:g} s")
             await watch_between_clicks(page, rng, min(CLICK_INTERVAL_S, max(0.0, click_end - time.monotonic())))
             continue
+        if found is None:
+            # An old spot is only pressed when the page still calls it the challenge: a reload or a moved widget makes
+            # the old point wrong, and a wrong point is re-measured, never clicked.
+            hit = await element_at(page, target[0], target[1])
+            if not (hit.get("widget") or str(hit.get("under") or "").startswith("iframe")):
+                spot_note = "the aim point was not on the challenge, so no click was placed"
+                reason = spot_note
+                aim = await aim_record(page, rounds, None, target)
+                next_click_at = now + CLICK_INTERVAL_S
+                log(
+                    f"challenge attempt {rounds}: {spot_note} ({await pixel_scale(page)}); "
+                    f"the next attempt is in {CLICK_INTERVAL_S:g} s"
+                )
+                await watch_between_clicks(page, rng, min(CLICK_INTERVAL_S, max(0.0, click_end - time.monotonic())))
+                continue
         spot_note = "the box was measured" if fresh is not None else "the box was not measurable, used the last spot"
         last_point = target
+        # The picture of this attempt, taken before the click with the aim drawn on it: the proof the owner can look at,
+        # and the only moment it can show the box under the aim.
+        picture = await aim_shot(page, target[0], target[1], f"attempt-{rounds}.png")
         # The curved move and the click at its end. The move is capped, so the click always goes down on the interval.
-        landed = await click_onto(page, rng, target, min(CLICK_PATH_MAX_S, max(0.6, min(click_end, deadline) - now)))
+        landed = await click_onto(page, rng, target, min(CLICK_PATH_MAX_S, max(0.6, min(click_end, loop_end) - now)))
         clicks += 1
         clicked = True
         if live:
             last_click = "browser"
         reason = f"the browser clicked the tick box after a curved move ({spot_note}, {landed} under the pointer)"
+        # The proof of this attempt, for the row, the live event and the picture the admin can open.
+        aim = await aim_record(page, rounds, found, target, landed, evidence=CLICK_EVIDENCE[0], picture=picture)
         next_click_at = time.monotonic() + CLICK_INTERVAL_S
         log(
             f"challenge attempt {rounds}: click {clicks} at {int(target[0])} x, {int(target[1])} y, "
@@ -1455,6 +2055,7 @@ async def solve_challenge(
                 "moves": MOVES[0],
                 "motion": LAST_MOTION[0],
                 "summary": click_line("unsolved"),
+                "aim": aim,
             }
         )
         # The page is watched after the click, never longer than the time to the next attempt.
@@ -2124,8 +2725,9 @@ async def watch_page(
     """
     started = time.monotonic()
     nav_ms = int(max(3.0, min(60.0, budget_s)) * 1000)
+    response = None
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=nav_ms)
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=nav_ms)
     except Exception as e:  # noqa: BLE001 - a nav timeout is a reason, not a crash
         # A page that closed under the navigation is named as closed: the protocol error under it only says "Invalid url".
         reason = (
@@ -2143,6 +2745,16 @@ async def watch_page(
         await emit_frame(page, "open")
 
     deadline = time.monotonic() + budget_s
+    # The answer is checked before anything is extracted. A 403, a `cf-mitigated: challenge` header or a Cloudflare
+    # challenge page means the same thing on every page — this video host, a host link page, the source URL — and the same
+    # handler clears it: one shared challenge path with its measured box, its 5 s cadence and its retries. A new host that
+    # shows a Turnstile needs no adapter of its own, and a block is never left to fail later as an empty capture.
+    state, click_reason = "none", ""
+    blocked = await blocked_answer(page, response)
+    if blocked:
+        log(f"the page answered with a block ({blocked}): the challenge handler runs before any extraction")
+        state, click_reason, _how, _secs = await solve_challenge(page, rng, deadline)
+        log(f"the challenge {state} ({click_reason or 'no reason given'}); the page is read from here")
     # A positive content signal, bounded by the budget: an empty page must not eat the whole attempt.
     content_budget = min(CONTENT_SIGNAL_MAX_S, max(1.0, deadline - time.monotonic()))
     # The click the owner saved for this host and page goes down first, before any automatic attempt and before any
@@ -2189,7 +2801,9 @@ async def watch_page(
             log(f"stage extraction ({page.url}): {reason} after {waited} s")
             return attempt_failure(page, requests, started, reason, "extraction", page.url)
     log(f"content signal: {signal} after {waited} s")
-    state, click_reason, _how, _secs = await solve_challenge(page, rng, deadline)
+    if not blocked:
+        # No block on the answer: the same handler still runs, because a challenge page can be mounted without a status.
+        state, click_reason, _how, _secs = await solve_challenge(page, rng, deadline)
 
     await click_texts(page, click_text)
     if frames:
@@ -2432,10 +3046,29 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
     try:
         results = await page.evaluate(FETCH_SAME_ORIGIN_JS, [[target], page.url])
         item = results[0]
-        item["strategy"] = "same-context"
-        return item
     except Exception as e:  # noqa: BLE001
         return {"url": target, "status": 0, "body": f"{type(e).__name__}: {e}", "type": ""}
+    # The answer is checked before it is read: a 403 or a 503 means the block is still up, so the same challenge handler
+    # runs and the endpoint is asked again. A blocked source never fails at extraction time without one more attempt.
+    try:
+        answer_status = int(item.get("status") or 0)
+    except (TypeError, ValueError, AttributeError):
+        answer_status = 0
+    if answer_status in (403, 503) and time.monotonic() < deadline:
+        log(f"{short}: the answer is HTTP {answer_status}: the challenge handler runs before it is read")
+        state, reason, _how, _secs = await solve_challenge(
+            page, rng, deadline, int(JOB.get("challengeClickMs") or CHALLENGE_CLICK_MS_DEFAULT)
+        )
+        log(f"{short}: challenge {state} ({reason or 'no click needed'}) after HTTP {answer_status}")
+        if not page_alive(page):
+            raise PageClosed(page_gone_reason())
+        try:
+            results = await page.evaluate(FETCH_SAME_ORIGIN_JS, [[target], page.url])
+            item = results[0]
+        except Exception as e:  # noqa: BLE001
+            return {"url": target, "status": 0, "body": f"{type(e).__name__}: {e}", "type": ""}
+    item["strategy"] = "same-context"
+    return item
 
 
 def judge_api_answer(results: list[dict]) -> tuple[bool, str]:
