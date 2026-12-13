@@ -245,31 +245,45 @@ jobs:
       # that expired at 19:45:48, so the build stopped with `403 AuthenticationFailed ... Signature not valid in the
       # specified time frame`. The image was never built and nothing was pushed.
       #
-      # So: try with the cache, and when that attempt fails, build again WITHOUT reading the cache. The blobs that did
+      # So: try with the cache, and when that attempt fails, build again WITHOUT reading the cache. The layers that did
       # arrive stay in the builder, so the second attempt repeats little. A real build error (a bad package, a failed
       # install) still fails both times and stays red.
       - name: Build and push the video-host image
-        run: |
-          set -eu
-          build() {
-            docker buildx build \
-              --file docker/webdl/Dockerfile \
-              --platform linux/amd64 \
-              --push \
-              --provenance=false \
-              --sbom=false \
-              --build-arg "BASE_VERSION=${BASE_VERSION}" \
-              --build-arg "VOE_DL_COMMIT=${VOE_DL_COMMIT}" \
-              --tag "${IMAGE}:main" \
-              --tag "${IMAGE}:${SHORT_SHA}" \
-              --cache-to type=gha,mode=max,scope=webdl \
-              "$@"
-          }
-          if build --cache-from type=gha,scope=webdl; then
-            exit 0
-          fi
-          echo "::warning::the build failed while reading the Actions cache; building again without it"
-          build
+        id: build
+        uses: docker/build-push-action@v6
+        continue-on-error: true
+        with:
+          context: .
+          file: docker/webdl/Dockerfile
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            BASE_VERSION=${{ env.BASE_VERSION }}
+            VOE_DL_COMMIT=${{ env.VOE_DL_COMMIT }}
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ env.IMAGE }}:main
+            ${{ env.IMAGE }}:${{ env.SHORT_SHA }}
+          cache-from: type=gha,scope=webdl
+          cache-to: type=gha,mode=max,scope=webdl
+      - name: Build and push the video-host image again, without reading the Actions cache
+        if: steps.build.outcome == 'failure'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/webdl/Dockerfile
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            BASE_VERSION=${{ env.BASE_VERSION }}
+            VOE_DL_COMMIT=${{ env.VOE_DL_COMMIT }}
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ env.IMAGE }}:main
+            ${{ env.IMAGE }}:${{ env.SHORT_SHA }}
+          cache-to: type=gha,mode=max,scope=webdl
       # A patch pull must be small: print the real numbers, never a claim.
       - name: Print the real sizes (informational)
         continue-on-error: true
