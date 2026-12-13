@@ -44,9 +44,9 @@ describe("a source call from a row", () => {
 
   it("starts a row from a source key, in that row's browser", () => {
     // A start with `source` creates the row first and resolves through the same live session as a pasted page.
-    expect(MANAGER).toContain("source?: { key: string }");
+    expect(MANAGER).toContain("source?: { key: string; gosUrl?: string | null }");
     expect(MANAGER).toContain("const r = input.source");
-    expect(MANAGER).toContain("linkFromSourceRow(input.source!.key, { ...shared, ...liveFrames })");
+    expect(MANAGER).toContain("linkFromSourceRow(input.source!.key, { ...shared, ...liveFrames }, input.source!.gosUrl)");
     // The row's magnet keeps the real page once the source answers, so a resume opens it.
     expect(MANAGER).toContain("magnet: data.magnet");
   });

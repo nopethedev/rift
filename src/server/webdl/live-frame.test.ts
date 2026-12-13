@@ -188,7 +188,7 @@ describe("the sidecar draws and reports", () => {
     expect(py).toContain('"type": "start"');
     expect(py).toContain('"type": "browser"');
     expect(py).toContain("emit_start(headless)");
-    // Two places start a browser: the host page and the source call.
-    expect(py.match(/emit_browser_started\(\)/g)?.length).toBe(3);
+    // Four places start a browser: the host page, the source call, the catalogue page, and the gos follow page.
+    expect(py.match(/emit_browser_started\(\)/g)?.length).toBe(5);
   });
 });

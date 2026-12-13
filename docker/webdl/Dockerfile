@@ -59,6 +59,59 @@ ENV NODE_ENV=production \
 ENV WHISPER_MODEL_DIR=/opt/whisper-models \
     WHISPER_CACHE_DIR=/whisper-models
 COPY docker/webdl/entrypoint.sh /usr/local/bin/rift-webdl-entrypoint
+
+# voe-dl (https://github.com/p4ul17/voe-dl): Voe changes its player and breaks frozen copies of its decoder. So this
+# image carries no copy of that code: the newest `main` commit is installed here, into the same Python the Camoufox
+# sidecar runs, and the commit that was really installed is written to /opt/voe-dl/COMMIT and named by this label.
+#
+# Reproducible by pin: pass `--build-arg VOE_DL_COMMIT=<full sha>` and the build uses exactly that commit. An empty arg
+# means "the newest main commit now": the build resolves it first, then downloads that exact commit, so the code and the
+# COMMIT file always agree. CI resolves the sha in a step and passes it, so every published image names its voe-dl.
+#
+# No network, a moved repository or a failed install STOPS the build. Shipping an old copy silently is the one thing that
+# is worse than a red build: the owner would read a Voe failure that the newer copy already fixes.
+ARG VOE_DL_COMMIT=""
+LABEL org.rift.voe-dl.commit="$VOE_DL_COMMIT" \
+      org.rift.voe-dl.source="https://github.com/p4ul17/voe-dl"
+RUN set -eu; \
+    commit="$VOE_DL_COMMIT"; \
+    if [ -z "$commit" ]; then \
+      if ! commit=$(node -e 'fetch("https://api.github.com/repos/p4ul17/voe-dl/commits/main",{headers:{accept:"application/vnd.github+json","user-agent":"rift-webdl-build"}}).then((r)=>r.ok?r.json():Promise.reject(new Error("HTTP "+r.status))).then((j)=>{const s=String((j&&j.sha)||"").trim();if(!/^[0-9a-f]{40}$/.test(s))throw new Error("the answer holds no commit sha");process.stdout.write(s)}).catch((e)=>{console.error("ERROR: could not ask GitHub for the voe-dl main commit: "+e.message);process.exit(1)})'); then \
+        echo "ERROR: no network for the voe-dl lookup, and VOE_DL_COMMIT was not passed: pass --build-arg VOE_DL_COMMIT=<sha> for an offline build" >&2; \
+        exit 1; \
+      fi; \
+    fi; \
+    if ! printf '%s' "$commit" | grep -Eq '^[0-9a-f]{40}$'; then \
+      echo "ERROR: VOE_DL_COMMIT is not a full 40-character commit sha: $commit" >&2; \
+      exit 1; \
+    fi; \
+    if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 180 "https://codeload.github.com/p4ul17/voe-dl/tar.gz/$commit" -o /tmp/voe-dl.tar.gz; then \
+      echo "ERROR: could not download voe-dl commit $commit (offline build or GitHub is not reachable)" >&2; \
+      exit 1; \
+    fi; \
+    rm -rf /opt/voe-dl/src /tmp/voe-dl-src \
+ && mkdir -p /opt/voe-dl/src /tmp/voe-dl-src \
+ && tar -xzf /tmp/voe-dl.tar.gz --strip-components=1 -C /opt/voe-dl/src \
+ && if [ ! -f /opt/voe-dl/src/pyproject.toml ]; then \
+      echo "ERROR: the voe-dl archive at $commit has no pyproject.toml; the repository moved" >&2; \
+      exit 1; \
+    fi; \
+    if ! /opt/camoufox/bin/python -m pip install --no-cache-dir /opt/voe-dl/src; then \
+      echo "ERROR: could not install voe-dl at $commit into /opt/camoufox (no network for its dependencies?)" >&2; \
+      exit 1; \
+    fi; \
+    printf '%s\n' "$commit" > /opt/voe-dl/COMMIT \
+ && rm -rf /tmp/voe-dl.tar.gz /tmp/voe-dl-src \
+ # The whole package must import, not only install: cli pulls in requests, bs4 and yt-dlp, so a missing dependency stops
+ # the build here instead of failing on the first Voe link. (`-h` cannot prove this: voe-dl silences stdout when it is
+ # a pipe, and a Docker build is a pipe, so the help text goes nowhere and the exit code stays 0.)
+ && if ! /opt/camoufox/bin/python -c "import voe_dl.cli, voe_dl.downloader, voe_dl.piping"; then \
+      echo "ERROR: voe-dl $commit installed but does not import; a Voe link would fall back with no clue why" >&2; \
+      exit 1; \
+    fi; \
+    chmod -R a+rX /opt/voe-dl \
+ && /opt/camoufox/bin/python -c "import importlib.metadata as m, pathlib; print('voe-dl', m.version('voe-dl'), 'commit', pathlib.Path('/opt/voe-dl/COMMIT').read_text().strip())"
+
 # Only the cheap, code-shaped parts of the runtime belong here. The browser, python packages and system libraries come
 # from the base image and are never copied again.
 #

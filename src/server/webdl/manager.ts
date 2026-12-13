@@ -207,7 +207,7 @@ export interface RowSourceLive {
   onChallenge?: (info: { note: string; aim?: ChallengeAim }) => void;
 }
 
-export async function linkFromSourceRow(key: string, live: RowSourceLive): Promise<SourceLink> {
+export async function linkFromSourceRow(key: string, live: RowSourceLive, gosUrl?: string | null): Promise<SourceLink> {
   if (!live || typeof live.session !== "function") {
     throw new WebdlError(
       "A source call from a download row needs its live session first: without it no click can reach the page.",
@@ -216,6 +216,7 @@ export async function linkFromSourceRow(key: string, live: RowSourceLive): Promi
     );
   }
   return primesrcProvider.link(key, {
+    gosUrl,
     handoffMs: live.handoffMs,
     onHandoff: live.onHandoff,
     onChallenge: live.onChallenge,
@@ -345,6 +346,11 @@ export interface FromIdInput extends SourceQuery {
 
 export interface FromIdResult {
   source: string;
+  /** How the source list was obtained: `via the page's source table` or `via api fallback`. */
+  route: string;
+  /** The item page that was rendered, and the title it printed (the page route). */
+  pageUrl?: string;
+  pageTitle?: string;
   /** Every server the source listed, with the adapter that would handle it (null = unsupported). */
   servers: SourceServerView[];
   /** Names the source listed that no adapter handles. The rest is still usable. */
@@ -362,10 +368,19 @@ const normalise = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "
  */
 export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> {
   await refreshWebdlSettings();
-  const servers = await primesrcProvider.lookup(input);
-  const views = mapSourceServers(servers);
+  // The normal route: the site's own item page, rendered in the browser, with its own source table. The JSON endpoint is
+  // only a fallback inside the provider, and the row names which route really ran.
+  const found = await primesrcProvider.lookupResult!(input);
+  const views = mapSourceServers(found.servers);
   const skipped = views.filter((v) => !v.adapter).map((v) => ({ name: v.name, key: v.key }));
-  const result: FromIdResult = { source: primesrcProvider.id, servers: views, skipped };
+  const result: FromIdResult = {
+    source: primesrcProvider.id,
+    route: found.route.label,
+    ...(found.pageUrl ? { pageUrl: found.pageUrl } : {}),
+    ...(found.pageTitle ? { pageTitle: found.pageTitle } : {}),
+    servers: views,
+    skipped,
+  };
   if (!input.host) return result;
 
   const hostInput = input.host;
@@ -376,7 +391,7 @@ export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> 
     throw new WebdlError(`The source has no server for "${hostInput}". It listed: ${names}.`, 404, "source-no-host");
   }
 
-  const link = await primesrcProvider.link(choice.key);
+  const link = await primesrcProvider.link(choice.key, { gosUrl: choice.gosUrl });
   const r = await resolveHostUrl(link.link, { linkSession: link });
   const id = randomUUID();
   const saved: SavedResolution = { at: Date.now(), stream: r.stream, title: r.capture.title, note: resolveNote(r) };
@@ -391,7 +406,7 @@ export interface StartHostInput {
   resolutionId?: string;
   url?: string;
   /** Start from a source server key instead of a page URL: the source call runs inside this row's own browser. */
-  source?: { key: string };
+  source?: { key: string; gosUrl?: string | null };
   /**
    * Already-resolved media URL plus the headers it needs. Skips resolution completely: no browser, no page load. Used by
    * the CLI after a successful resolve, and by retries when the stream URL is still fresh.
@@ -761,7 +776,7 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
         const r = input.source
           ? await (async () => {
               // The source call runs in this row's own browser: it can pause, and the click goes into that page.
-              const link = await linkFromSourceRow(input.source!.key, { ...shared, ...liveFrames });
+              const link = await linkFromSourceRow(input.source!.key, { ...shared, ...liveFrames }, input.source!.gosUrl);
               // One browser per row: the source browser is finished with, so it closes before the host page opens.
               ctx.live?.stop();
               ctx.live = null;

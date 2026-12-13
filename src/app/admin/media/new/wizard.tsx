@@ -568,6 +568,8 @@ function IdStep({ title, onBack }: { title: Hit; onBack: () => void }) {
   const [season, setSeason] = useState(1);
   const [episode, setEpisode] = useState(1);
   const [servers, setServers] = useState<SourceServerRow[] | null>(null);
+  // Which route really listed these servers: the item page's own table, or the hidden api fallback.
+  const [sourceRoute, setSourceRoute] = useState<string | null>(null);
   const [busy, setBusy] = useState("");
   const [err, setErr] = useState("");
   const [started, setStarted] = useState(false);
@@ -598,6 +600,7 @@ function IdStep({ title, onBack }: { title: Hit; onBack: () => void }) {
     try {
       const j = await post(payload());
       setServers((j.servers ?? []) as SourceServerRow[]);
+      setSourceRoute(typeof j.route === "string" ? j.route : null);
     } catch (e) { setErr((e as Error).message); }
     setBusy("");
   }
@@ -663,6 +666,7 @@ function IdStep({ title, onBack }: { title: Hit; onBack: () => void }) {
             <h3 className="font-semibold">Servers ({servers.length})</h3>
             <span className="text-xs text-muted">Pick one to download</span>
           </div>
+          {sourceRoute && <p className="text-xs text-muted">{sourceRoute}</p>}
           {!servers.length && <p className="text-sm text-muted">The source listed no servers for this id.</p>}
           <ul className="divide-y divide-line">
             {servers.map((s) => (

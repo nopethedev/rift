@@ -198,7 +198,12 @@ function sourceChallengePage(apiPath, origin, gate) {
   // `dw` (dead widget): a spinner that never stops above a box inside a cross-origin frame that ignores its first two
   // presses. Only a third click clears it, so a run that presses once and gives up stays blocked.
   const deadWidget = gate === "deadw";
+  // `stubborn`: a real tick box inside a cross-origin frame that ignores a plain click at its centre, and takes a Space
+  // key or a press held down. It exists to prove the escalation order: the plain and off-centre presses do nothing, the
+  // focus and the Space key tick it, and the row names the step that worked.
+  const stubbornWidget = gate === "stubborn";
   const boxFrameSrc = `${origin.replace("127.0.0.1", "localhost")}/turnstile/box`;
+  const stubbornFrameSrc = `${origin.replace("127.0.0.1", "localhost")}/turnstile/stubborn`;
   const frameSrc = `${origin.replace("127.0.0.1", "localhost")}/turnstile/tick`;
   const clear =
     gate === "1"
@@ -209,7 +214,7 @@ function sourceChallengePage(apiPath, origin, gate) {
         ? "var spot = document.getElementById('spot');\nif (spot) spot.addEventListener('click', clearIt);"
         : selfOnly
           ? "setTimeout(clearIt, 8000);"
-        : twoRounds || lateBox || stuckSpin || deadWidget
+        : twoRounds || lateBox || stuckSpin || deadWidget || stubbornWidget
           ? ""
           : "setTimeout(clearIt, 900);";
   const late = lateBox
@@ -260,6 +265,22 @@ addEventListener('message', function (e) {
     ? `<iframe id="deadbox" title="Challenge" src="${boxFrameSrc}" style="position:absolute;left:540px;top:300px;width:300px;height:100px;border:0"></iframe>
   <div id="note" style="position:absolute;left:540px;top:410px;font-size:13px;color:#888"></div>`
     : "";
+  // The stubborn frame reports every press it gets and ticks only when the page cleared it, so the row shows the truth.
+  const stubborn = stubbornWidget
+    ? `
+var stubbornPresses = 0, stubbornNote = document.getElementById('note');
+addEventListener('message', function (e) {
+  if (e.data === 'fixture-tick') { clearIt(); return; }
+  if (e.data !== 'fixture-press') return;
+  stubbornPresses += 1;
+  if (stubbornNote) stubbornNote.textContent = 'Still verifying... (' + stubbornPresses + ' press(es))';
+});`
+    : "";
+  const stubbornFrame = stubbornWidget
+    ? `<iframe id="stubbornbox" title="Challenge" src="${stubbornFrameSrc}" style="position:absolute;left:540px;top:300px;width:300px;height:100px;border:0"></iframe>
+  <div id="note" style="position:absolute;left:540px;top:410px;font-size:13px;color:#888"></div>`
+    : "";
+  const stubbornScript = stubborn;
   const spinner = `<div id="checking" style="align-items:center;justify-content:center;flex-direction:column;gap:18px">
     <div id="ring" style="width:44px;height:44px;border:3px solid #555;border-top-color:#e6e6ee;border-radius:50%"></div>
     <div>Performing security verification</div>
@@ -274,7 +295,7 @@ addEventListener('message', function (e) {
   // icon still turning above a tick box that is already clickable.
   const widget = foreverSpin ? `${spinner}${tick}` : selfOnly || lateBox || manual || stuckSpin ? spinner : tick;
   // The dead widget page shows the spinner and the box's own frame, and no page-level box of ours.
-  const widgetPage = deadWidget ? `${spinner}${deadFrame}` : widget;
+  const widgetPage = deadWidget ? `${spinner}${deadFrame}` : stubbornWidget ? `${spinner}${stubbornFrame}` : widget;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Just a moment...</title>
 <style>${STAGE_CSS}
 #tick{position:absolute;left:600px;top:330px;width:28px;height:28px;border:2px solid #555;border-radius:4px;background:#17171f;cursor:pointer}
@@ -291,7 +312,7 @@ function clearIt() {
   document.cookie = 'fixture_clear=1; path=/';
   location.replace('${apiPath}');
 }
-${clear}${rounds}${late}${dead}
+${clear}${rounds}${late}${dead}${stubbornScript}
 </script>
 </body></html>`;
 }
@@ -324,6 +345,40 @@ document.getElementById('tick').addEventListener('click', function () {
 window.__fixtureChallengeFor = ${JSON.stringify(to)};
 </script>
 </body></html>`;
+}
+
+/**
+ * `/turnstile/stubborn`: a real tick box that ignores a plain click at its centre. It takes a Space/Enter key press or a
+ * press held down for 100 ms or more. It proves the escalation order on a press that is refused, not only on a budget.
+ */
+function turnstileStubbornPage() {
+      return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Turnstile</title>
+<style>html,body{margin:0;background:#fff;color:#222;font:13px system-ui,sans-serif}
+#tick{position:absolute;left:34px;top:44px;width:24px;height:24px;margin:0;border:2px solid #555;cursor:pointer;box-sizing:border-box}
+#tick[aria-checked="true"]{background:#2e7d32;border-color:#2e7d32}
+#label{position:absolute;left:68px;top:46px}</style></head><body>
+<div id="tick" role="checkbox" tabindex="0" aria-checked="false" aria-label="Verify you are human"></div>
+<div id="label">Verify you are human</div>
+<script>
+var tick = document.getElementById('tick');
+var downAt = 0;
+function report() { parent.postMessage('fixture-press', '*'); }
+function accept() {
+  if (tick.getAttribute('aria-checked') === 'true') return;
+  tick.setAttribute('aria-checked', 'true');
+  parent.postMessage('fixture-tick', '*');
+}
+// A plain click at the centre is ignored on purpose: nothing changes unless the press was held down long enough.
+tick.addEventListener('mousedown', function () { downAt = Date.now(); report(); });
+tick.addEventListener('click', function () {
+  if (Date.now() - downAt >= 100) accept();
+});
+// A focused box takes the keyboard: the Space key or Enter is what a person presses when a click does nothing.
+tick.addEventListener('keydown', function (e) {
+  report();
+  if (e.key === ' ' || e.key === 'Spacebar' || e.key === 'Enter') accept();
+});
+</script></body></html>`;
 }
 
 /**
@@ -599,6 +654,8 @@ export async function startFixtureHost(opts = {}) {
                       ? "stuck"
                       : /^dw/i.test(key)
                     ? "deadw"
+                    : /^stubborn/i.test(key)
+                      ? "stubborn"
                     : /^later/i.test(key)
                         ? "later"
                         : /^late/i.test(key)
@@ -670,6 +727,12 @@ export async function startFixtureHost(opts = {}) {
     }
 
     // The box inside its own frame: the page around it hears each press and each click as a message.
+    if (kind === "turnstile" && segments[1] === "stubborn") {
+      const body = Buffer.from(turnstileStubbornPage(), "utf8");
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store" });
+      return res.end(body);
+    }
+
     if (kind === "turnstile" && segments[1] === "box") {
       const body = Buffer.from(turnstileBoxPage(), "utf8");
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store" });
@@ -808,6 +871,11 @@ export async function startFixtureHost(opts = {}) {
      * more than once clears it.
      */
     deadWidgetLinkUrl: (key = "dw1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
+    /**
+     * The source page whose tick box ignores a plain and an off-centre press and takes a Space press or a held press:
+     * the escalation order is proved by the box ticking, and by the row naming the step that did it.
+     */
+    stubbornWidgetLinkUrl: (key = "stubborn1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     /** The link call that 302s to the site root, where a click-only challenge waits: the redirected-endpoint case. */
     redirectedLinkUrl: (key = "redir1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     close: () =>

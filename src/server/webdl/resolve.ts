@@ -3,6 +3,7 @@
  * Pure-ish: the browser is injectable so the pipeline can be exercised with a saved capture.
  */
 import { findAdapter, adapterIds, noAdapterReason } from "./hosts";
+import { voeDlAttempt } from "./hosts/voe-dl";
 import { getClearance } from "./clearance";
 import { calibrationPurposeFor, findCalibration, markCalibrationUsed, type SavedCalibration } from "./calibration";
 import { capturePage, type CaptureOptions, type CaptureResult, type CaptureSession, type HandoffEvent } from "./engine";
@@ -205,6 +206,36 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
 
   let stream = pickOf(capture);
 
+  // Voe's player changes and breaks frozen decoders, so the vendored voe-dl (pinned at image build) is asked first: it
+  // prints the direct link without a page capture. A missing install, a timeout or a bad answer is only a note; the page
+  // decoder above stays the fallback, word for word as before.
+  let voeDlNote: string | null = null;
+  if (adapter.id === "voe" && !opts.capture) {
+    const attempt = await voeDlAttempt(pageUrl);
+    voeDlNote = attempt.note;
+    if (attempt.link) {
+      const kind = attempt.link.kind;
+      stream = {
+        host: "voe",
+        pageUrl,
+        kind,
+        url: attempt.link.url,
+        ...(kind === "hls" ? { masterUrl: attempt.link.url } : {}),
+        variants: [],
+        headers: {
+          Referer: pageUrl,
+          Origin: new URL(pageUrl).origin,
+          ...(capture.userAgent ? { "User-Agent": capture.userAgent } : {}),
+          ...(capture.cookies ? { Cookie: capture.cookies } : {}),
+        },
+        notes: [attempt.note],
+      };
+      console.log(`[webdl] Voe: ${attempt.note}`);
+    } else {
+      console.log(`[webdl] Voe: ${attempt.note}; the page decoder is used next`);
+    }
+  }
+
   // The automatic attempt failed. A click the owner saved for this host and page runs next, in a fresh browser: the
   // challenge stayed up (purpose `challenge`) or the player asked for no video file (purpose `extract`). A saved click is
   // never used when the automatic attempt worked.
@@ -281,6 +312,8 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
     );
   }
 
+  // A voe-dl that gave no link is said in the row too: a Voe link from the page decoder must show what was tried first.
+  if (voeDlNote && !stream.notes.includes(voeDlNote)) stream.notes.unshift(voeDlNote);
   if (genericNote) stream.notes.unshift(genericNote);
   if (calibrationNote) stream.notes.unshift(calibrationNote);
   if (challengeLine && capture.challengeInfo?.how !== "none") stream.notes.unshift(challengeLine);

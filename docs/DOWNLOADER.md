@@ -624,18 +624,38 @@ fails on purpose and says to run the base workflow first.
 ## Source provider: a title id instead of a pasted URL
 
 The operator does not have to find a host page. `src/server/webdl/sources/` asks a source provider where the servers are
-for a movie or an episode, and the adapter for the returned host page does the rest:
+for a movie or an episode, and the adapter for the returned host page does the rest.
+
+The normal route reads the **item page the site itself renders**. Its JSON endpoint is not called: the page's own script
+has already fetched the list and written each row's link, and the browser is the one the challenge already cleared.
 
 ```
 {action:"from-id", tmdbId | imdbId, type, season?, episode?, host?}
    │
-   ▼  PrimeSrc JSON API, through the cleared Camoufox session
-GET {WEB_DL_SOURCE_URL}/s?imdb=tt0110357&type=movie      → servers[]
-GET {WEB_DL_SOURCE_URL}/l?key=<key>                      → { link, host_id, host }
-   │
-   ▼  servers[].name → adapter (Voe, Streamtape, Dood, Mixdrop, Vidhide)
-resolveHostUrl(link)  → the same capture, adapters, proxy and retries as a pasted URL
+   ▼  TMDb title and year (the site's search needs a name, not an id)
+   ▼  the item page, rendered in the Camoufox browser
+open  {WEB_DL_CATALOGUE_URL}/home, type the title in #search_term, Enter   → /filter?s=…&ds=…
+open  the best result (title words + year), read table.movie_version
+   │     host, host_id, link_version, quality, views, and the `/links/gos/<key>` the page writes on hover
+   ▼  the page's own link for the chosen row
+open  {WEB_DL_CATALOGUE_URL}/links/gos/<key>
+   │     its own Turnstile, solved by the shared challenge handler, then its own redirect
+   ▼  the host page (for example https://voe.sx/…)
+resolveHostUrl(link)  → Voe through voe-dl, the other adapters as before
 ```
+
+- The id in a Primewire URL is Primewire's own, never TMDb's (their `671` is not TMDb's `671`). The item page is therefore
+  found only through the site's own search box; a URL is never built from a TMDb id.
+- The item page's title and year are checked against the TMDb title before any row is used. A remake with the same name,
+  or an unrelated film, gives `source-title-mismatch` and **no rows**: `The source page is not the film that was asked for:
+  the item page says "… (1955)" (the page's year is 1955 and the film's is 2003); it was not used for …`.
+- The parsed table is cached for one week (`WEB_DL_SOURCE_TTL_MS`), keyed by TMDb id and season/episode. Only a real table
+  is cached: a mismatch, an empty page and an error are asked again.
+- If the item page carries no source table at all, the JSON endpoint is used as a hidden fallback. The row names the route
+  that ran: `21 server(s): … · via the page's source table` or `… · via api fallback`.
+- The row's pre-fix format remains for the older fallback: `GET {WEB_DL_SOURCE_URL}/s?imdb=…&type=movie` → `servers[]`,
+  `GET {WEB_DL_SOURCE_URL}/l?key=<key>` → `{ link, host_id, host }`. The link call is used only when the gos page never
+  leaves, and it sends `&token=` exactly as the site does when the source gave one.
 
 - Movie: `GET /s?imdb=tt0110357&type=movie` or `GET /s?tmdb=8587&type=movie`.
 - TV: `GET /s?tmdb=32726&season=1&episode=1&type=tv`.
@@ -650,7 +670,9 @@ resolveHostUrl(link)  → the same capture, adapters, proxy and retries as a pas
      `Origin`, `Accept: application/json`. One request, no browser: `fetchWithClearance` in `sources/http.ts`.
   3. **navigate** — the tab loads the URL itself and the rendered body is read, with the usual challenge retry.
 
-- The three strategies share **one** challenge budget (`WEB_DL_SOURCE_CHALLENGE_MS`, default 25 s), not one each: the last
+- The catalogue page, the gos page and the API share **one** challenge path: the measured box, the press read-back, the
+  escalations and the pictures are the same code on every page. The three API strategies share **one** challenge budget
+  (`WEB_DL_SOURCE_CHALLENGE_MS`, default 25 s), not one each: the last
   strategy starts only while budget is left. When the page stays behind the challenge the call ends with
   `challenge: unsolved after N s: the source blocked the request: every strategy got a Cloudflare challenge instead of JSON
   (…)`, and the first such answer for a host stops every later row of that host in the same run: those rows say
@@ -660,7 +682,8 @@ resolveHostUrl(link)  → the same capture, adapters, proxy and retries as a pas
   never parsed as JSON and never returned as an empty server list.
 - The clearance is cached per origin for the process. Once strategy 2 worked, later requests on that origin skip the
   browser entirely (`cached-clearance`).
-- The Primewire site itself is never scraped: only these two JSON endpoints.
+- The two JSON endpoints above exist only for the fallback and for the older `lookup` call; the normal route reads the
+  rendered page. A challenge page is still never parsed as JSON and never returned as an empty server list.
 - Server names map to adapters in `hosts/index.ts` (`Voe` → voe, `Filemoon` → vidhide, `Dood` → dood). A name with no
   adapter (`Streamplay`, `Luluvdoo`) is listed as unsupported and skipped; the other servers stay usable.
 - `host` picks one server and resolves it right away. Without `host`, the action only lists the servers so the UI can show
@@ -768,7 +791,9 @@ All settings are environment variables. No secrets are committed.
 | `CAMOUFOX_PYTHON` | `python3` | Interpreter that has the `camoufox` package. |
 | `CAMOUFOX_SCRIPT` | `scripts/camoufox/capture.py` | Path to the sidecar script. |
 | `WEB_DL_ENGINE` | `on` | `off` disables host downloads even when Camoufox is installed. |
-| `WEB_DL_SOURCE_URL` | `https://primesrc.me/api/v1` | Source API base for `from-id` lookups. |
+| `WEB_DL_SOURCE_URL` | `https://primesrc.me/api/v1` | Source API base, used only by the hidden fallback of a `from-id` lookup. |
+| `WEB_DL_CATALOGUE_URL` | `https://primewire.channel` | The site whose rendered item page is the normal source route. The search box is found at `<this>/home`. |
+| `WEB_DL_CATALOGUE_MS` | `120000` | Budget for one catalogue read: the site's search, the item page, and the hover that fills every row's gos link. |
 | `WEB_DL_SOURCE_TTL_MS` | `604800000` | How long a resolved server list is kept (7 days). A failure, a challenge page and an empty list are never kept. |
 | `WEB_DL_SOURCE_CHALLENGE_MS` | `25000` | Click budget for one whole source link call (`/l`), all browser attempts and all three strategies together, clamped to 5–90 s. A page with a tick box is clicked only inside this budget. When the challenge does not clear, the call fails with `challenge: unsolved after N s` and the first such result stops every later row of that host in the run. |
 | `WEB_DL_SOURCE_SELF_CHALLENGE_MS` | `90000` | Wait for a source page that only shows a spinner and has nothing to click, clamped to 5–90 s. The full clamp is the default: Cloudflare's own interstitial often takes 20–40 s. See [Two Cloudflare pages](#two-cloudflare-pages-a-tick-box-and-a-spinner-that-clears-itself-2026-12-12). |
@@ -960,6 +985,33 @@ unreachable or out of sample links is reported as skipped with its reason; the f
 **Voe** (`voe.sx`, `.to`, `.cx`, `.lol`, `.si`). The player page carries an obfuscated `source` value. The adapter runs
 the same chain as the yt-dlp plugin: ROT13 → remove the junk pairs `@$ ^^ ~@ %? *~ !! #&` → Base64 → shift every code
 point by −3 → reverse the string → Base64 → JSON with `source` / `direct_access_url`. The result is an HLS master.
+
+### Voe first: the vendored `voe-dl` (2026-12-13)
+
+Voe changes its player and breaks frozen copies of its decoder, so the image does not carry a copy of that code. It
+installs [p4ul17/voe-dl](https://github.com/p4ul17/voe-dl) from `main` at **build time**, and every Voe resolve asks it
+first, before the browser and before the page decoder above.
+
+- **Command.** `/opt/camoufox/bin/python -m voe_dl -u <page>`. The tool's own code prints only the resolved link when its
+  stdout is a pipe, and Node always pipes it, so this is a resolver: no file is downloaded.
+- **Pin.** CI reads the newest `main` commit sha once and passes it as `--build-arg VOE_DL_COMMIT=<sha>`. The build fetches
+  `https://codeload.github.com/p4ul17/voe-dl/tar.gz/<sha>`, installs it into `/opt/camoufox`, and writes the same sha to
+  `/opt/voe-dl/COMMIT`. The image label `org.rift.voe-dl.commit` names it, and the first log line of the downloader says
+  `[webdl] voe-dl <sha>`. A build with no arg resolves the current `main` itself, so the code and the COMMIT file always
+  agree.
+- **Failure is loud.** With no network, with the repository moved, or with a failed install, the build stops with an
+  `ERROR: could not … voe-dl …` line. An old copy is never shipped quietly: the newer copy may already fix the Voe link
+  that failed.
+- **Fallback.** A missing install, a timeout (25 s), a non-zero exit or output with no link is only a note on the row
+  (`voe-dl 1f2e3d4 exited 1: …`, `voe-dl 1f2e3d4 printed no video link`). The page decoder above then runs exactly as
+  before, and the row keeps the note, so a Voe link from the decoder still says what was tried first.
+- **To update it**, rebuild the image. Nothing is pinned in this repository; the pinned sha is a build input and a label.
+  Ask the built image directly:
+
+  ```bash
+  docker image inspect --format '{{index .Config.Labels "org.rift.voe-dl.commit"}}' ghcr.io/nopethedev/rift-webdl:<sha>
+  docker run --rm ghcr.io/nopethedev/rift-webdl:<sha> /opt/camoufox/bin/python -m voe_dl -h | head -3
+  ```
 
 **Streamtape** (`streamtape.com`, `.net`, `.to`, `.xyz`, `.site`). `/e/<id>` is rewritten to `/v/<id>`. The page builds
 the file link at runtime from string parts, e.g. `('//cloud…&token=…').substring(3)`. The adapter has a small evaluator
@@ -2407,3 +2459,28 @@ The usual chain:
 
 The short version: take the structure (extractor per host, saved fixtures, small safe evaluator, re-resolve on resume),
 leave the YouTube-specific machinery behind.
+
+## A press that lands and does nothing (2026-12-13)
+
+The owner reported the next real run: the pointer reached the right place and the box still stayed unchecked. So the aim
+was not the problem any more; the press was. The challenge path now reads the result of every press, and changes the next
+press instead of repeating one the page refused.
+
+- **Read-back after every press**: the checkbox's own `checked` state and whether a Turnstile token appeared (the hidden
+  `input[name=cf-turnstile-response]`, in the page and in the challenge frames). The row starts with it:
+  `clicked 3 times, checkbox still unchecked, no token`, or `clicked 3 times, the box is ticked and the token appeared`.
+- **Escalation, one step per press**, in the order a person tries them:
+  `plain` → `off-centre` (2–3 px inside the box) → `space` (focus the box, press Space) → `enter` (focus, press Enter) →
+  `hold` (120–200 ms down) → `frame` (the click through the box's own frame). A press that leaves the box unchecked moves
+  to the next step; a ticked box or a token resets it. The row names the step that won: `after focus on the box and the
+  Space key`.
+- **Never a metronome**: 5 s base, jittered between 0.75× and 1.4×, with a floor of 3.2 s, and every interval still ends
+  in a real press.
+- The aim picture per attempt stays (`perf/webdl-<stamp>-challenge/attempt-N.png`, taken before the press), with the aim,
+  the pointer the page reported and what the page says is under it.
+- A live fixture proves the order: `scripts/fixtures/host-server.mjs` gate `stubborn` draws a tick box in a cross-origin
+  frame that ignores a plain and an off-centre press and ticks only on a Space press or a held press.
+
+Measured on that fixture: press 1 `clicked 1 time, checkbox still unchecked, no token`; press 2 the same
+`after a click 2 to 3 px off the centre inside the box`; press 3 `clicked 3 times, the box is ticked, after focus on the box
+and the Space key`; the run then ended `solved, click, JSON 200` in 31 s.

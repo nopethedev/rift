@@ -142,6 +142,33 @@ SPINNER_REGION_MAX_PX = 360
 # the spinner reading, not a slow screenshot, and not the movement — because the next click time is compared with the
 # clock and not with the length of a step.
 CLICK_INTERVAL_S = 5.0
+# The next press is not on a metronome: the base interval is scaled by a random amount in this range, so the page sees an
+# impatient hand and not a clock. It never falls below CLICK_INTERVAL_MIN_S: every attempt still ends in a real press.
+CLICK_INTERVAL_JITTER = (0.75, 1.4)
+CLICK_INTERVAL_MIN_S = 3.2
+# The press escalations, in the order a person tries them after a press that left the box unchecked. The first attempt is
+# the plain press that worked before; after that each attempt changes the press instead of repeating the same one.
+PRESS_STEPS = ("plain", "off-centre", "space", "enter", "hold", "frame")
+PRESS_LABELS = {
+    "plain": "a plain click on the box",
+    "off-centre": "a click 2 to 3 px off the centre inside the box",
+    "space": "focus on the box and the Space key",
+    "enter": "focus on the box and the Enter key",
+    "hold": "a press held down for 120 to 200 ms",
+    "frame": "a click through the box's own frame",
+}
+# How long a held press stays down, in seconds: a widget can ignore an instant down/up and take a press a person holds.
+HOLD_S = (0.12, 0.2)
+
+# The catalogue page: PrimeWire's own item page, rendered here so its script fills each source row with its gos link.
+# The root is the site's home page, where the search box lives; the search runs in this page because the site's own JS
+# adds the `ds` token that plain HTTP requests do not have (`/filter` answers 401 without it).
+CATALOGUE_ROOT = os.environ.get("WEB_DL_CATALOGUE_URL", "https://primewire.channel/home")
+CATALOGUE_RESULT_LIMIT = 15
+CATALOGUE_SEARCH_WAIT_S = 25.0
+CATALOGUE_ITEM_WAIT_S = 25.0
+# A small word list so the title check is about the film's name, not the words every page carries.
+CATALOGUE_STOP_WORDS = {"the", "a", "an", "and", "of", "to", "in", "on", "for", "part", "movie", "film"}
 # The curved move onto the box, in page pixels: one arc, a slight overshoot, a short settle. It must fit inside the
 # interval, so it is capped, and the click goes down at the end of the path even when the cap is reached first.
 CLICK_PATH_MAX_S = 2.0
@@ -1014,6 +1041,17 @@ async def frame_box(frame, selector: str) -> dict | None:
         return None
 
 
+FRAME_SELF_RECT_JS = """
+() => {
+  const el = window.frameElement;
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  if (r.width < 2 || r.height < 2) return null;
+  return { x: r.left, y: r.top, w: r.width, h: r.height };
+}
+"""
+
+
 async def frame_rect(frame) -> dict | None:
     """The frame's own place on the page, and the size its document lays out in.
 
@@ -1022,9 +1060,27 @@ async def frame_rect(frame) -> dict | None:
     point inside the frame is mapped through: without that ratio a box in a half-size frame is clicked at double distance
     from the frame's corner.
     """
+    rect = None
     try:
         element = await frame.frame_element()
         rect = await element.bounding_box()
+    except Exception:  # noqa: BLE001 - a frame whose iframe a closed shadow root holds has no element here
+        rect = None
+    if not rect or rect["width"] < 8 or rect["height"] < 8:
+        # The frame's own `window.frameElement` sees the iframe even when the page's DOM walk does not (a closed shadow
+        # root). It reports the same viewport rectangle, so the point is still a point on the page.
+        try:
+            own = await frame.evaluate(FRAME_SELF_RECT_JS)
+        except Exception:  # noqa: BLE001
+            own = None
+        if isinstance(own, dict):
+            rect = {
+                "x": float(own.get("x") or 0.0),
+                "y": float(own.get("y") or 0.0),
+                "width": float(own.get("w") or 0.0),
+                "height": float(own.get("h") or 0.0),
+            }
+    try:
         if not rect or rect["width"] < 8 or rect["height"] < 8:
             return None
         inner = await frame.evaluate("() => [window.innerWidth, window.innerHeight]")
@@ -1143,9 +1199,25 @@ async def verified_target(page) -> dict | None:
             hit = await element_at(page, target["x"], target["y"])
             under = str(hit.get("under") or "")
             on_widget = bool(hit.get("widget")) or under.startswith("iframe")
-            if on_widget and not hit.get("ours"):
+            # A widget frame can sit in a closed shadow root: the page's hit test then names the wrapper div, never the
+            # iframe, although the point is inside the frame's own measured rectangle. That rectangle is the frame's own
+            # report, so a point inside it is still on the challenge, and a point anywhere else is still refused.
+            inside_frame = False
+            rect = target.get("rect")
+            if not on_widget and target.get("kind") == "frame" and isinstance(rect, dict):
+                width = float(rect.get("width") or 0.0)
+                height = float(rect.get("height") or 0.0)
+                inside_frame = (
+                    width >= 8
+                    and height >= 8
+                    and rect["x"] <= target["x"] <= rect["x"] + width
+                    and rect["y"] <= target["y"] <= rect["y"] + height
+                )
+            if (on_widget or inside_frame) and not hit.get("ours"):
                 target["hit"] = hit
                 target["onWidget"] = True
+                if inside_frame and not on_widget:
+                    target["frameOnly"] = True
                 return target
     finally:
         await set_ring(page, True)
@@ -1444,7 +1516,162 @@ async def pixel_scale(page) -> str:
     )
 
 
-async def click_onto(page, rng: random.Random, target: tuple[float, float], budget_s: float) -> str:
+# What a press really did: the box's own `checked` state and the token Turnstile writes when it accepts a person. It is
+# read in the page and in every challenge frame, because the box usually lives in a cross-origin frame of its own. A press
+# that is refused leaves both false, which is a fact the row can show instead of another hopeful click.
+PRESS_TRUTH_JS = """
+() => {
+  const boxes = document.querySelectorAll("input[type='checkbox'], [role='checkbox']");
+  let checked = null;
+  for (const el of boxes) {
+    const on = el.tagName === 'INPUT' ? !!el.checked : el.getAttribute('aria-checked') === 'true';
+    if (on) checked = true;
+    else if (checked === null) checked = false;
+  }
+  const field = document.querySelector("input[name='cf-turnstile-response'], textarea[name='cf-turnstile-response']");
+  const token = !!(field && String(field.value || '').length > 8);
+  return { checked: checked, token: token, boxes: boxes.length };
+}
+"""
+
+
+async def click_truth(page) -> dict:
+    """The box's `checked` state and whether a Turnstile token appeared, read after a press.
+
+    `checked` is True when any box on the page or in a challenge frame is ticked, False when one is there and unticked,
+    and None when there is no box left to read (a cleared page). `widget` says a box was found at all, so a row can tell
+    "the press did nothing" from "there is nothing to read any more". Never raises: a page that navigated mid-read has
+    no box, which is not an error.
+    """
+    seen: dict = {"checked": None, "token": False, "widget": False}
+    places = [page]
+    places.extend(_child_frames(page)[:6])
+    for place in places:
+        try:
+            found = await place.evaluate(PRESS_TRUTH_JS)
+        except Exception:  # noqa: BLE001 - a frame that refuses a script is skipped
+            continue
+        if not isinstance(found, dict):
+            continue
+        if found.get("boxes"):
+            seen["widget"] = True
+            if found.get("checked") is True:
+                seen["checked"] = True
+            elif seen["checked"] is None:
+                seen["checked"] = False
+        if found.get("token"):
+            seen["token"] = True
+    # A Turnstile page often shows no checkbox the frame's DOM can name (an invisible widget): its own response field is
+    # then the widget, and the token in it is the accept. Said here so the row never claims there was nothing to read.
+    pending = await turnstile_pending(page)
+    if pending is not None:
+        seen["widget"] = True
+        if pending is False:
+            seen["token"] = True
+    return seen
+
+
+def truth_sentence(clicks: int, truth: dict | None, step: str = "plain") -> str:
+    """One plain sentence for the row: what the presses did to the box, and which press ran last.
+
+    `clicked 3 times, checkbox still unchecked, no token` is the sentence for a page that ignores every press. A page that
+    took one says so, and names the escalation that did it: `after focus on the box and the Space key`.
+    """
+    if not clicks:
+        return ""
+    plural = "" if clicks == 1 else "s"
+    after = f", after {PRESS_LABELS.get(step, step)}" if step and step != "plain" else ""
+    truth = truth or {}
+    if truth.get("checked") or truth.get("token"):
+        head = f"clicked {clicks} time{plural}, the box is ticked"
+        if truth.get("token"):
+            head += " and the token appeared"
+        return head + after
+    if truth.get("widget"):
+        return f"clicked {clicks} time{plural}, checkbox still unchecked, no token" + after
+    return f"clicked {clicks} time{plural}, no checkbox was left to read" + after
+
+
+async def box_in_frame(page):
+    """The tick box inside a challenge frame: `(frame, locator)`, or None when no frame holds one."""
+    for frame in _child_frames(page)[:6]:
+        for selector in ("input[type='checkbox']", "[role='checkbox']"):
+            try:
+                loc = frame.locator(selector).first
+                if await loc.count() > 0 and await loc.is_visible():
+                    return frame, loc
+            except Exception:  # noqa: BLE001 - a frame mid-navigation has no DOM
+                continue
+    return None
+
+
+async def hold_click(page, x: float, y: float, rng: random.Random) -> None:
+    """One press that stays down for 120-200 ms: a widget that ignores an instant down/up takes a held press."""
+    if not page_alive(page):
+        raise PageClosed(page_gone_reason())
+    try:
+        await page.mouse.move(x, y, steps=2)
+        await page.mouse.down()
+        await asyncio.sleep(rng.uniform(*HOLD_S))
+        await page.mouse.up()
+    except Exception as e:  # noqa: BLE001 - the page or the browser closed under this press
+        if not page_alive(page) or "has been closed" in str(e):
+            PAGE_CLOSED[0] = PAGE_CLOSED[0] or "the page was closed while the browser was pressing the box"
+            raise PageClosed(PAGE_CLOSED[0]) from e
+        raise
+
+
+async def key_press_box(page, key: str, point: tuple[float, float]) -> bool:
+    """Focus the tick box itself and send one real key to it. False when the page refused the focus.
+
+    A person who clicks a box that does not react presses Space or Enter, and a Turnstile widget can be focused even when
+    it ignores a click. The box is focused in its own frame, and a press on it is used only to give it the focus: the
+    click itself may do nothing, and that is exactly the case this step is for.
+    """
+    focused = False
+    found = await box_in_frame(page)
+    if found:
+        frame, loc = found
+        try:
+            await loc.focus(timeout=2000)
+        except Exception:  # noqa: BLE001 - a box that cannot be focused is pressed instead
+            pass
+        try:
+            focused = bool(
+                await frame.evaluate(
+                    "() => { const el = document.activeElement;"
+                    " return !!el && (el.tagName === 'INPUT' || el.getAttribute('role') === 'checkbox'); }"
+                )
+            )
+        except Exception:  # noqa: BLE001 - a frame that refuses a script is judged by the key it takes
+            focused = False
+        if not focused:
+            # The press gives a real checkbox the focus, and the widget ignores it as a tick. Then the key goes down.
+            try:
+                await loc.click(timeout=2000)
+            except Exception:  # noqa: BLE001 - a click that fails leaves the key to the page
+                pass
+    try:
+        await page.keyboard.press(key)
+        return True
+    except Exception:  # noqa: BLE001 - a page that closed under the key is named by the caller's next read
+        return False
+
+
+async def frame_press(page) -> bool:
+    """Click the tick box through its own frame element, at the element's own coordinates. False when none is found."""
+    found = await box_in_frame(page)
+    if not found:
+        return False
+    _frame, loc = found
+    try:
+        await loc.click(timeout=3000)
+        return True
+    except Exception:  # noqa: BLE001 - a frame that refuses the click is reported as no press
+        return False
+
+
+async def click_onto(page, rng: random.Random, target: tuple[float, float], budget_s: float, step: str = "plain") -> str:
     """Move the pointer onto `target` along a curved path, then click at the end of that path.
 
     The click only ever goes down at the end of the path, with the pointer on the measured centre: never mid-path, and
@@ -1498,9 +1725,47 @@ async def click_onto(page, rng: random.Random, target: tuple[float, float], budg
             f"the pointer reported itself at {int(pointer[0])} x, {int(pointer[1])} y after the move onto "
             f"{int(x)} x, {int(y)} y; the click still goes down on the aim point"
         )
-    await send_click(page, x, y)
-    log(f"clicked ({int(x)}, {int(y)}) at the end of a curved move; under the pointer: {landed}")
+    if step == "hold":
+        await hold_click(page, x, y, rng)
+        log(f"pressed ({int(x)}, {int(y)}) and held it down; under the pointer: {landed}")
+    elif step == "off-centre":
+        await send_click(page, x, y)
+        log(f"pressed 2 to 3 px off the box centre at ({int(x)}, {int(y)}); under the pointer: {landed}")
+    elif step in ("space", "enter"):
+        key = "Space" if step == "space" else "Enter"
+        await key_press_box(page, key, (x, y))
+        log(f"focused the tick box and pressed {key}; under the pointer: {landed}")
+    elif step == "frame":
+        if await frame_press(page):
+            log(f"pressed the tick box through its own frame; under the pointer: {landed}")
+        else:
+            await send_click(page, x, y)
+            log(f"no box was found in a frame, so clicked ({int(x)}, {int(y)}); under the pointer: {landed}")
+    else:
+        await send_click(page, x, y)
+        log(f"clicked ({int(x)}, {int(y)}) at the end of a curved move; under the pointer: {landed}")
     return landed
+
+def off_centre_point(target: tuple[float, float], rect: dict | None, rng: random.Random) -> tuple[float, float]:
+    """The same box, pressed 2 to 3 px off its centre and still inside it.
+
+    A widget can ignore a press exactly at its middle (an overlay or a dead spot in its artwork); a person who sees
+    nothing happen tries a little to one side. The offset is clamped to the measured box, so the press never lands on
+    page chrome, and the caller keeps the aim picture showing the point the press really used.
+    """
+    x, y = target
+    dx = rng.choice((-3.0, -2.0, 2.0, 3.0))
+    dy = rng.choice((-2.0, -1.5, 1.5, 2.0))
+    if isinstance(rect, dict):
+        width = float(rect.get("width") or rect.get("w") or 0.0)
+        height = float(rect.get("height") or rect.get("h") or 0.0)
+        if width >= 8 and height >= 8:
+            left, top = float(rect.get("x") or 0.0) + 2.0, float(rect.get("y") or 0.0) + 2.0
+            right, bottom = left + width - 4.0, top + height - 4.0
+            x = min(max(x + dx, left), right)
+            y = min(max(y + dy, top), bottom)
+    return x, y
+
 
 async def tick_present(page) -> bool:
     """The tick box (or the frame it sits in) is still on the page.
@@ -1518,6 +1783,40 @@ async def tick_present(page) -> bool:
     return await frame_widget_point(page) is not None
 
 
+TURNSTILE_PENDING_JS = """
+() => {
+  const f = document.querySelector("input[name='cf-turnstile-response'], textarea[name='cf-turnstile-response']");
+  if (!f) return null;
+  return String(f.value || '').length > 8;
+}
+"""
+
+
+async def turnstile_pending(page) -> bool | None:
+    """Is a Turnstile widget still waiting? True (up), False (it took the visitor), None (this page has no widget).
+
+    A Turnstile page keeps its widget mounted after its loader stops, and the widget's checkbox lives in a cross-origin
+    frame the DOM selectors cannot see. The response field the page itself holds is the truth: an empty one means the
+    visitor was not accepted yet, a filled one means the token arrived. Without the field the page is judged the old way,
+    so a host page's own challenge still clears by its title and its tick box.
+    """
+    found_field = False
+    taken = False
+    for place in [page] + _child_frames(page)[:6]:
+        try:
+            value = await place.evaluate(TURNSTILE_PENDING_JS)
+        except Exception:  # noqa: BLE001 - a frame that refuses a script is skipped
+            continue
+        if value is None:
+            continue
+        found_field = True
+        if value is True:
+            taken = True
+    if found_field:
+        return not taken
+    return None
+
+
 async def challenge_gone(page) -> bool:
     """The cheap check used between clicks: the title, the widget and the challenge stage are gone.
 
@@ -1531,6 +1830,10 @@ async def challenge_gone(page) -> bool:
     if any(mark in title for mark in CHALLENGE_TITLE_MARKS):
         return False
     if await tick_present(page):
+        return False
+    # A Turnstile page that never shows a visible box (the redirect page) is still a challenge until its token arrives.
+    pending = await turnstile_pending(page)
+    if pending:
         return False
     try:
         if await page.locator("#challenge-stage, #cf-challenge-running").count() > 0:
@@ -1691,6 +1994,12 @@ async def solve_challenge(
     retried = False
     # The last attempt's own record: aim point, pointer position, what was under it, and its picture.
     aim: dict | None = None
+    # What the presses really did: the box's own checked state and Turnstile's token, read after every press. The sentence
+    # travels with the row, and the next attempt escalates only when this one left the box unchecked.
+    press = ""
+    truth: dict | None = None
+    press_step = ""
+    escalation = 0
 
     def seconds() -> float:
         return round(time.monotonic() - started, 1)
@@ -1731,7 +2040,10 @@ async def solve_challenge(
         """
         if clicks:
             plural = "" if clicks == 1 else "s"
-            bits = [f"{clicks} click{plural} on a {CLICK_INTERVAL_S:g} s interval, each after a curved move onto the box"]
+            # The read-back first: `clicked 3 times, checkbox still unchecked, no token` is the fact the owner asked for,
+            # and the escalation it names is what the next press changes.
+            bits = [press or f"{clicks} click{plural}, the box was not read back"]
+            bits.append(f"on a jittered {CLICK_INTERVAL_S:g} s interval, after a curved move onto the box")
         elif how != "none" and state == "solved":
             bits = ["no click was needed by the browser"]
         else:
@@ -1753,12 +2065,12 @@ async def solve_challenge(
                 bits.append("the outer limit ended with the box still unchecked")
             else:
                 bits.append("the click budget ended with the page still up")
-        elif how != "none":
+        elif how not in ("none", "progress"):
             bits.append(f"challenge cleared after {seconds()} s")
         return " · ".join(bits)
 
     def finish(how: str) -> tuple[str, str, str, float]:
-        nonlocal reason
+        nonlocal reason, press
         # A live session that ended on the browser's own click must not read as if the admin clicked: the page moved on
         # under him, and that is what the note has to say.
         if live and last_click == "browser" and state == "solved":
@@ -1768,6 +2080,20 @@ async def solve_challenge(
                 else "the browser clicked the tick box itself"
             )
             emit({"type": "calibrate", "phase": "browser", "url": page.url, "purpose": "challenge"})
+        # The press sentence is read back the moment the press lands: a box that clears a moment later still reads as
+        # unchecked, and a box whose token arrives after the read reads as "no token". The final line says what the run
+        # itself proved, so a cleared page never ends on "still unchecked".
+        if state == "solved" and clicks:
+            plural = "" if clicks == 1 else "s"
+            label = f", after {PRESS_LABELS.get(press_step, press_step)}" if press_step and press_step != "plain" else ""
+            if (truth or {}).get("checked") or (truth or {}).get("token"):
+                press = (
+                    f"clicked {clicks} time{plural}, the box is ticked"
+                    + (" and the token appeared" if (truth or {}).get("token") else "")
+                    + label
+                )
+            else:
+                press = f"clicked {clicks} time{plural}, the page cleared after the press{label}"
         took = seconds()
         log(f"challenge {how} in {took} s" + (f" ({reason})" if reason and how != "none" else ""))
         emit(
@@ -1784,6 +2110,10 @@ async def solve_challenge(
                 "motion": LAST_MOTION[0],
                 "summary": click_line(how) if how != "none" else "",
                 "aim": aim,
+                "press": press,
+                "checked": (truth or {}).get("checked"),
+                "token": bool((truth or {}).get("token")),
+                "escalation": press_step,
             }
         )
         return state, reason, how, took
@@ -1985,6 +2315,9 @@ async def solve_challenge(
         # not, the last spot is used (the measured box centre from an earlier attempt, else the host's saved point), so a
         # page whose box the detector cannot see is still clicked on the interval.
         rounds += 1
+        # The press this attempt uses: the plain press first, then one escalation per press that left the box unchecked,
+        # in the order a person tries them. It changes the press, never repeats the one the page already refused.
+        step = PRESS_STEPS[min(escalation, len(PRESS_STEPS) - 1)]
         # The target is measured and checked before the click: a box the page does not call the challenge is never pressed.
         found = await verified_target(page)
         aim = None
@@ -2005,7 +2338,7 @@ async def solve_challenge(
         if target is None:
             spot_note = "the tick box was never found, and no spot was saved for this page"
             reason = spot_note
-            next_click_at = now + CLICK_INTERVAL_S
+            next_click_at = now + max(CLICK_INTERVAL_MIN_S, CLICK_INTERVAL_S * rng.uniform(*CLICK_INTERVAL_JITTER))
             log(f"challenge attempt {rounds}: {spot_note}; the next attempt is in {CLICK_INTERVAL_S:g} s")
             await watch_between_clicks(page, rng, min(CLICK_INTERVAL_S, max(0.0, click_end - time.monotonic())))
             continue
@@ -2017,7 +2350,7 @@ async def solve_challenge(
                 spot_note = "the aim point was not on the challenge, so no click was placed"
                 reason = spot_note
                 aim = await aim_record(page, rounds, None, target)
-                next_click_at = now + CLICK_INTERVAL_S
+                next_click_at = now + max(CLICK_INTERVAL_MIN_S, CLICK_INTERVAL_S * rng.uniform(*CLICK_INTERVAL_JITTER))
                 log(
                     f"challenge attempt {rounds}: {spot_note} ({await pixel_scale(page)}); "
                     f"the next attempt is in {CLICK_INTERVAL_S:g} s"
@@ -2026,22 +2359,40 @@ async def solve_challenge(
                 continue
         spot_note = "the box was measured" if fresh is not None else "the box was not measurable, used the last spot"
         last_point = target
+        # An off-centre press is still inside the box the page named: only the point moves, by 2 to 3 px.
+        press_target = off_centre_point(target, (found or {}).get("rect"), rng) if step == "off-centre" else target
+        if step != "plain":
+            log(f"challenge attempt {rounds}: escalating the press: {PRESS_LABELS.get(step, step)}")
         # The picture of this attempt, taken before the click with the aim drawn on it: the proof the owner can look at,
         # and the only moment it can show the box under the aim.
-        picture = await aim_shot(page, target[0], target[1], f"attempt-{rounds}.png")
+        picture = await aim_shot(page, press_target[0], press_target[1], f"attempt-{rounds}.png")
         # The curved move and the click at its end. The move is capped, so the click always goes down on the interval.
-        landed = await click_onto(page, rng, target, min(CLICK_PATH_MAX_S, max(0.6, min(click_end, loop_end) - now)))
+        landed = await click_onto(
+            page, rng, press_target, min(CLICK_PATH_MAX_S, max(0.6, min(click_end, loop_end) - now)), step=step
+        )
         clicks += 1
         clicked = True
         if live:
             last_click = "browser"
         reason = f"the browser clicked the tick box after a curved move ({spot_note}, {landed} under the pointer)"
+        # Read the truth at once, before the page can move on: the box's own `checked` state and Turnstile's token. A press
+        # that leaves the box unchecked is the fact the row shows, and the reason the next attempt changes its press.
+        truth = await click_truth(page)
+        press_step = step
+        press = truth_sentence(clicks, truth, step)
+        if truth.get("checked") or truth.get("token") or not truth.get("widget"):
+            escalation = 0
+        else:
+            escalation = min(escalation + 1, len(PRESS_STEPS) - 1)
+        log(f"press {clicks}: {press}")
         # The proof of this attempt, for the row, the live event and the picture the admin can open.
-        aim = await aim_record(page, rounds, found, target, landed, evidence=CLICK_EVIDENCE[0], picture=picture)
-        next_click_at = time.monotonic() + CLICK_INTERVAL_S
+        aim = await aim_record(page, rounds, found, press_target, landed, evidence=CLICK_EVIDENCE[0], picture=picture)
+        # The next press is not on a metronome: 5 s scaled by a random amount, never below the floor.
+        next_click_at = time.monotonic() + max(CLICK_INTERVAL_MIN_S, CLICK_INTERVAL_S * rng.uniform(*CLICK_INTERVAL_JITTER))
         log(
-            f"challenge attempt {rounds}: click {clicks} at {int(target[0])} x, {int(target[1])} y, "
-            f"{landed} under the pointer, {spot_note}; the next attempt is in {CLICK_INTERVAL_S:g} s"
+            f"challenge attempt {rounds}: click {clicks} at {int(press_target[0])} x, {int(press_target[1])} y, "
+            f"{landed} under the pointer, {spot_note}; the next attempt is in "
+            f"{max(0.0, next_click_at - time.monotonic()):.1f} s ({PRESS_LABELS.get(step, step)})"
         )
         emit(
             {
@@ -2054,8 +2405,12 @@ async def solve_challenge(
                 "rounds": rounds,
                 "moves": MOVES[0],
                 "motion": LAST_MOTION[0],
-                "summary": click_line("unsolved"),
+                "summary": click_line("progress"),
                 "aim": aim,
+                "press": press,
+                "checked": (truth or {}).get("checked"),
+                "token": bool((truth or {}).get("token")),
+                "escalation": press_step,
             }
         )
         # The page is watched after the click, never longer than the time to the next attempt.
@@ -3246,6 +3601,472 @@ async def run_api_main(
     return 1
 
 
+# ---------------------------------------------------------------- The catalogue page, read as a person reads it
+#
+# The source list is not fetched from an endpoint: it is read off the item page the site renders. That page's own script
+# asks for the server list and writes each row's `/links/gos/<key>` into its go-link on hover, so the rows carry a link the
+# page itself built. Nothing here calls the JSON endpoint; the caller keeps that as a hidden fallback.
+
+CATALOGUE_RESULTS_JS = """
+() => [...document.querySelectorAll('a[href^="/movie/"], a[href^="/tv/"]')]
+  .map((a) => ({
+    url: a.getAttribute('href') || '',
+    title: (a.getAttribute('title') || a.textContent || '').trim().replace(/\\s+/g, ' '),
+  }))
+  .filter((r) => r.url && r.title)
+  .slice(0, 60)
+"""
+
+CATALOGUE_ROWS_JS = """
+() => [...document.querySelectorAll('table.movie_version')].map((t) => {
+  const go = t.querySelector('a.go-link');
+  const host = t.querySelector('.version-host');
+  const quality = t.querySelector('.quality_tag');
+  const views = t.querySelector('.version_veiws');
+  return {
+    version: go ? go.getAttribute('link_version') : null,
+    host: host ? (host.textContent || '').trim().replace(/\\s+/g, ' ') : null,
+    hostId: host ? host.getAttribute('host_id') : null,
+    quality: quality ? (quality.textContent || '').trim() : null,
+    views: views ? (views.textContent || '').trim().replace(/\\s+/g, ' ') : null,
+    href: go ? go.getAttribute('href') : null,
+  };
+})
+"""
+
+CATALOGUE_HEADLINE_JS = """
+() => {
+  const h = document.querySelector('h1');
+  return h ? (h.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 200) : '';
+}
+"""
+
+
+def catalogue_words(text: str) -> list[str]:
+    """The film's own words: lowercase letters and digits, with the words every page carries dropped."""
+    return [w for w in re.findall(r"[a-z0-9]+", (text or "").lower()) if w not in CATALOGUE_STOP_WORDS]
+
+
+def catalogue_year(text: str) -> int | None:
+    """The year the site prints in a title, as `(2003)`, or None."""
+    found = re.search(r"\((?:19|20)\d{2}\)", text or "")
+    return int(found.group(0)[1:5]) if found else None
+
+
+def choose_catalogue_result(results: list[dict], spec: dict) -> tuple[dict | None, float]:
+    """The result the page's own search means: the same name wins, then the year, then the right kind of title.
+
+    The year is a score and never a filter: when the site has no such year the best name is still returned with its own
+    year, so the caller can compare it with the title it asked for and say the mismatch in plain words.
+    """
+    words = catalogue_words(str(spec.get("query") or ""))
+    try:
+        year = int(spec.get("year")) if spec.get("year") is not None else None
+    except (TypeError, ValueError):
+        year = None
+    kind = str(spec.get("type") or "")
+    best: dict | None = None
+    best_score = -1.0
+    for item in results:
+        href = str(item.get("url") or "")
+        title = str(item.get("title") or "")
+        hay = set(catalogue_words(title))
+        overlap = sum(1 for w in words if w in hay) / max(1, len(words))
+        score = overlap * 100.0
+        if words and all(w in hay for w in words):
+            score += 60.0
+        cand_year = catalogue_year(title)
+        if year is not None and cand_year == year:
+            score += 40.0
+        elif year is not None and cand_year is not None:
+            score -= 10.0
+        if kind == "movie":
+            score += 25.0 if "/movie/" in href else -25.0
+        elif kind == "tv":
+            score += 25.0 if "/tv/" in href else -25.0
+        short = re.sub(r"\s*\((?:19|20)\d{2}\)", "", title).strip()
+        if short and catalogue_words(short) == words:
+            score += 50.0
+        if score > best_score:
+            best_score, best = score, item
+    return best, best_score
+
+
+def catalogue_episode_url(item_url: str, spec: dict) -> str:
+    """A show's own page turned into the episode page, when the search returned the show."""
+    try:
+        parts = urlsplit(item_url)
+    except Exception:  # noqa: BLE001
+        return item_url
+    season, episode = spec.get("season"), spec.get("episode")
+    if season is None or episode is None:
+        return item_url
+    if re.search(r"-season-\d+-episode-\d+/?$", parts.path):
+        return item_url
+    found = re.match(r"^/tv/(\d+)-(.+?)/?$", parts.path)
+    if not found:
+        return item_url
+    if re.search(r"-season-\d+-episode-\d+/?$", parts.path):
+        return item_url
+    path = f"/tv/{found.group(1)}/{found.group(2)}-season-{int(season)}-episode-{int(episode)}"
+    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+
+
+async def fill_go_links(page) -> int:
+    """Hover every source row's go-link so the page writes its own `/links/gos/<key>` into it. Returns how many filled.
+
+    The page listens for `mouseenter` on `.propper-link[link_version=N]` and sets the href then, one row at a time. A
+    second pass catches the rows whose list arrived late; a row that stays `#` is said so by the caller, never guessed.
+    """
+    links = page.locator("table.movie_version a.go-link")
+    try:
+        count = min(await links.count(), 60)
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no rows
+        return 0
+    for attempt in (1, 2):
+        for i in range(count):
+            try:
+                current = await links.nth(i).get_attribute("href")
+                if current and current.strip() not in ("", "#"):
+                    continue
+                await links.nth(i).hover(timeout=2500)
+            except Exception:  # noqa: BLE001 - a row that cannot be hovered is read as it is
+                continue
+        if attempt == 1:
+            await asyncio.sleep(1.2)
+    filled = 0
+    for i in range(count):
+        try:
+            href = await links.nth(i).get_attribute("href")
+            if href and href.strip() not in ("", "#"):
+                filled += 1
+        except Exception:  # noqa: BLE001
+            continue
+    return filled
+
+
+async def read_catalogue_rows(page) -> list[dict]:
+    """Every source row the item page shows, with its gos link made absolute, and a key when the link has one."""
+    try:
+        raw = await page.evaluate(CATALOGUE_ROWS_JS)
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no rows
+        raw = []
+    origin = f"{urlparse(page.url).scheme}://{urlparse(page.url).netloc}"
+    rows: list[dict] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        href = str(item.get("href") or "").strip()
+        if href.startswith("/"):
+            href = f"{origin}{href}"
+        if not href.lower().startswith("http") or "/links/gos/" not in href:
+            href = ""
+        key = href.rstrip("/").rsplit("/links/gos/", 1)[-1].split("?")[0] if href else ""
+        rows.append(
+            {
+                "version": item.get("version"),
+                "host": str(item.get("host") or "").strip(),
+                "hostId": item.get("hostId"),
+                "quality": str(item.get("quality") or "").strip(),
+                "views": str(item.get("views") or "").strip(),
+                "href": href,
+                "key": key,
+            }
+        )
+    return rows
+
+
+async def run_catalogue_main(launch: dict, spec: dict, timeout_ms: int, frames: bool = False) -> int:
+    """Read the source table off the item page the site renders: search in the page, open the match, hover every row.
+
+    The search runs here because the site's own script adds the `ds` token to `/filter`; a plain request without it is
+    answered with 401. The item page is then read as it is, with the go-links the page itself fills, and the rows travel
+    back with the page title so the caller can check the film it really got. Never calls the JSON endpoint.
+    """
+    from camoufox.async_api import AsyncCamoufox
+
+    rng = random.Random()
+    started = time.monotonic()
+    hard_end = started + max(20.0, (timeout_ms or 90_000) / 1000.0)
+    query = str(spec.get("query") or "").strip()
+    root = str(spec.get("root") or CATALOGUE_ROOT)
+
+    def report(stage: str, **fields) -> None:
+        event = {
+            "type": "catalogue",
+            "stage": stage,
+            "query": query,
+            "year": spec.get("year"),
+            "media": spec.get("type"),
+            "seconds": round(time.monotonic() - started, 1),
+            **fields,
+        }
+        emit(event)
+
+    def no_page(reason: str) -> None:
+        """A page event even when the run failed, so a caller that waits for one gets the reason, not an empty capture."""
+        emit(
+            {
+                "type": "page",
+                "finalUrl": "",
+                "title": "",
+                "html": f"<!-- catalogue: {reason[:300]} -->",
+                "challenge": "unknown",
+                "userAgent": "",
+                "cookies": "",
+            }
+        )
+
+    if not query:
+        report("error", error="no title was given to search the catalogue for")
+        return 2
+
+    async with AsyncCamoufox(**launch) as browser:
+        context = await browser.new_context()
+        page = await context.new_page()
+        PAGE_CLOSED[0] = ""
+        watch_page_close(page)
+        emit_browser_started()
+        await install_pointer(page)
+        if frames:
+            asyncio.create_task(pump_frames(page, asyncio.Event()))
+        await place_pointer(page)
+        emit(
+            {
+                "type": "nopecha",
+                "loaded": False,
+                "skipped": True,
+                "detail": "the catalogue page is read by the browser's humanizer, not the addon",
+            }
+        )
+        try:
+            # 1. The site's own search box, in the site's own page.
+            log(f"catalogue: opening the site root {mask_url(root)}")
+            response = await page.goto(root, wait_until="domcontentloaded", timeout=45_000)
+            blocked = await blocked_answer(page, response)
+            if blocked:
+                log(f"catalogue: the root answered with a block ({blocked}): the challenge handler runs")
+                await solve_challenge(page, rng, hard_end)
+            await page.wait_for_selector("#search_term", timeout=15_000)
+            log(f"catalogue: searching for {query!r} in the page's own search box")
+            await page.fill("#search_term", query)
+            await page.press("#search_term", "Enter")
+            await page.wait_for_function("() => location.href.includes('/filter')", timeout=25_000)
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=15_000)
+            except Exception:  # noqa: BLE001 - a results page that keeps loading is still readable
+                pass
+            await asyncio.sleep(1.0)
+            if await challenge_present(page):
+                log("catalogue: the search page is a challenge: the shared handler runs")
+                state, _reason, _how, _secs = await solve_challenge(page, rng, hard_end)
+                log(f"catalogue: search challenge {state}")
+            try:
+                body_head = (await page.evaluate("() => document.body ? document.body.innerText : ''"))[:200]
+            except Exception:  # noqa: BLE001
+                body_head = ""
+            if "unauthorized" in body_head.lower():
+                # The site's own submit event adds `ds`; a search page without it is asked again from the root.
+                log("catalogue: the search page said Unauthorized: searching again from the site root")
+                await page.goto(root, wait_until="domcontentloaded", timeout=45_000)
+                await page.wait_for_selector("#search_term", timeout=15_000)
+                await page.fill("#search_term", query)
+                await page.press("#search_term", "Enter")
+                await page.wait_for_function("() => location.href.includes('/filter')", timeout=25_000)
+                await asyncio.sleep(1.5)
+            raw_results = await page.evaluate(CATALOGUE_RESULTS_JS)
+            origin = f"{urlparse(page.url).scheme}://{urlparse(page.url).netloc}"
+            results: list[dict] = []
+            seen: set[str] = set()
+            for item in raw_results if isinstance(raw_results, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                href = str(item.get("url") or "").strip()
+                title = str(item.get("title") or "").strip()
+                if not href or not title:
+                    continue
+                url = f"{origin}{href}" if href.startswith("/") else href
+                if url in seen:
+                    continue
+                seen.add(url)
+                results.append({"url": url, "title": title})
+                if len(results) >= CATALOGUE_RESULT_LIMIT:
+                    break
+            chosen, score = choose_catalogue_result(results, spec)
+            log(
+                f"catalogue: {len(results)} result(s); chose {chosen['url'] if chosen else 'nothing'} "
+                f"({chosen['title'] if chosen else 'no title'}, score {score:g})"
+            )
+            report(
+                "search",
+                url=page.url,
+                pageTitle=await page.title(),
+                results=results,
+                chosen=chosen["url"] if chosen else "",
+                chosenTitle=chosen["title"] if chosen else "",
+                score=round(score, 1),
+            )
+            if not chosen:
+                report("error", url=page.url, pageTitle=await page.title(), results=results,
+                       error="the site's search returned no result for this title")
+                no_page("the site's search returned no result for this title")
+                return 1
+
+            # 2. The item page itself, with its own source table.
+            item_url = catalogue_episode_url(str(chosen["url"]), spec)
+            log(f"catalogue: opening the item page {mask_url(item_url)}")
+            response = await page.goto(item_url, wait_until="domcontentloaded", timeout=45_000)
+            blocked = await blocked_answer(page, response)
+            if blocked:
+                log(f"catalogue: the item page answered with a block ({blocked}): the challenge handler runs")
+                await solve_challenge(page, rng, hard_end)
+                response = await page.goto(item_url, wait_until="domcontentloaded", timeout=45_000)
+            try:
+                await page.wait_for_selector("table.movie_version", timeout=int(CATALOGUE_ITEM_WAIT_S * 1000))
+            except Exception:  # noqa: BLE001 - a page with no table is a real answer, read below
+                log("catalogue: the item page shows no source table")
+            filled = await fill_go_links(page)
+            rows = await read_catalogue_rows(page)
+            with_link = [row for row in rows if row["href"]]
+            headline = ""
+            try:
+                headline = str(await page.evaluate(CATALOGUE_HEADLINE_JS))
+            except Exception:  # noqa: BLE001
+                pass
+            page_title = await page.title()
+            log(
+                f"catalogue: {len(rows)} row(s), {len(with_link)} with a gos link ({filled} filled on hover); "
+                f"page title {page_title!r}"
+            )
+            report(
+                "item",
+                url=page.url,
+                pageTitle=page_title,
+                headline=headline,
+                results=results,
+                chosen=chosen["url"],
+                chosenTitle=chosen["title"],
+                rows=rows,
+                total=len(rows),
+                filled=len(with_link),
+                error="" if with_link else "no source row carried a /links/gos link",
+            )
+            # A page event too: the caller keeps the page it read, and a run that read a table is never an empty capture.
+            try:
+                html = (await page.content())[:MAX_HTML]
+            except Exception:  # noqa: BLE001
+                html = ""
+            emit(
+                {
+                    "type": "page",
+                    "finalUrl": page.url,
+                    "title": page_title,
+                    "html": html,
+                    "challenge": "solved" if with_link else "unknown",
+                    "userAgent": "",
+                    "cookies": "",
+                }
+            )
+            return 0 if with_link else 1
+        except PageClosed as e:
+            reason = str(e) or page_gone_reason()
+            report("error", url=safe_url(page), error=reason)
+            no_page(reason)
+            return 1
+        except Exception as e:  # noqa: BLE001 - a broken page names its reason instead of killing the run
+            reason = f"{type(e).__name__}: {str(e).splitlines()[0][:200]}"
+            log(f"catalogue: {reason}")
+            report("error", url=safe_url(page), error=reason)
+            no_page(reason)
+            return 1
+
+
+async def run_follow_main(launch: dict, url: str, timeout_ms: int, frames: bool = False) -> int:
+    """Open a `/links/gos/<key>` page and follow it to the host page it redirects to.
+
+    The page solves its own Turnstile — the same shared handler, with the same measured box and presses — and then its own
+    script asks the site for the host link and navigates. The run ends when the page is on another host, and says so even
+    when it never moves.
+    """
+    from camoufox.async_api import AsyncCamoufox
+
+    rng = random.Random()
+    started = time.monotonic()
+    hard_end = started + max(15.0, (timeout_ms or 90_000) / 1000.0)
+    start_host = (urlparse(url).hostname or "").lower()
+    state = "none"
+
+    async with AsyncCamoufox(**launch) as browser:
+        context = await browser.new_context()
+        page = await context.new_page()
+        PAGE_CLOSED[0] = ""
+        watch_page_close(page)
+        emit_browser_started()
+        await install_pointer(page)
+        if frames:
+            asyncio.create_task(pump_frames(page, asyncio.Event()))
+        await place_pointer(page)
+        final = url
+        redirected = False
+        try:
+            log(f"follow: opening {mask_url(url)}")
+            await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+            await asyncio.sleep(1.0)
+            solved_once = False
+            while time.monotonic() < hard_end:
+                current = page.url
+                if current and (urlparse(current).hostname or "").lower() not in (start_host, ""):
+                    final = current
+                    redirected = True
+                    log(f"follow: the page went to {mask_url(current)}")
+                    break
+                if not solved_once and (await challenge_present(page) or await challenge_kind(page) == "widget"):
+                    solved_once = True
+                    log("follow: a turnstile is on the redirect page: the shared challenge handler takes it")
+                    state, reason, _how, _secs = await solve_challenge(page, rng, hard_end)
+                    log(f"follow: challenge {state} ({reason or 'no reason given'})")
+                    continue
+                await asyncio.sleep(0.7)
+        except PageClosed as e:
+            log(f"follow: {str(e) or page_gone_reason()}")
+        except Exception as e:  # noqa: BLE001
+            log(f"follow: {type(e).__name__}: {str(e).splitlines()[0][:200]}")
+        try:
+            final = page.url or final
+        except Exception:  # noqa: BLE001
+            pass
+        redirected = redirected or (urlparse(final).hostname or "").lower() not in (start_host, "")
+        chrono = round(time.monotonic() - started, 1)
+        log(f"follow: {'reached ' + mask_url(final) if redirected else 'the page never left ' + mask_url(url)} in {chrono} s")
+        emit(
+            {
+                "type": "follow",
+                "url": url,
+                "finalUrl": final,
+                "redirected": redirected,
+                "challenge": state,
+                "seconds": chrono,
+            }
+        )
+        try:
+            html = (await page.content())[:MAX_HTML]
+            title = await page.title()
+        except Exception:  # noqa: BLE001
+            html, title = "", ""
+        emit(
+            {
+                "type": "page",
+                "finalUrl": final,
+                "title": title,
+                "html": html,
+                "challenge": state,
+                "userAgent": "",
+                "cookies": "",
+            }
+        )
+        return 0
+
+
 def start_command_reader(loop) -> None:
     """Read click commands on stdin while the browser runs. The job line came first; this thread takes what follows."""
 
@@ -3278,7 +4099,9 @@ async def main() -> int:
     start_command_reader(asyncio.get_running_loop())
 
     url = job.get("url") or ""
-    if not url:
+    # The catalogue mode starts at the site root, so it may come with no `url` of its own.
+    catalogue_spec = job.get("catalogue") if isinstance(job.get("catalogue"), dict) else None
+    if not url and not catalogue_spec:
         emit({"type": "error", "message": "no url in the job"})
         return 2
     timeout_ms = int(job.get("timeoutMs") or 90_000)
@@ -3302,7 +4125,8 @@ async def main() -> int:
     # The source endpoint asks for JSON. Its Cloudflare challenge is passed by Camoufox's own humanizer, never by NopeCHA,
     # so the addon stays out of that browser and the humanizer is forced on for it.
     json_urls = [str(u) for u in (job.get("jsonUrls") or []) if u]
-    if json_urls:
+    # Every page this sidecar must read past a Turnstile is the humanizer's job, never the addon's.
+    if json_urls or catalogue_spec or job.get("follow"):
         humanize = True
 
     try:
@@ -3342,7 +4166,7 @@ async def main() -> int:
     log(f"camoufox humanizer: {'on' if humanize else 'off'}" + (" (the source cloudflare challenge is passed by it)" if json_urls else ""))
     # NopeCHA is for the other captchas (hCaptcha, reCAPTCHA, a Turnstile widget on a video host). The source endpoint's
     # Cloudflare challenge is the humanizer's job, so the addon is never loaded for that call.
-    addons = [] if json_urls else addon_dirs()
+    addons = [] if (json_urls or catalogue_spec or job.get("follow")) else addon_dirs()
     if addons:
         launch["addons"] = addons
         log(f"addons: {', '.join(addons)}")
@@ -3351,6 +4175,11 @@ async def main() -> int:
     if proxy:
         launch["proxy"] = {"server": proxy}
         log("using the configured proxy")
+
+    if catalogue_spec:
+        return await run_catalogue_main(launch, catalogue_spec, timeout_ms, frames)
+    if job.get("follow"):
+        return await run_follow_main(launch, url, timeout_ms, frames)
 
     if json_urls:
         strategies = [str(s) for s in (job.get("strategies") or ["same-context"]) if s]

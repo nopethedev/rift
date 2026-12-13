@@ -38,8 +38,10 @@ describe("a click never runs against a closed page", () => {
     // The live wait for the admin's click ends with the same sentence.
     expect(py).toContain("        if not page_alive(page):\n            raise PageClosed(page_gone_reason())");
     // The click of a cadence attempt goes through the same fence, so a close under it ends the run with the sentence.
-    expect(py).toContain("landed = await click_onto(page, rng, target, min(CLICK_PATH_MAX_S");
-    expect(py).toContain("async def click_onto(page, rng: random.Random, target: tuple[float, float], budget_s: float) -> str");
+    expect(py).toContain("landed = await click_onto(\n            page, rng, press_target, min(CLICK_PATH_MAX_S");
+    expect(py).toContain(
+      "async def click_onto(page, rng: random.Random, target: tuple[float, float], budget_s: float, step: str = \"plain\") -> str",
+    );
   });
 });
 

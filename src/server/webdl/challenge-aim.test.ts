@@ -32,7 +32,7 @@ describe("the aim point is measured and checked before a click", () => {
     expect(py).toContain("async def verified_target(page) -> dict | None");
     expect(py).toContain("const sel = \"iframe[src*='challenges.cloudflare.com']");
     expect(py).toContain("on_widget = bool(hit.get(\"widget\")) or under.startswith(\"iframe\")");
-    expect(py).toContain("if on_widget and not hit.get(\"ours\"):");
+    expect(py).toContain("if (on_widget or inside_frame) and not hit.get(\"ours\"):");
   });
 
   it("excludes our own ring from the hit test and hides it for the picture", () => {
@@ -58,7 +58,7 @@ describe("every attempt leaves a record and a picture", () => {
     expect(py).toContain("shot = await page.screenshot(type=\"png\", scale=\"css\", timeout=6000)");
     // The picture is taken just before the click, so it can show the box under the aim and not the page after it.
     expect(py).toContain('path = picture or await aim_shot(page, x, y, f"attempt-{n}.png")');
-    expect(py).toContain('picture = await aim_shot(page, target[0], target[1], f"attempt-{rounds}.png")');
+    expect(py).toContain('picture = await aim_shot(page, press_target[0], press_target[1], f"attempt-{rounds}.png")');
   });
 
   it("records the rect, the pointer the page reports, what is under it and the viewport", () => {
@@ -125,5 +125,70 @@ describe("the fixtures prove the cases", () => {
   it("serves a box that ignores the first presses", () => {
     expect(fixture).toContain("deadWidgetLinkUrl");
     expect(fixture).toContain("fixture-press");
+  });
+
+  it("serves a box that only a keyboard press or a held press ticks", () => {
+    expect(fixture).toContain("const stubbornWidget = gate === \"stubborn\"");
+    // The frame ignores a plain click and takes a Space press or a held press, so the escalation is proved by the box ticking.
+    expect(fixture).toContain("stubbornPresses");
+    expect(fixture).toContain("turnstile/stubborn");
+  });
+});
+
+/**
+ * The owner's last report: the pointer reached the right place and the box still stayed unchecked. The aim was already
+ * proven; these guards keep the read-back, the escalations and the order they are tried in.
+ */
+describe("a press that leaves the box unchecked changes the next press", () => {
+  const engine = readFileSync(path.join(process.cwd(), "src", "server", "webdl", "engine.ts"), "utf8");
+
+  it("reads the box and the token back after every press", () => {
+    expect(py).toContain("async def click_truth(page) -> dict");
+    expect(py).toContain("input[name='cf-turnstile-response']");
+    expect(py).toContain('return f"clicked {clicks} time{plural}, checkbox still unchecked, no token"');
+    expect(py).toContain('f"clicked {clicks} time{plural}, the box is ticked"');
+  });
+
+  it("escalates in the order a person tries, and never repeats the refused press", () => {
+    expect(py).toContain('PRESS_STEPS = ("plain", "off-centre", "space", "enter", "hold", "frame")');
+    expect(py).toContain('"space": "focus on the box and the Space key"');
+    expect(py).toContain('"hold": "a press held down for 120 to 200 ms"');
+    expect(py).toContain("step = PRESS_STEPS[min(escalation, len(PRESS_STEPS) - 1)]");
+    expect(py).toContain("escalation = min(escalation + 1, len(PRESS_STEPS) - 1)");
+    // A real press always ends an interval, with jitter and never a metronome.
+    expect(py).toContain("CLICK_INTERVAL_JITTER = (0.75, 1.4)");
+    expect(py).toContain("CLICK_INTERVAL_MIN_S = 3.2");
+  });
+
+  it("sends the read-back with every challenge event, and the driver keeps it", () => {
+    expect(py).toContain('"press": press,');
+    expect(py).toContain('"checked": (truth or {}).get("checked"),');
+    expect(py).toContain('"escalation": press_step,');
+    expect(engine).toContain('...(ev.press ? { press: String(ev.press) } : {})');
+    expect(engine).toContain('typeof ev.token === "boolean" ? { token: ev.token }');
+  });
+});
+
+/** The source route: the item page the site renders, and the gos page its own script fills. */
+describe("the catalogue is read off the page, not an endpoint", () => {
+  const engine = readFileSync(path.join(process.cwd(), "src", "server", "webdl", "engine.ts"), "utf8");
+
+  it("searches in the site's own box and reads its source table", () => {
+    expect(py).toContain("async def run_catalogue_main(");
+    expect(py).toContain('page.fill("#search_term", query)');
+    expect(py).toContain("table.movie_version");
+    expect(py).toContain("async def fill_go_links(page) -> int");
+    expect(py).toContain('/links/gos/');
+    // The item page's own title travels back, so the caller can check the film it really got.
+    expect(py).toContain('pageTitle=page_title');
+    // Nothing in the catalogue path asks the JSON endpoint for the list.
+    expect(py).not.toContain("getSources");
+  });
+
+  it("follows the gos page through its own challenge to the host", () => {
+    expect(py).toContain("async def run_follow_main(");
+    expect(py).toContain('"type": "follow"');
+    expect(engine).toContain('case "catalogue"');
+    expect(engine).toContain('case "follow"');
   });
 });

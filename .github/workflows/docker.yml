@@ -206,6 +206,17 @@ jobs:
             --tag "${BASE_IMAGE}:latest" \
             --push \
             .
+      # The voe-dl commit is resolved here, once, and passed to the build, so the image label names the copy inside it and
+      # two builds of the same commit install the same voe-dl. A failed lookup fails the job: no silent old copy.
+      - name: Pin the voe-dl commit
+        run: |
+          sha="$(curl -fsSL --retry 3 --max-time 60 \
+            -H 'accept: application/vnd.github+json' \
+            -H 'user-agent: rift-webdl-build' \
+            https://api.github.com/repos/p4ul17/voe-dl/commits/main \
+            | node -e 'let b="";process.stdin.on("data",(d)=>{b+=d}).on("end",()=>{const s=String(JSON.parse(b).sha||"").trim();if(!/^[0-9a-f]{40}$/.test(s)){console.error("ERROR: GitHub answered without a voe-dl commit sha");process.exit(1)}process.stdout.write(s)})')"
+          echo "VOE_DL_COMMIT=$sha" >> "$GITHUB_ENV"
+          echo "voe-dl commit for this image: $sha"
       - name: Build and push the video-host image
         uses: docker/build-push-action@v6
         with:
@@ -215,6 +226,7 @@ jobs:
           push: true
           build-args: |
             BASE_VERSION=${{ env.BASE_VERSION }}
+            VOE_DL_COMMIT=${{ env.VOE_DL_COMMIT }}
           provenance: false
           sbom: false
           tags: |

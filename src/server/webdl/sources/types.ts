@@ -42,6 +42,48 @@ export interface SourceServer {
   quality?: string | null;
   fileName?: string | null;
   fileSize?: string | null;
+  /**
+   * The `/links/gos/<key>` page the item page itself filled in for this row. Followed in the browser, that page solves its
+   * own Turnstile and goes on to the host: no JSON call is needed. Empty when the row never got one.
+   */
+  gosUrl?: string | null;
+  /** The site's own host id (`host_id="81"`), when the page printed one. */
+  hostId?: number | null;
+  /** The version number the page printed (`link_version="0"`). */
+  version?: string | null;
+  /** Views the page printed for this row, e.g. `261 views`. */
+  views?: string | null;
+  /** A token the source attaches to the link call, sent as `&token=` exactly as the site does. */
+  token?: string | null;
+}
+
+/**
+ * How the source list was really obtained, in the words a row shows. `page` is the normal route (the rendered item page's
+ * own source table); `api` is the hidden fallback for a page that carries no table at all.
+ */
+export type SourceRouteId = "page" | "api";
+
+export interface SourceRoute {
+  id: SourceRouteId;
+  /** `via the page's source table` or `via api fallback`. */
+  label: string;
+}
+
+export const SOURCE_ROUTES: Record<SourceRouteId, SourceRoute> = {
+  page: { id: "page", label: "via the page's source table" },
+  api: { id: "api", label: "via api fallback" },
+};
+
+/** A source lookup with the route it took, the page it read and the match it chose. */
+export interface SourceLookup {
+  servers: SourceServer[];
+  route: SourceRoute;
+  /** The item page that was rendered (page route only). */
+  pageUrl?: string;
+  /** The item page's own title, as the site printed it. */
+  pageTitle?: string;
+  /** The result the site's own search matched, as it printed it. */
+  chosenTitle?: string;
 }
 
 /** The answer of a source API call made from inside the browser page. */
@@ -112,6 +154,23 @@ export interface SourceProvider {
       session?: (opts: import("../engine").CaptureOptions) => import("../engine").CaptureSession;
     } & ChallengeHandoff,
   ): Promise<SourceServer[]>;
+  /**
+   * The lookup the admin path uses: the source table read off the rendered item page, with the route that really ran.
+   * Optional so a provider can be written against `lookup` alone.
+   */
+  lookupResult?(
+    query: SourceQuery,
+    opts?: {
+      fetchJson?: JsonFetch;
+      store?: import("../cache").CacheStore;
+      frames?: import("../types").FrameSink;
+      session?: (opts: import("../engine").CaptureOptions) => import("../engine").CaptureSession;
+      /** The film's own title and year, for the site's search and the title check. Default: TMDb. */
+      titleFor?: (query: SourceQuery) => Promise<{ name: string; year?: number } | null>;
+      /** Read the rendered catalogue page; tests inject a saved capture. */
+      catalogue?: (spec: import("../engine").CaptureOptions["catalogue"]) => Promise<import("../engine").CatalogueRead>;
+    } & ChallengeHandoff,
+  ): Promise<SourceLookup>;
   link(
     key: string,
     opts?: {
@@ -120,6 +179,12 @@ export interface SourceProvider {
       frames?: import("../types").FrameSink;
       /** The row's live session: a stalled source call can pause and take the owner's click. */
       session?: (opts: import("../engine").CaptureOptions) => import("../engine").CaptureSession;
+      /** The `/links/gos/<key>` page the item page filled in: follow it through its own Turnstile to the host. */
+      gosUrl?: string | null;
+      /** A token the source attaches to the link call (`&token=`), as the site itself does. */
+      token?: string | null;
+      /** Follow a `/links/gos/<key>` page; tests inject a saved follow. */
+      followPage?: (url: string) => Promise<import("../engine").FollowResult>;
     } & ChallengeHandoff,
   ): Promise<SourceLink>;
 }

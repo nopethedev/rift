@@ -51,8 +51,54 @@ function aimOf(value: unknown): ChallengeInfo["aim"] | undefined {
   };
 }
 
+/** One source row the rendered item page carried, with the `/links/gos/<key>` link the page itself filled in. */
+export interface CatalogueRow {
+  version: string | null;
+  host: string;
+  hostId: number | null;
+  quality: string | null;
+  views: string | null;
+  /** `/links/gos/<key>` on the site, absolute. Empty when the page never filled it. */
+  href: string;
+  key: string;
+}
+
+/** What the sidecar read off the rendered item page, and where it went to find it. */
+export interface CatalogueRead {
+  stage: "search" | "item" | "error";
+  query: string;
+  year?: number | null;
+  url: string;
+  pageTitle: string;
+  results: { url: string; title: string }[];
+  chosen: string;
+  chosenTitle: string;
+  rows: CatalogueRow[];
+  headline?: string;
+  total?: number;
+  filled?: number;
+  error?: string;
+  seconds: number;
+}
+
+/** Where a `/links/gos/<key>` page ended up, after its own challenge and its own redirect. */
+export interface FollowResult {
+  url: string;
+  finalUrl: string;
+  redirected: boolean;
+  challenge: string;
+  seconds: number;
+}
+
 export interface CaptureOptions {
   pageUrl: string;
+  /**
+   * Read the source table off the rendered item page the site shows, instead of an endpoint: search in the page's own
+   * box, open the match, hover every row. `pageUrl` is unused for this mode (pass "").
+   */
+  catalogue?: { query: string; year?: number; type: "movie" | "tv"; season?: number; episode?: number; root?: string };
+  /** Follow a `/links/gos/<key>` page through its own Turnstile to the host page it redirects to. */
+  follow?: boolean;
   host: string;
   /** Budget for one browser attempt (load + challenge + first media request). */
   timeoutMs?: number;
@@ -300,6 +346,10 @@ export interface CaptureResult {
   stage?: CaptureStage | null;
   /** How the sidecar ended: exit code, signal, display, browser start, stderr tail. */
   ending?: SidecarEnding;
+  /** Catalogue mode: the rows the rendered item page carried, and the page's own title. */
+  catalogue?: CatalogueRead;
+  /** Follow mode: the page a `/links/gos/<key>` link reached. */
+  followed?: FollowResult;
 }
 
 const DEFAULT_TIMEOUT = 90_000;
@@ -396,6 +446,8 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     clickText: opts.clickText ?? [],
     settleMs: opts.settleMs ?? 5000,
     jsonUrls: opts.json ?? [],
+    catalogue: opts.catalogue ?? null,
+    follow: opts.follow ?? false,
     cookies: opts.cookies ?? "",
     userAgent: opts.userAgent ?? "",
     strategies: opts.strategies ?? [],
@@ -464,6 +516,8 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
   let calibrationUsed: CaptureResult["calibrationUsed"];
   let calibrationCleared: CaptureResult["calibrationCleared"];
   let frameError: string | null = null;
+  let catalogueRead: CatalogueRead | undefined;
+  let followResult: FollowResult | undefined;
   const json: CapturedJson[] = [];
 
   // One attempt can use the whole timeout; every retry needs its own time before this kill switch fires.
@@ -560,6 +614,10 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
                 ...(ev.motion ? { motion: String(ev.motion) } : {}),
                 ...(ev.summary ? { summary: String(ev.summary) } : {}),
                 ...(aimOf(ev.aim) ? { aim: aimOf(ev.aim) } : {}),
+                ...(ev.press ? { press: String(ev.press) } : {}),
+                ...(ev.checked === null || typeof ev.checked === "boolean" ? { checked: ev.checked as boolean | null } : {}),
+                ...(typeof ev.token === "boolean" ? { token: ev.token } : {}),
+                ...(ev.escalation ? { escalation: String(ev.escalation) } : {}),
               };
               log.push(`challenge: ${challengeInfo.how} in ${challengeInfo.seconds} s`);
             } else {
@@ -600,6 +658,57 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
             break;
           case "cookies":
             cookies = String(ev.value ?? "");
+            break;
+          case "catalogue":
+            // One source read, reported in stages: the search, then the item page. The last event wins, and a stage that
+            // failed still carries the page it saw, so the caller can say why instead of an empty answer.
+            catalogueRead = {
+              stage: String(ev.stage ?? "error") as CatalogueRead["stage"],
+              query: String(ev.query ?? ""),
+              year: ev.year === null || ev.year === undefined ? null : Number(ev.year),
+              url: String(ev.url ?? ""),
+              pageTitle: String(ev.pageTitle ?? ""),
+              results: Array.isArray(ev.results)
+                ? (ev.results as Record<string, unknown>[]).map((r) => ({ url: String(r.url ?? ""), title: String(r.title ?? "") }))
+                : [],
+              chosen: String(ev.chosen ?? ""),
+              chosenTitle: String(ev.chosenTitle ?? ""),
+              rows: Array.isArray(ev.rows)
+                ? (ev.rows as Record<string, unknown>[]).map((r) => ({
+                    version: r.version === null || r.version === undefined ? null : String(r.version),
+                    host: String(r.host ?? ""),
+                    hostId: Number.isFinite(Number(r.hostId)) ? Number(r.hostId) : null,
+                    quality: r.quality ? String(r.quality) : null,
+                    views: r.views ? String(r.views) : null,
+                    href: String(r.href ?? ""),
+                    key: String(r.key ?? ""),
+                  }))
+                : [],
+              headline: ev.headline ? String(ev.headline) : undefined,
+              total: ev.total === undefined ? undefined : Number(ev.total),
+              filled: ev.filled === undefined ? undefined : Number(ev.filled),
+              error: ev.error ? String(ev.error) : undefined,
+              seconds: Number(ev.seconds ?? 0),
+            };
+            log.push(
+              `catalogue ${catalogueRead.stage}: ${catalogueRead.chosen || "no match"}` +
+                (catalogueRead.error ? ` (${catalogueRead.error})` : "") +
+                (catalogueRead.total !== undefined ? `, ${catalogueRead.filled ?? 0}/${catalogueRead.total} row(s) linked` : ""),
+            );
+            break;
+          case "follow":
+            followResult = {
+              url: String(ev.url ?? opts.pageUrl),
+              finalUrl: String(ev.finalUrl ?? ""),
+              redirected: Boolean(ev.redirected),
+              challenge: String(ev.challenge ?? "unknown"),
+              seconds: Number(ev.seconds ?? 0),
+            };
+            log.push(
+              followResult.redirected
+                ? `the redirect page reached ${followResult.finalUrl} after ${followResult.seconds} s`
+                : `the redirect page never left ${followResult.url} (challenge ${followResult.challenge})`,
+            );
             break;
           case "json":
             json.push({
@@ -695,7 +804,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
       opts.signal?.removeEventListener("abort", onAbort);
       exitCode = code;
       exitBySignal = signal ?? null;
-      if ((code !== 0 || signal) && !requests.length && !html && !json.length) {
+      if ((code !== 0 || signal) && !requests.length && !html && !json.length && !catalogueRead && !followResult) {
         const ending = endingOf();
         const reason = failure ?? stage?.reason ?? null;
         const error = new WebdlError(sidecarFailureText({ ending, url: opts.pageUrl, stageReason: reason }), 502, "engine-failed");
@@ -707,7 +816,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     });
   });
 
-  if (!html && !requests.length && !json.length) {
+  if (!html && !requests.length && !json.length && !catalogueRead && !followResult) {
     const ending = endingOf();
     // The stage is written inside the event handler, so read it through a wider type here (TypeScript narrows it to null).
     const reached = stage as unknown as CaptureStage | null;
@@ -720,7 +829,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     throw error;
   }
 
-  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed, calibrationCleared, frameError, stage, ending: endingOf() };
+  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed, calibrationCleared, frameError, stage, ending: endingOf(), ...(catalogueRead ? { catalogue: catalogueRead } : {}), ...(followResult ? { followed: followResult } : {}) };
   })();
   return { result, send: (line) => send(line), stop: () => stop() };
 }

@@ -9,4 +9,16 @@ export const findSource = (id: string): SourceProvider | null => sourceProviders
 export const defaultSource = (): SourceProvider => primesrcProvider;
 
 export { primesrcProvider };
-export type { JsonFetch, JsonResponse, SourceLink, SourceProvider, SourceQuery, SourceServer } from "./types";
+export { SOURCE_ROUTES } from "./types";
+export { catalogueBaseUrl, primesrcLinkUrl, primesrcSearchUrl, titleAgrees, titleWords, titleYear } from "./primesrc";
+export type {
+  JsonFetch,
+  JsonResponse,
+  SourceLink,
+  SourceLookup,
+  SourceProvider,
+  SourceQuery,
+  SourceRoute,
+  SourceRouteId,
+  SourceServer,
+} from "./types";

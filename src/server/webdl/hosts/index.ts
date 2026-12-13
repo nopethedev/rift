@@ -11,6 +11,11 @@ import { vidmolyAdapter } from "./vidmoly";
 import { vinovoAdapter } from "./vinovo";
 import { vidaraAdapter } from "./vidara";
 import { streamplayAdapter } from "./streamplay";
+import { announceVoeDl } from "./voe-dl";
+
+// One startup line names the vendored voe-dl commit this image carries, so a log says which copy resolved a Voe link.
+// Tests are silent: the line is about the image, not about a module.
+if (!process.env.VITEST) void announceVoeDl();
 
 /** Every host we can resolve, in the order of value. Add a file here to support a new host. */
 export const adapters: HostAdapter[] = [
@@ -135,6 +140,12 @@ export interface SourceServerView {
   quality: string | null;
   fileName: string | null;
   fileSize: string | null;
+  /** The `/links/gos/<key>` page the item page filled in, or null for a row that never got one. */
+  gosUrl: string | null;
+  /** The site's own host id and the version it printed, when it printed them. */
+  hostId: number | null;
+  version: string | null;
+  views: string | null;
   /** Adapter id, or null when no adapter handles that server. */
   adapter: string | null;
   supported: boolean;
@@ -150,6 +161,10 @@ export function mapSourceServers(servers: SourceServer[]): SourceServerView[] {
       quality: s.quality ?? null,
       fileName: s.fileName ?? null,
       fileSize: s.fileSize ?? null,
+      gosUrl: s.gosUrl?.trim() || null,
+      hostId: s.hostId ?? null,
+      version: s.version ?? null,
+      views: s.views ?? null,
       adapter: adapter?.id ?? null,
       supported: !!adapter,
     };
@@ -169,3 +184,5 @@ export {
   vidaraAdapter,
   streamplayAdapter,
 };
+
+export { announceVoeDl, voeDlAttempt, pinnedVoeDlCommit, voeDlTag } from "./voe-dl";

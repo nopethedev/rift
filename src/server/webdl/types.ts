@@ -147,6 +147,17 @@ export interface ChallengeInfo {
    * page says is under it. A miss is then a picture (`file`) and not only a sentence.
    */
   aim?: ChallengeAim;
+  /**
+   * What the press really did, read back at once: `clicked 3 times, checkbox still unchecked, no token`. The aim can be
+   * right and the press still ignored, so this is the fact that tells the two apart in the row.
+   */
+  press?: string;
+  /** The checkbox `checked` state after the last press: true, false, or null when no box was left to read. */
+  checked?: boolean | null;
+  /** Did a Turnstile response token appear after the press? */
+  token?: boolean;
+  /** The press that ran last: `plain`, `off-centre`, `space`, `enter`, `hold`, `frame`. */
+  escalation?: string;
   /** What the generic engine found, in plain words: `found hls playlist, 1080p, 214 segments`. */
   generic?: string;
 }

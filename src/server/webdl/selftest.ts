@@ -25,7 +25,7 @@ import {
 } from "./concurrency";
 import { primesrcLinkUrl, primesrcProvider, primesrcSearchUrl } from "./sources/primesrc";
 import { describeRequestFailure } from "./sources/errors";
-import type { SourceServer } from "./sources/types";
+import { SOURCE_ROUTES, type SourceServer } from "./sources/types";
 import {
   WebdlError,
   challengeSentence,
@@ -124,7 +124,7 @@ export interface SelfTestDeps {
     q: { type: "movie" | "tv"; imdbId?: string; tmdbId?: number; season?: number; episode?: number },
     o: { store: CacheStore; frames?: FrameSink },
   ) => Promise<SourceServer[]>;
-  link?: (key: string) => Promise<{ link: string; challenge?: ChallengeInfo }>;
+  link?: (key: string, gosUrl?: string | null) => Promise<{ link: string; challenge?: ChallengeInfo }>;
   capture?: (
     pageUrl: string,
     adapter: HostAdapter,
@@ -407,8 +407,8 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   const store = deps.store ?? defaultStore();
   // Frames go to the step that is running: the source step owns the source browser, the adapter step the host pages.
   const sink: FrameSink = {};
-  const lookup = deps.lookup ?? ((q, o) => primesrcProvider.lookup(q, { ...o, frames: sink }));
-  const link = deps.link ?? ((key: string) => primesrcProvider.link(key, { frames: sink }));
+  // The normal lookup reads the item page the site renders; an injected lookup (a test) keeps the api route label.
+  const link = deps.link ?? ((key: string, gosUrl?: string | null) => primesrcProvider.link(key, { frames: sink, gosUrl }));
   const doFetch = deps.fetchImpl ?? fetch;
   const onFrame = (f: { data: string; url: string }) => {
     state.seq += 1;
@@ -446,9 +446,20 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   const sourceHit = await getEntry<SourceServer[]>(sourceKey, store);
   setStep(state, "source", { cache: cacheLabel(sourceHit), detail: cacheDetail(sourceHit) });
   let servers: SourceServer[];
+  // Which route really ran, in the owner's words: the page's own table, or the hidden api fallback.
+  let sourceRoute = SOURCE_ROUTES.page.label;
+  let pageTitle = "";
   try {
     // The source browser's frames belong to this step, so the panel has a picture for the source lookup too.
-    servers = await lookup(query, { store, frames: sink });
+    if (deps.lookup) {
+      servers = await deps.lookup(query, { store, frames: sink });
+      sourceRoute = SOURCE_ROUTES.api.label;
+    } else {
+      const found = await primesrcProvider.lookupResult!(query, { store, frames: sink });
+      servers = found.servers;
+      sourceRoute = found.route.label;
+      pageTitle = found.pageTitle ?? "";
+    }
   } catch (e) {
     // Name the request and its real cause: the URL, the answer or the socket error, and the next step.
     return fail(state, requestFailure("Source lookup", primesrcSearchUrl(query), e));
@@ -456,7 +467,9 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   if (!servers.length) return fail(state, `Source lookup ${primesrcSearchUrl(query)} returned no servers for this id.`);
   setStep(state, "source", {
     state: "pass",
-    detail: `${servers.length} server(s): ${servers.map((s) => s.name).join(", ")} · ${cacheDetail(sourceHit)}`,
+    detail: `${servers.length} server(s): ${servers.map((s) => s.name).join(", ")} · ${sourceRoute}` +
+      (pageTitle ? ` (the page says "${pageTitle}")` : "") +
+      ` · ${cacheDetail(sourceHit)}`,
     cache: cacheLabel(sourceHit),
   });
 
@@ -538,7 +551,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
     let stage = "source";
     try {
       stage = "source";
-      const sourceLink = override ? null : await link(row.key);
+      const sourceLink = override ? null : await link(row.key, row.gosUrl);
       noteChallenge(state, sourceLink?.challenge);
       const pageUrl = override || sourceLink!.link;
       // The page is known before the browser opens: a failed row can then offer a calibration on this page.

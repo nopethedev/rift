@@ -22,7 +22,10 @@ describe("one attempt every 5 s", () => {
   it("keeps clicking on the interval until the page clears or the budget ends", () => {
     expect(py).toContain("CLICK_INTERVAL_S = 5.0");
     expect(cadence).toContain("if now >= click_end:");
-    expect(cadence).toContain("next_click_at = time.monotonic() + CLICK_INTERVAL_S");
+    // Never a metronome: 5 s scaled by a random amount, never below the floor.
+    expect(cadence).toContain(
+      "next_click_at = time.monotonic() + max(CLICK_INTERVAL_MIN_S, CLICK_INTERVAL_S * rng.uniform(*CLICK_INTERVAL_JITTER))",
+    );
     // The click budget ends the loop; nothing else does while the page is still a challenge.
     expect(cadence).toContain('reason = click_line("unsolved")');
     expect(cadence).toContain("break");
@@ -54,7 +57,9 @@ describe("the click is the end of a curved path", () => {
     expect(py).toContain("def curved_path(start: tuple[float, float], target: tuple[float, float], rng: random.Random)");
     expect(py).toContain("bow = rng.uniform(0.12, 0.28)");
     expect(py).toContain("points.append((tx, ty))");
-    expect(py).toContain("async def click_onto(page, rng: random.Random, target: tuple[float, float], budget_s: float) -> str");
+    expect(py).toContain(
+      "async def click_onto(page, rng: random.Random, target: tuple[float, float], budget_s: float, step: str = \"plain\") -> str",
+    );
     // The click is sent after the pointer reached the target: never mid-path.
     const finalHop = py.indexOf("await asyncio.wait_for(pointer_move(page, x, y, rng, steps=2), MOVEMENT_GUARD_S)");
     const click = py.indexOf("await send_click(page, x, y)");
@@ -100,9 +105,9 @@ describe("the click is the end of a curved path", () => {
 describe("a run that never clicked says why", () => {
   it("puts the count, the interval and the outcome in the row", () => {
     expect(py).toContain("def click_line(how: str) -> str:");
-    expect(py).toContain(
-      'f"{clicks} click{plural} on a {CLICK_INTERVAL_S:g} s interval, each after a curved move onto the box"',
-    );
+    // The row begins with what the press really did to the box, then the interval it keeps, jittered.
+    expect(py).toContain('bits = [press or f"{clicks} click{plural}, the box was not read back"]');
+    expect(py).toContain('bits.append(f"on a jittered {CLICK_INTERVAL_S:g} s interval, after a curved move onto the box")');
     expect(py).toContain('"the click budget ended with the page still up"');
     expect(py).toContain('"the click budget ended with no tick box found"');
     expect(py).toContain('"the outer limit ended with the box still unchecked"');
