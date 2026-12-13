@@ -108,9 +108,10 @@ describe("the sidecar applies the source click after its own attempt", () => {
   });
 
   it("holds a saved host click until a tick box is really on the page", () => {
-    // A spinner page has nothing to hit: the point waits for the box instead of burning the click budget on nothing.
+    // A spinner page has nothing to hit: the point goes down only once a box is measurable, and it is also the fallback
+    // target of every cadence attempt whose box the detector cannot see.
     expect(py).toContain("if await widget_point(page) is not None:");
-    expect(py).toContain("deferred_saved = True");
+    expect(py).toContain("target = last_point or await saved_spot()");
   });
 
   it("puts the point down once the automatic attempt has failed, then re-checks the page", () => {

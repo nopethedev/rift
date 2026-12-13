@@ -131,18 +131,26 @@ CHALLENGE_IMAGE_NOTE = "an image puzzle is on the page"
 # random moment. These two lines say the wait is still looking, and then that the box arrived.
 CHALLENGE_WATCH_NOTE = "no tick box yet, the spinner page is still checking — watching"
 CHALLENGE_LATE_WIDGET_NOTE = "the tick box appeared on the spinner page"
-# The spinner's own motion is the signal that the widget has finished loading: Cloudflare turns a loading icon and swaps
-# it for the tick box once the frame is ready. Two small frames are compared a moment apart, so a stopped spinner starts
-# the click and a spinner that never stops falls back to the polling clicks.
-CHALLENGE_SPINNER_BUSY_NOTE = "the spinner is still turning: the tick box is not ready yet"
-CHALLENGE_SPINNER_STOPPED_NOTE = "the spinner stopped moving and the tick box appeared on the spinner page"
+# The spinner's own motion, read as text for the row only. It never stops a click: a real page often keeps its loading
+# icon turning while the tick box is already there and clickable, and waiting on that icon is what made the owner's page
+# circle about and never press. Two small frames are compared a moment apart.
 # How far apart the two frames are, how often a busy page is re-sampled, and how much of it one frame may take.
 SPINNER_SAMPLE_GAP_S = 0.6
 SPINNER_SAMPLE_EVERY_S = 1.0
 SPINNER_REGION_MAX_PX = 360
-# How long a widget page waits for the spinner to stop before the polling clicks take over. A spinner that never stops
-# must never hold the click back for the whole budget.
-SPINNER_READY_WAIT_S = 8.0
+# The click cadence: while the challenge is up, one attempt every this many seconds. Nothing may delay an attempt — not
+# the spinner reading, not a slow screenshot, and not the movement — because the next click time is compared with the
+# clock and not with the length of a step.
+CLICK_INTERVAL_S = 5.0
+# The curved move onto the box, in page pixels: one arc, a slight overshoot, a short settle. It must fit inside the
+# interval, so it is capped, and the click goes down at the end of the path even when the cap is reached first.
+CLICK_PATH_MAX_S = 2.0
+CLICK_PATH_STEPS = (4, 9)
+# One pointer move never runs longer than this, so a hung move can never stall the cadence.
+MOVEMENT_GUARD_S = 1.5
+# The spinner reading takes this long at most, and only in a wait that has this much room. It is text for the row.
+CLICK_MOTION_GUARD_S = 1.6
+CLICK_MOTION_ROOM_S = 1.9
 SPINNER_STAGE_SELECTORS = (
     "#challenge-stage",
     "#cf-challenge-running",
@@ -600,10 +608,7 @@ async def captcha_vendor(page) -> str:
 # The owner's words for the browser: put the pointer in a random spot, be impatient, move around, click the box several
 # times, move again, then wait. Nothing here may repeat a fixed spot, a fixed distance or a fixed pause.
 _last_pause = 0.0
-CLICKS_PER_ROUND = (2, 2)
-MAX_CLICK_ROUNDS = 3
-ROUND_GAP_S = (0.8, 2.0)
-# How long the pointer moves about and watches the page after one round of clicks, before the next round.
+# How long the page is watched after a click, before the next attempt. Never longer than the time to that attempt.
 ROUND_WATCH_S = 2.0
 
 
@@ -887,20 +892,6 @@ async def running_animations(page) -> int:
         return -1
 
 
-async def late_widget_note(page) -> str:
-    """The sentence for a box that was not on the page a moment ago: did the spinner stop, or is it still turning?
-
-    The reading is taken with the box already on the page, so the sentence and the reported motion never disagree. Two
-    readings, because the box itself finishes painting in the moment it mounts: only a page that is still changing twice
-    is called still moving.
-    """
-    for _ in range(2):
-        motion = await spinner_motion(page)
-        if motion["state"] == "stopped":
-            return CHALLENGE_SPINNER_STOPPED_NOTE
-    return CHALLENGE_LATE_WIDGET_NOTE
-
-
 async def set_ring(page, shown: bool) -> None:
     """Hide or show our own pointer ring.
 
@@ -943,53 +934,114 @@ async def spinner_motion(page) -> dict:
     return {"state": state, "animations": animations, "region": region is not None}
 
 
-async def press_widget(page, rng: random.Random, until: float, live: bool = False) -> tuple[int, str, bool]:
-    """One round of impatient clicking: move about, click the measured tick box a few times, move about again.
 
-    The click always lands on the point measured a moment before it. The random movement happens before the aim, never
-    between the aim and the click, so a real click is never carried away from the box. The gaps between the clicks are
-    human: never a double click, never the same gap twice. In a live session (`live`) the admin's own click is checked
-    before every press: it wins when it lands first, even in the middle of a round.
+# The click's own approach: one curved path that ends on the measured centre, then a click at that end.
+def curved_path(start: tuple[float, float], target: tuple[float, float], rng: random.Random) -> list[tuple[float, float]]:
+    """A short human path onto the target: an arc off the straight line, a slight overshoot, then the box itself.
+
+    The last point is always the target: the click goes down only at the end of the path, with the pointer on the box. A
+    path is never a ruler line: it bows to one side, wobbles by a few pixels and corrects itself at the end.
+    """
+    sx, sy = start
+    tx, ty = target
+    dx, dy = tx - sx, ty - sy
+    length = max(1.0, (dx * dx + dy * dy) ** 0.5)
+    bow = rng.uniform(0.12, 0.28) * min(length, 180.0) * rng.choice((-1.0, 1.0))
+    cx, cy = (sx + tx) / 2 + (-dy / length) * bow, (sy + ty) / 2 + (dx / length) * bow
+    steps = rng.randint(*CLICK_PATH_STEPS)
+    points: list[tuple[float, float]] = []
+    for i in range(1, steps):
+        t = i / steps
+        px = (1 - t) ** 2 * sx + 2 * (1 - t) * t * cx + t * t * tx
+        py = (1 - t) ** 2 * sy + 2 * (1 - t) * t * cy + t * t * ty
+        points.append((px + rng.uniform(-3, 3), py + rng.uniform(-3, 3)))
+    # A short overshoot past the box, then back onto it: a hand corrects itself. Capped, so the pointer never ends far
+    # from the centre it has to press.
+    over = min(12.0, max(2.0, length * 0.06))
+    points.append((tx + dx / length * over + rng.uniform(-2, 2), ty + dy / length * over + rng.uniform(-2, 2)))
+    points.append((tx, ty))
+    return points
+
+
+async def pointer_target(page, x: float, y: float) -> str:
+    """What the page itself reports under (x, y): the proof that the click lands on the box.
+
+    `bounding_box()` and the mouse both use CSS pixels of the page viewport, so a device pixel ratio of 2 changes the
+    screenshot's pixels and not the click's. A box inside a cross-origin frame is measured through its own frame locator,
+    which Playwright reports in page coordinates, and this reading names the element the pointer is really on: a click
+    that lands nowhere is then told apart from a click that lands on the widget.
+    """
+    try:
+        found = await page.evaluate(
+            "(p) => { const el = document.elementFromPoint(p[0], p[1]);"
+            " if (!el) return 'nothing';"
+            " const role = el.getAttribute ? el.getAttribute('role') : null;"
+            " return el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (role ? '[' + role + ']' : ''); }",
+            [x, y],
+        )
+        return str(found)[:60]
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no script
+        return "unknown"
+
+
+async def pixel_scale(page) -> str:
+    """The page's own pixel facts, for the log: device pixel ratio, viewport size and scroll offset.
+
+    The mouse moves in CSS pixels of the viewport and `bounding_box()` reports the same units, so a click can only miss
+    if those two ever disagree. Saying them out loud makes a missed click explainable instead of a guess.
+    """
+    try:
+        facts = await page.evaluate(
+            "() => [window.devicePixelRatio || 1, window.innerWidth, window.innerHeight,"
+            " window.scrollX | 0, window.scrollY | 0]"
+        )
+        dpr, width, height, scroll_x, scroll_y = facts
+        return f"dpr {dpr}, viewport {int(width)}x{int(height)}, scroll {int(scroll_x)}x{int(scroll_y)}"
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no script
+        return "pixel scale unknown"
+
+
+async def click_onto(page, rng: random.Random, target: tuple[float, float], budget_s: float) -> str:
+    """Move the pointer onto `target` along a curved path, then click at the end of that path.
+
+    The click only ever goes down at the end of the path, with the pointer on the measured centre: never mid-path, and
+    never on a spot the path did not reach. The move is capped by `budget_s` (a couple of seconds): when the cap is
+    reached the pointer goes straight onto the box and the click still goes down, so a slow path cannot swallow a click.
+    Returns what the page reports under the pointer, for the row.
     """
     if not page_alive(page):
-        return 0, page_gone_reason(), False
-    await human_fidget(page, rng)
-    point = await widget_point(page)
-    if point is None:
-        return 0, "no tick box could be measured on the page", False
-    clicks = 0
-    admin = False
-    for _ in range(rng.randint(*CLICKS_PER_ROUND)):
-        if time.monotonic() >= until:
+        raise PageClosed(page_gone_reason())
+    start = await pointer_report(page)
+    if start is None:
+        width, height = await _viewport(page)
+        start = (width / 2, height / 2)
+    end = time.monotonic() + max(0.4, budget_s)
+    for x, y in curved_path(start, target, rng)[:-1]:
+        if end - time.monotonic() <= 0:
             break
-        if live and await poll_admin_click(page, "challenge"):
-            admin = True
-            break
-        # A small jitter around the measured point, then the click: the pointer never wanders away from it.
-        x = point[0] + rng.uniform(-2.0, 2.0)
-        y = point[1] + rng.uniform(-2.0, 2.0)
         try:
-            await move_to(page, x, y, rng)
-            await send_click(page, x, y)
-        except PageClosed as e:
-            # The page went away under the click: the round ends here and the run names the close as its reason.
-            log(f"the click on the tick box stopped: {e}")
-            return clicks, f"the page went away after {clicks} click(s)", admin
-        except Exception as e:  # noqa: BLE001 - the page navigated on the last click: there is no box left to press
-            # A press that never reached the page is named, never swallowed: the row and the log say it happened.
-            log(f"the click on the tick box failed: {type(e).__name__}: {str(e).splitlines()[0][:120]}")
+            await asyncio.wait_for(pointer_move(page, x, y, rng, steps=rng.randint(2, 4)), MOVEMENT_GUARD_S)
+        except PageClosed:
+            raise
+        except Exception:  # noqa: BLE001 - a move that fails leaves the path; the click still goes down
             break
-        clicks += 1
-        # The page can clear on this click: stop pressing a box that is gone, and let the round end early. This check is
-        # the cheap one (the tick box), so several clicks still fit in the click budget.
-        if await widget_point(page) is None:
-            break
-        await vary(rng, 0.28, 0.9)
-        # Between two clicks the hand moves away and comes back: an impatient person, not a double click.
-        if rng.random() < 0.5:
-            await human_fidget(page, rng, moves=1)
-    return clicks, f"the browser's humanizer clicked the tick box {clicks} time(s)", admin
-
+        # An uneven, short pause between two points, never past the cap.
+        await asyncio.sleep(min(rng.uniform(0.02, 0.07), max(0.0, end - time.monotonic())))
+    x, y = target
+    if not page_alive(page):
+        raise PageClosed(page_gone_reason())
+    try:
+        await asyncio.wait_for(pointer_move(page, x, y, rng, steps=2), MOVEMENT_GUARD_S)
+    except PageClosed:
+        raise
+    except Exception:  # noqa: BLE001 - the last hop failed: the click below names the page if it is gone
+        log("the last pointer move onto the box did not reach the page")
+    # A short settle on the box, then the click at the end of the path.
+    await asyncio.sleep(min(rng.uniform(0.05, 0.16), max(0.0, end - time.monotonic()) + 0.12))
+    landed = await pointer_target(page, x, y)
+    await send_click(page, x, y)
+    log(f"clicked ({int(x)}, {int(y)}) at the end of a curved move; under the pointer: {landed}")
+    return landed
 
 async def tick_present(page) -> bool:
     """The tick box (or the frame it sits in) is still on the page.
@@ -1029,16 +1081,32 @@ async def challenge_gone(page) -> bool:
     return True
 
 
-async def watch_cleared(page, rng: random.Random, seconds: float) -> bool:
-    """Watch the page after a click, moving the pointer about while it waits. True when the challenge is gone."""
+
+async def watch_between_clicks(page, rng: random.Random, seconds: float) -> bool:
+    """The wait between two clicks: the hand drifts about, the page is checked, and the spinner may be read as text.
+
+    Bounded by `seconds`, which is never longer than the time to the next attempt, so nothing here can delay or skip a
+    click. The spinner reading is text for the row only: it is skipped when the wait has no room for it, and it never
+    decides whether a click goes down. True as soon as the challenge is gone.
+    """
     end = time.monotonic() + max(0.0, seconds)
+    motion_due = True
     while time.monotonic() < end:
         if await challenge_gone(page):
             return True
-        await human_fidget(page, rng, moves=1)
-        await vary(rng, 0.25, 0.9)
+        if motion_due and end - time.monotonic() >= CLICK_MOTION_ROOM_S:
+            motion_due = False
+            try:
+                await asyncio.wait_for(spinner_motion(page), CLICK_MOTION_GUARD_S)
+            except Exception:  # noqa: BLE001 - the reading is text only: a failed sample never stops a click
+                pass
+            continue
+        try:
+            await asyncio.wait_for(drift(page, rng), MOVEMENT_GUARD_S)
+        except Exception:  # noqa: BLE001 - the next pass checks the page again
+            pass
+        await asyncio.sleep(min(rng.uniform(0.25, 0.6), max(0.0, end - time.monotonic())))
     return await challenge_gone(page)
-
 
 async def click_texts(page, labels: list[str]) -> None:
     """Best-effort clicks for age gates / "continue" / play buttons."""
@@ -1089,12 +1157,13 @@ async def solve_challenge(
     # Who pressed the box last, in a live session: the note must name the click that really ended the page, not his.
     last_click = ""
     late_box = False
-    # A saved host click waits for a measurable tick box: see the branch below.
-    deferred_saved = False
-    # A widget page can be mounted before its box is filled in: no round is spent until the spinner stops moving, and the
-    # wait for that stop is short and bounded (`spinner_ready_by`).
-    box_ready = False
-    spinner_ready_by = 0.0
+    # The click cadence: one attempt every CLICK_INTERVAL_S, each one a curved move that ends on the box.
+    next_click_at = 0.0
+    # The last spot the pointer really pressed, in page pixels: the target when a box cannot be measured.
+    last_point: tuple[float, float] | None = None
+    # When a tick box was first measurable, and what the last attempt did: both are row text.
+    box_seen_at = 0.0
+    spot_note = ""
     if click_ms is None:
         click_end = deadline
     else:
@@ -1103,6 +1172,49 @@ async def solve_challenge(
 
     def seconds() -> float:
         return round(time.monotonic() - started, 1)
+
+    async def saved_spot() -> tuple[float, float] | None:
+        """The host's saved point for this page, in page pixels: the target when no box can be measured.
+
+        A saved point is a fraction of the frame, the way it was recorded, so it is turned into pixels with the page's own
+        viewport size: the same units the mouse moves in.
+        """
+        if saved_point.get("purpose") != "challenge":
+            return None
+        try:
+            x = float(saved_point.get("x"))
+            y = float(saved_point.get("y"))
+        except (TypeError, ValueError):
+            return None
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+            return None
+        width, height = await _viewport(page)
+        return x * width, y * height
+
+    def click_line(how: str) -> str:
+        """The row's own sentence: how many clicks the browser sent, on what interval, and how the attempt ended.
+
+        A run that never clicked says why here, so the row alone explains it: no box and no saved spot, or the click
+        budget ran out with the page still up. The spinner is text only: it is never a reason to delay a click.
+        """
+        if clicks:
+            plural = "" if clicks == 1 else "s"
+            bits = [f"{clicks} click{plural} on a {CLICK_INTERVAL_S:g} s interval, each after a curved move onto the box"]
+        elif how != "none" and state == "solved":
+            bits = ["no click was needed by the browser"]
+        else:
+            bits = ["no click was placed"]
+        if spot_note:
+            bits.append(spot_note)
+        if box_seen_at:
+            bits.append(f"box in view from {round(box_seen_at - started, 1)} s")
+        if how == "unsolved":
+            bits.append(
+                "the click budget ended with the page still up" if clicks else "the click budget ended with no tick box found"
+            )
+        elif how != "none":
+            bits.append(f"challenge cleared after {seconds()} s")
+        return " · ".join(bits)
 
     def finish(how: str) -> tuple[str, str, str, float]:
         nonlocal reason
@@ -1129,6 +1241,7 @@ async def solve_challenge(
                 "rounds": rounds,
                 "moves": MOVES[0],
                 "motion": LAST_MOTION[0],
+                "summary": click_line(how) if how != "none" else "",
             }
         )
         return state, reason, how, took
@@ -1161,7 +1274,6 @@ async def solve_challenge(
                     return finish("click")
                 log("the saved calibration did not clear the challenge: carrying on with the automatic click")
         else:
-            deferred_saved = True
             log("the saved click waits: this page shows no tick box yet")
 
     # A live session: the admin clicks the frame, and the same browser continues from that click. The wait watches the
@@ -1183,7 +1295,6 @@ async def solve_challenge(
     # 2. Watch the page. A tick box is clicked, once it is really there and with its own budget; a spinner-only page is
     #    never clicked into the void, it is watched up to the whole deadline with a picture every few seconds.
     last_shot = 0.0
-    passes = 0
     while time.monotonic() < deadline:
         # A page that closed cannot be clicked, and must never be read as "cleared" (a closed page has no title and no
         # widget, which looks like a pass): the run ends here and names the close as its reason.
@@ -1250,7 +1361,7 @@ async def solve_challenge(
                 late = kind == "self" and kind_now == "widget"
                 late_box = late_box or late
                 kind = kind_now
-                note = await late_widget_note(page) if late else challenge_note(kind)
+                note = challenge_note(kind)
                 reason = note
                 log(f"challenge page: {note}")
                 emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": seconds()})
@@ -1280,130 +1391,81 @@ async def solve_challenge(
             log(reason)
             break
 
-        if kind == "widget":
-            # The frame can be mounted before its box is filled in: Cloudflare draws the spinner first. While it turns,
-            # no round is spent and nothing is clicked into the empty widget; the stop starts the click budget. The click
-            # budget bounds this wait too, so a spinner that never stops falls back to the polling clicks below.
-            if rounds == 0 and not box_ready:
-                motion = await spinner_motion(page)
-                if motion["region"] and motion["state"] == "moving":
-                    if not spinner_ready_by:
-                        spinner_ready_by = time.monotonic() + SPINNER_READY_WAIT_S
-                    if time.monotonic() < spinner_ready_by:
-                        if reason != CHALLENGE_SPINNER_BUSY_NOTE:
-                            note = CHALLENGE_SPINNER_BUSY_NOTE
-                            reason = note
-                            log(f"challenge page: {note}")
-                            emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": seconds()})
-                        log(f"challenge: the spinner is still turning after {int(time.monotonic() - started)} s; no click yet")
-                        await keep_moving(page, rng, min(1.2, max(0.0, spinner_ready_by - time.monotonic())))
-                        continue
-                    # The spinner never stopped: the polling clicks take over instead of the click being held back.
-                    log("challenge: the spinner never stopped moving: the polling clicks take over")
-                box_ready = True
-                if motion["region"] and motion["state"] == "stopped":
-                    # The spinner turned and has stopped: the box exists now, and its budget starts now, not at the first
-                    # second of the page. The capture deadline still caps it; no timeout value changes.
-                    late_box = True
-                    note = CHALLENGE_SPINNER_STOPPED_NOTE
-                    reason = note
-                    log(f"challenge page: {note}")
-                    emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": seconds()})
-                    if click_ms is not None:
-                        budget = click_ms if click_ms > 0 else CHALLENGE_CLICK_MS_DEFAULT
-                        click_end = min(deadline, time.monotonic() + max(5.0, budget / 1000.0))
-            # A saved host click that had to wait for the box goes down first, once the box is really there.
-            if deferred_saved and not saved_applied:
-                saved_applied = True
-                if await apply_point(page, saved_point):
-                    emit({"type": "calibration", "used": "challenge", "url": page.url})
-                    log("the tick box is on the page now: the saved click goes down first")
-                    if await wait_challenge_cleared(page, min(CLICK_SETTLE_S, max(0.0, deadline - time.monotonic()))):
-                        state = "solved"
-                        clicked = True
-                        reason = "the saved calibration cleared it"
-                        break
-                    log("the saved calibration did not clear the challenge: carrying on with the automatic click")
-            now = time.monotonic()
-            # A round is several clicks with human gaps, then a move around and a watch. A second round follows while
-            # budget is left, so one click that does not clear the page is not the end. It never spins forever: the
-            # click budget and the capture deadline both stop it.
-            if rounds >= MAX_CLICK_ROUNDS or now >= click_end:
-                reason = (
-                    f"the tick box stayed for {int(now - started)} s and {clicks} click(s) in {rounds} round(s) did not clear it"
-                    if clicks
-                    else f"a tick box was on the page for {int(now - started)} s and no click could be placed"
-                )
-                log(reason)
-                break
-            rounds += 1
-            round_started = time.monotonic()
-            made, why, admin = await press_widget(page, rng, min(click_end, deadline), live)
-            clicks += made
-            clicked = clicked or made > 0
-            reason = why
-            if live and made > 0:
-                last_click = "browser"
-            if admin:
-                last_click = "admin"
-                clicked = True
-                reason = "the admin clicked the tick box"
-            log(
-                f"challenge round {rounds}/{MAX_CLICK_ROUNDS}: {why} "
-                f"in {int((time.monotonic() - round_started) * 1000)} ms, {int(max(0.0, click_end - time.monotonic()))} ms of the click budget left"
-            )
-            if await watch_cleared(page, rng, min(ROUND_WATCH_S, max(0.0, deadline - time.monotonic()))):
+        # ---- The click cadence: one attempt every CLICK_INTERVAL_S while the challenge is up. ------------------------
+        # Nothing is allowed in front of an attempt: the spinner reading is row text, the movement is the path onto the
+        # box, and the next click time is compared with the clock, so a slow screenshot or a slow move can never skip one.
+        now = time.monotonic()
+        if now >= click_end:
+            # The budget or the capture deadline ended with the page still up: the row says how many clicks went down.
+            reason = click_line("unsolved")
+            log(f"challenge: {reason}")
+            break
+        if now < next_click_at:
+            wait_s = min(next_click_at, click_end, deadline) - now
+            if wait_s > 0 and await watch_between_clicks(page, rng, wait_s):
                 state = "solved"
-                log(f"challenge cleared after round {rounds} ({clicks} click(s))")
+                log(f"challenge cleared between two clicks after {clicks} click(s)")
                 break
-            # Not cleared: the hand moved about during the watch; wait a random while, then click again next round.
-            await vary(rng, *ROUND_GAP_S)
             continue
 
-        # No widget yet. A spinner page can grow a tick box seconds later (Cloudflare mounts it at a random moment), so
-        # this is not a decision made once: every short pass looks again, inside child frames too, and the box is clicked
-        # the moment it appears. The pass is one short line in the run log, and the row says in plain words that the wait
-        # is still looking.
-        passes += 1
-        # The spinner's motion is the clock here: a stopped spinner means the widget has finished loading, so the box is
-        # looked for again at that moment instead of on a fixed schedule. The poll below still runs every pass, which is
-        # the fallback for a spinner page that never stops.
-        motion = await spinner_motion(page)
-        found = await widget_point(page)
-        if found is None and motion["state"] == "stopped":
-            found = await widget_point(page)
-        if found is None:
-            if note != CHALLENGE_WATCH_NOTE:
-                note = CHALLENGE_WATCH_NOTE
-                reason = note
-                log(f"challenge page: {note}")
-                emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": seconds()})
+        # An attempt is due. The box is measured afresh, in page pixels: when it is found, that is the target. When it is
+        # not, the last spot is used (the measured box centre from an earlier attempt, else the host's saved point), so a
+        # page whose box the detector cannot see is still clicked on the interval.
+        rounds += 1
+        fresh = await widget_point(page)
+        if fresh is not None and not box_seen_at:
+            box_seen_at = time.monotonic()
             log(
-                f"challenge watch {passes}: no tick box yet ({int(time.monotonic() - started)} s, spinner "
-                f"{motion['state']}, {MOVES[0]} pointer move(s))"
+                f"challenge attempt {rounds}: a tick box is measurable at {int(fresh[0])} x, {int(fresh[1])} y "
+                f"({await pixel_scale(page)})"
             )
-            # The hand stays on the page while the widget loads: a still pointer is what the owner saw as "not moving".
-            await drift(page, rng)
-        else:
-            kind = "widget"
-            late_box = True
-            note = await late_widget_note(page)
-            reason = note
-            log(
-                f"challenge watch {passes}: a tick box appeared after {int(time.monotonic() - started)} s "
-                f"at {int(found[0])} x, {int(found[1])} y (spinner {motion['state']}, {MOVES[0]} pointer move(s))"
-            )
-            emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": seconds()})
-            # The box was not on the page when this wait began, so the click budget starts now, not from the first second.
-            # The capture deadline still caps it; no timeout value changes.
-            if click_ms is not None:
-                budget = click_ms if click_ms > 0 else CHALLENGE_CLICK_MS_DEFAULT
-                click_end = min(deadline, time.monotonic() + max(5.0, budget / 1000.0))
+        target = fresh
+        if target is None:
+            target = last_point or await saved_spot()
+        if target is None:
+            spot_note = "the tick box was never found, and no spot was saved for this page"
+            reason = spot_note
+            next_click_at = now + CLICK_INTERVAL_S
+            log(f"challenge attempt {rounds}: {spot_note}; the next attempt is in {CLICK_INTERVAL_S:g} s")
+            await watch_between_clicks(page, rng, min(CLICK_INTERVAL_S, max(0.0, click_end - time.monotonic())))
             continue
+        spot_note = "the box was measured" if fresh is not None else "the box was not measurable, used the last spot"
+        last_point = target
+        # The curved move and the click at its end. The move is capped, so the click always goes down on the interval.
+        landed = await click_onto(page, rng, target, min(CLICK_PATH_MAX_S, max(0.6, min(click_end, deadline) - now)))
+        clicks += 1
+        clicked = True
+        if live:
+            last_click = "browser"
+        reason = f"the browser clicked the tick box after a curved move ({spot_note}, {landed} under the pointer)"
+        next_click_at = time.monotonic() + CLICK_INTERVAL_S
+        log(
+            f"challenge attempt {rounds}: click {clicks} at {int(target[0])} x, {int(target[1])} y, "
+            f"{landed} under the pointer, {spot_note}; the next attempt is in {CLICK_INTERVAL_S:g} s"
+        )
+        emit(
+            {
+                "type": "challenge",
+                "state": "unsolved",
+                "kind": kind,
+                "note": note or challenge_note(kind),
+                "seconds": seconds(),
+                "clicks": clicks,
+                "rounds": rounds,
+                "moves": MOVES[0],
+                "motion": LAST_MOTION[0],
+                "summary": click_line("unsolved"),
+            }
+        )
+        # The page is watched after the click, never longer than the time to the next attempt.
+        if await watch_between_clicks(page, rng, min(ROUND_WATCH_S, max(0.0, next_click_at - time.monotonic()))):
+            state = "solved"
+            log(f"challenge cleared after click {clicks}")
+            break
         if JOB.get("frames") and time.monotonic() - last_shot >= SELF_CHALLENGE_SHOT_S:
             last_shot = time.monotonic()
             await emit_frame(page, "challenge")
-        await asyncio.sleep(WATCH_STEP_S)
+        continue
 
     # The last chance for the saved source click: a page whose automatic attempt ended without a full round (the click
     # budget was already spent) still gets it, once, and only while the challenge is really up.

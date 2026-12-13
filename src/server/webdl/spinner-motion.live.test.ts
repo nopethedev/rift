@@ -1,9 +1,9 @@
 /**
- * The spinner's motion, on the real engine: a loading icon first, the tick box seconds later.
+ * The click cadence, on the real engine: a click every 5 s, each one after a curved move onto the box.
  *
- * Two pages the owner met: the box arrives while the browser is still watching the spinner (5 s), and the box arrives after
- * the browser's first fixed look (12 s). A fixed wait or a spent click budget catches neither; the motion reading catches
- * both. The same run proves the pointer really moved, because a movement loop that does nothing must not pass again.
+ * Three pages the owner met, or needs to trust: a loading icon that never stops turning while the tick box is already
+ * clickable (his own `/l` page, where the pointer circled and never pressed), a box that appears long after the first
+ * look, and a page with no box at all, which must end with an honest row and no crash.
  *
  * Opt-in only: `WEB_DL_LIVE=1 CAMOUFOX_PYTHON=… npx vitest run src/server/webdl/spinner-motion.live.test.ts`.
  */
@@ -18,10 +18,14 @@ interface Host {
   lateLinkUrl(key?: string): string;
   /** The same page, with the box at 12 s: after the browser's first fixed look. */
   laterLinkUrl(key?: string): string;
+  /** The owner's real shape: the loading icon never stops turning, and the tick box is clickable. */
+  foreverSpinLinkUrl(key?: string): string;
+  /** No tick box ever appears and the page never clears. */
+  stuckLinkUrl(key?: string): string;
   close(): Promise<void>;
 }
 
-describe.skipIf(!LIVE)("the spinner's motion is what starts the click", () => {
+describe.skipIf(!LIVE)("one click every 5 s, each after a curved move onto the box", () => {
   let host: Host;
 
   beforeAll(async () => {
@@ -53,13 +57,31 @@ describe.skipIf(!LIVE)("the spinner's motion is what starts the click", () => {
     const info = capture.challengeInfo;
     console.log(
       `[${label}] kind ${info?.kind} · ${info?.how} in ${info?.seconds} s · motion ${info?.motion} · ` +
-        `${info?.moves ?? 0} pointer move(s) · note: ${info?.note}`,
+        `${info?.clicks ?? 0} click(s) · summary: ${info?.summary}\n  log: ${capture.log.slice(-6).join(" | ")}`,
     );
     return info;
   };
 
   it(
-    "clicks the box that arrives after the first look, because the spinner stopped",
+    "clicks a tick box that sits under a spinner that never stops turning",
+    async () => {
+      // The owner's own page: the icon turns forever, and the box is already clickable. A wait for the icon to stop is
+      // what made the pointer circle and never press.
+      const capture = await run(host.foreverSpinLinkUrl("forever-spin1"));
+      const info = report("spinner forever", capture);
+      if (!info) throw new Error("the capture reported no challenge result");
+      expect(info.kind).toBe("widget");
+      expect(info.how).toBe("click");
+      expect(info.clicks ?? 0).toBeGreaterThanOrEqual(1);
+      expect(info.summary).toMatch(/curved move onto the box/);
+      expect(info.summary).toMatch(/the box was measured/);
+      expect(capture.json[0]?.status).toBe(200);
+    },
+    150_000,
+  );
+
+  it(
+    "clicks the box that arrives after the first look",
     async () => {
       // The fixture picks its gate from the key: `later…` is the page whose box mounts at 12 s.
       const capture = await run(host.laterLinkUrl("later-motion1"));
@@ -67,27 +89,30 @@ describe.skipIf(!LIVE)("the spinner's motion is what starts the click", () => {
       if (!info) throw new Error("the capture reported no challenge result");
       expect(info.kind).toBe("widget");
       expect(info.how).toBe("click");
-      expect(info.motion).not.toBe("unknown");
-      // The row says the stop was the signal, not a timer.
-      expect(info.note).toMatch(/the spinner stopped moving/);
-      // The impatient hand really moved on the page.
-      expect(info.moves ?? 0).toBeGreaterThanOrEqual(5);
+      // A click only went down once the box was on the page: the interval kept looking, and the row says when it
+      // appeared. The first attempt found no box, so the click is not round one.
+      expect(info.summary).toMatch(/curved move onto the box/);
+      expect(info.summary).toMatch(/box in view from/);
+      expect(info.rounds ?? 0).toBeGreaterThanOrEqual(2);
       expect(capture.json[0]?.status).toBe(200);
     },
     150_000,
   );
 
   it(
-    "clicks the box that arrives while the self-clear wait runs",
+    "says in the row that nothing was clicked when no box ever appears",
     async () => {
-      const capture = await run(host.lateLinkUrl("late-motion2"));
-      const info = report("spinner late", capture);
+      const capture = await run(host.stuckLinkUrl("stuck-nobox1"));
+      const info = report("spinner stuck", capture);
       if (!info) throw new Error("the capture reported no challenge result");
-      expect(info.kind).toBe("widget");
-      expect(info.how).toBe("click");
-      expect(info.motion).not.toBe("unknown");
-      expect(info.moves ?? 0).toBeGreaterThanOrEqual(5);
-      expect(capture.json[0]?.status).toBe(200);
+      expect(info.how).toBe("unsolved");
+      expect(info.clicks ?? 0).toBe(0);
+      // The honest row: no box, no saved spot, the budget ended. No crash and no claim of a click.
+      expect(info.summary).toMatch(/no click was placed/);
+      expect(info.summary).toMatch(/the tick box was never found/);
+      expect(info.summary).toMatch(/the click budget ended with no tick box found/);
+      // A challenge page answers 403, never the link JSON.
+      expect(capture.json[0]?.status).not.toBe(200);
     },
     150_000,
   );

@@ -188,6 +188,10 @@ function sourceChallengePage(apiPath, origin, gate) {
   // `late` is the page the owner met on his own box: a spinner with no widget first, and the Turnstile box mounted about
   // 5 s later, inside a cross-origin frame. Only a click inside that frame clears it.
   const lateBox = gate === "late" || gate === "later";
+  // `forever` is the owner's real page shape: the loading icon never stops turning while the tick box sits there and can
+  // be clicked. A browser that waits for the icon to stop never presses it. `stuck` never shows a box and never clears.
+  const foreverSpin = gate === "forever";
+  const stuckSpin = gate === "stuck";
   // `late` mounts the box after 5 s (the owner's own page). `later` mounts it after 12 s, which is after the browser's
   // first look, so only a wait that looks again can ever click it.
   const lateDelay = gate === "later" ? 12000 : 5000;
@@ -195,11 +199,13 @@ function sourceChallengePage(apiPath, origin, gate) {
   const clear =
     gate === "1"
       ? "hot.addEventListener('click', clearIt);"
-      : manual
+      : foreverSpin
+        ? "hot.addEventListener('click', clearIt);"
+        : manual
         ? "var spot = document.getElementById('spot');\nif (spot) spot.addEventListener('click', clearIt);"
         : selfOnly
           ? "setTimeout(clearIt, 8000);"
-        : twoRounds || lateBox
+        : twoRounds || lateBox || stuckSpin
           ? ""
           : "setTimeout(clearIt, 900);";
   const late = lateBox
@@ -228,17 +234,19 @@ hot.addEventListener('click', function () {
   if (note) note.textContent = 'Still verifying... (' + presses + ' click(s))';
 });`
     : "";
-  const widget = selfOnly || lateBox || manual
-    ? `<div id="checking" style="align-items:center;justify-content:center;flex-direction:column;gap:18px">
+  const spinner = `<div id="checking" style="align-items:center;justify-content:center;flex-direction:column;gap:18px">
     <div id="ring" style="width:44px;height:44px;border:3px solid #555;border-top-color:#e6e6ee;border-radius:50%"></div>
     <div>Performing security verification</div>
     <div style="font-size:12px;color:#888">Verifying...</div>
     <div style="font-size:11px;color:#666">Ray ID a68fa5873ca70723</div>
-  </div>`
-    : `<div id="checking" style="align-items:flex-start;justify-content:flex-start"></div>
+  </div>`;
+  const tick = `<div id="checking" style="align-items:flex-start;justify-content:flex-start"></div>
   <div id="tick" role="checkbox" aria-label="Verify you are human"></div>
   <div id="ticklabel">Verify you are human</div>
   <div id="note" style="position:absolute;left:600px;top:390px;font-size:13px;color:#888"></div>`;
+  // A spinner page, the late box page and the stuck page show only the loading icon; the owner's real shape shows the
+  // icon still turning above a tick box that is already clickable.
+  const widget = foreverSpin ? `${spinner}${tick}` : selfOnly || lateBox || manual || stuckSpin ? spinner : tick;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Just a moment...</title>
 <style>${STAGE_CSS}
 #tick{position:absolute;left:600px;top:330px;width:28px;height:28px;border:2px solid #555;border-radius:4px;background:#17171f;cursor:pointer}
@@ -474,11 +482,15 @@ export async function startFixtureHost(opts = {}) {
                 ? "self"
                 : /^round/i.test(key)
                   ? "rounds"
-                  : /^later/i.test(key)
-                    ? "later"
-                    : /^late/i.test(key)
-                      ? "late"
-                      : "";
+                  : /^forever/i.test(key)
+                    ? "forever"
+                    : /^stuck/i.test(key)
+                      ? "stuck"
+                      : /^later/i.test(key)
+                        ? "later"
+                        : /^late/i.test(key)
+                          ? "late"
+                          : "";
         const body = Buffer.from(sourceChallengePage(apiPath, origin, gate), "utf8");
         res.writeHead(403, {
           "Content-Type": "text/html; charset=utf-8",
@@ -627,6 +639,13 @@ export async function startFixtureHost(opts = {}) {
     genNoneUrl: (id = "none1") => `${origin}/gen/none/${encodeURIComponent(id)}`,
     /** The same page, but the box arrives after the browser's first look: only a wait that looks again clicks it. */
     laterLinkUrl: (key = "later1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
+    /**
+     * The link call whose loading icon never stops turning while the tick box sits there, clickable: the shape of the
+     * owner's own `/l` page, where a wait for the spinner to stop never clicked anything.
+     */
+    foreverSpinLinkUrl: (key = "forever1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
+    /** The link call that never shows a tick box and never clears: the honest "nothing was clicked" case. */
+    stuckLinkUrl: (key = "stuck1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     /** The link call that 302s to the site root, where a click-only challenge waits: the redirected-endpoint case. */
     redirectedLinkUrl: (key = "redir1") => `${origin}/api/l?key=${encodeURIComponent(key)}`,
     close: () =>

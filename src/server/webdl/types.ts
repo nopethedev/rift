@@ -135,8 +135,13 @@ export interface ChallengeInfo {
   rounds?: number;
   /** How many pointer moves the humanizer really dispatched: the proof that the impatient hand was not a no-op. */
   moves?: number;
-  /** The spinner's last reading: `moving` (still loading), `stopped` (the box is ready) or `unknown` (not read). */
+  /** The spinner's last reading: `moving` (still loading), `stopped` (nothing moved) or `unknown` (not read). Text only. */
   motion?: string;
+  /**
+   * The sidecar's sentence about its clicks: how many went down, on what interval, and how the attempt ended, e.g.
+   * `4 clicks on a 5 s interval, each after a curved move onto the box · challenge cleared after 21.0 s`.
+   */
+  summary?: string;
   /** What the generic engine found, in plain words: `found hls playlist, 1080p, 214 segments`. */
   generic?: string;
 }
@@ -200,6 +205,14 @@ export interface FrameSink {
 export function challengeSentence(info: ChallengeInfo | null | undefined): string {
   if (!info) return "no challenge result yet";
   const took = `${info.seconds.toFixed(1)} s`;
+  const outcome = challengeOutcome(info, took);
+  // The sidecar's own sentence about its clicks is appended to every outcome, so a row that never clicked says why
+  // without the container log: `no click was placed · the tick box was never found …`.
+  return info.summary ? `${outcome} · ${info.summary}` : outcome;
+}
+
+/** The words for one challenge outcome, without the sidecar's click sentence. */
+function challengeOutcome(info: ChallengeInfo, took: string): string {
   // A page the sidecar classified speaks in the words it logged: "waiting for cloudflare to clear itself (no checkbox on
   // the page)" or "a tick box is on the page". That is what the owner needs to tell the two cases apart.
   if (info.note) {
