@@ -133,6 +133,10 @@ export interface ChallengeInfo {
   /** How many clicks the browser's humanizer placed on the tick box, and in how many rounds. */
   clicks?: number;
   rounds?: number;
+  /** How many pointer moves the humanizer really dispatched: the proof that the impatient hand was not a no-op. */
+  moves?: number;
+  /** The spinner's last reading: `moving` (still loading), `stopped` (the box is ready) or `unknown` (not read). */
+  motion?: string;
   /** What the generic engine found, in plain words: `found hls playlist, 1080p, 214 segments`. */
   generic?: string;
 }

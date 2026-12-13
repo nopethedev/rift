@@ -41,7 +41,8 @@ describe("the sidecar uses the saved click before any hand-off", () => {
 
   it("puts the saved click down before it waits for a content signal", () => {
     const click = watch.indexOf("apply_point(page, saved_point)");
-    const wait = watch.indexOf("await wait_for_content(page, content_budget)");
+    // The hand moves between two looks, so the wait carries the rng; the saved click still goes down before it.
+    const wait = watch.indexOf("await wait_for_content(page, content_budget, rng)");
     expect(click).toBeGreaterThan(-1);
     expect(wait).toBeGreaterThan(-1);
     expect(click).toBeLessThan(wait);

@@ -374,6 +374,10 @@ interface FixtureHost {
   gatedLinkUrl(key?: string): string;
   /** The link call behind a spinner-only interstitial: no widget, and it clears itself after about 8 s. */
   selfLinkUrl(key?: string): string;
+  /** The link call whose tick box mounts about 5 s after a spinning loading icon. */
+  lateLinkUrl(key?: string): string;
+  /** The same, with the box at 12 s: after the browser's first fixed look, so only motion can catch it. */
+  laterLinkUrl(key?: string): string;
   close(): Promise<void>;
 }
 
@@ -584,6 +588,52 @@ function realChecks(browserPath: SelfCheckPath, state: RunState): SelfCheckCheck
           throw new Error(`the endpoint answered HTTP ${answer?.status ?? "nothing"} after the click, not the link JSON`);
         }
         return `${challengeSentence(info)} · JSON 200 from the endpoint`;
+      },
+    },
+    {
+      id: "spinner-motion",
+      name: "Spinner motion: the tick box that arrives later",
+      path: browserPath,
+      run: async (signal) => {
+        const h = await host();
+        // The box mounts 12 s after the page: after the browser's first look, so a fixed wait or a spent click budget
+        // could never catch it. Only reading the page's own loading icon can, and this row proves that it did.
+        // The fixture picks its gate from the key: `later…` is the page whose box mounts at 12 s.
+        const url = h.laterLinkUrl("later-motion1");
+        const capture = await capturePage({
+          pageUrl: url,
+          host: "source",
+          json: [url],
+          strategies: ["navigate"],
+          timeoutMs: 70_000,
+          deadlineMs: 70_000,
+          challengeClickMs: 25_000,
+          attempts: 1,
+          settleMs: 800,
+          headless: browserPath === "headless",
+          signal,
+        });
+        const info = capture.challengeInfo;
+        const answer = capture.json[0];
+        if (info?.kind !== "widget") throw new Error(`the page was reported as ${info?.kind ?? "no kind"}, not a tick box`);
+        if (info?.how !== "click") throw new Error(`no click cleared the tick box: ${challengeSentence(info)}`);
+        if (!info.motion || info.motion === "unknown") {
+          throw new Error("the loading icon was never sampled: the page's own motion was not read");
+        }
+        if (!/spinner stopped moving/i.test(info.note ?? "")) {
+          throw new Error(`the spinner's stop was not the signal: ${challengeSentence(info)}`);
+        }
+        const moves = info.moves ?? 0;
+        if (moves < 5) {
+          throw new Error(`the pointer moved ${moves} time(s): the impatient movement did not run on the page`);
+        }
+        if (answer?.status !== 200 || !(answer.body ?? "").trim().startsWith("[")) {
+          throw new Error(`the endpoint answered HTTP ${answer?.status ?? "nothing"}, not the link JSON`);
+        }
+        return (
+          `spinner motion ${info.motion} · ${moves} pointer moves · ${info.note} · ` +
+          `click cleared it after ${info.seconds.toFixed(1)} s · JSON 200 from the endpoint`
+        );
       },
     },
     {

@@ -100,7 +100,9 @@ const STAGE_CSS = `html,body{margin:0;background:#0b0b0f;color:#e6e6ee;font:14px
 #continue{position:absolute;right:24px;bottom:24px;padding:8px 16px;border:1px solid #444;border-radius:6px;background:#17171f;color:#e6e6ee;cursor:pointer}
 video{position:absolute;left:0;top:0}
 #gate{position:absolute;inset:0;cursor:pointer}
-#hot{position:absolute;left:96px;top:112px;width:64px;height:64px;cursor:pointer}`;
+#hot{position:absolute;left:96px;top:112px;width:64px;height:64px;cursor:pointer}
+#ring{animation:fixture-spin 1s linear infinite}
+@keyframes fixture-spin{to{transform:rotate(360deg)}}`;
 
 const CLEAR_JS = `function clearCheck(){
   var el = document.getElementById('checking');
@@ -209,6 +211,9 @@ setTimeout(function () {
   f.src = ${JSON.stringify(frameSrc)};
   f.style.cssText = 'position:absolute;left:540px;top:300px;width:300px;height:100px;border:0';
   stage.appendChild(f);
+  // The real page stops its loading icon when the widget is ready: the box takes the spinner's place.
+  var load = document.getElementById('checking');
+  if (load) load.style.display = 'none';
 }, ${lateDelay});
 addEventListener('message', function (e) {
   if (e.data === 'fixture-tick') clearIt();

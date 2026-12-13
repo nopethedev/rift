@@ -515,6 +515,8 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
                 ...(challengeNote ? { note: challengeNote } : {}),
                 ...(Number(ev.clicks ?? 0) > 0 ? { clicks: Number(ev.clicks) } : {}),
                 ...(Number(ev.rounds ?? 0) > 0 ? { rounds: Number(ev.rounds) } : {}),
+                ...(Number(ev.moves ?? 0) > 0 ? { moves: Number(ev.moves) } : {}),
+                ...(ev.motion ? { motion: String(ev.motion) } : {}),
               };
               log.push(`challenge: ${challengeInfo.how} in ${challengeInfo.seconds} s`);
             } else {
