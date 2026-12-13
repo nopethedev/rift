@@ -153,6 +153,9 @@ CLICK_INTERVAL_MIN_S = 8.0
 # the plain press; after that each attempt changes the press instead of repeating the same one: the box's own frame first
 # (it addresses the box in the frame's coordinates and not the page's), then a point off its centre, then the keyboard,
 # then a long hold, and last real X input from the window system when the run has a display.
+# The winning press is repeated before the press itself changes: the script that ticks the box presses the same way every
+# 10 s for its whole budget. Only after this many presses that left the box unchecked does the next step run.
+PRESS_REPEAT = 3
 PRESS_STEPS = ("plain", "frame", "off-centre", "space", "enter", "hold", "os")
 PRESS_LABELS = {
     "plain": "a plain click on the box",
@@ -2702,6 +2705,8 @@ async def solve_challenge(
     truth: dict | None = None
     press_step = ""
     escalation = 0
+    # How many presses of the current step left the box unchecked: the winning press is repeated before it changes.
+    step_presses = 0
     # The window-system press: why it did not run, and what a refused one leaves to judge it by. Both are row text, and
     # both belong to this page only.
     OS_PRESS_NOTE[0] = ""
@@ -3234,8 +3239,12 @@ async def solve_challenge(
         evidence_note = await press_evidence(page, truth) if step == "os" and "navBefore" in OS_EVIDENCE[0] else ""
         if truth.get("checked") or truth.get("token") or not truth.get("widget"):
             escalation = 0
+            step_presses = 0
         else:
-            escalation = next_press_index(escalation)
+            step_presses += 1
+            if step_presses >= PRESS_REPEAT:
+                step_presses = 0
+                escalation = next_press_index(escalation)
         log(f"press {clicks}: {press}")
         # The proof of this attempt, for the row, the live event and the picture the admin can open.
         aim = await aim_record(page, rounds, found, press_target, landed, evidence=CLICK_EVIDENCE[0], picture=picture)

@@ -162,7 +162,10 @@ describe("a press that leaves the box unchecked changes the next press", () => {
     expect(py).toContain('"hold": "a press held down for 300 to 400 ms"');
     expect(py).toContain('"os": "a press from the operating system through xdotool"');
     expect(py).toContain("step = PRESS_STEPS[min(escalation, len(PRESS_STEPS) - 1)]");
-    // A refused press moves to the next step, and the end of the list walks back one: the same press never runs twice.
+    // The winning press is pressed three times before the press itself changes, the way the working script repeats it.
+    expect(py).toContain("PRESS_REPEAT = 3");
+    expect(py).toContain("if step_presses >= PRESS_REPEAT:");
+    // A refused press then moves to the next step, and the end of the list walks back one: the same press never runs twice.
     expect(py).toContain("escalation = next_press_index(escalation)");
     const order = ["plain", "frame", "off-centre", "space", "enter", "hold", "os"];
     const steps = py.match(/PRESS_STEPS = \((.*)\)/);
