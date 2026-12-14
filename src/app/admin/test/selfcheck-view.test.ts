@@ -20,6 +20,7 @@ const view = (patch: Partial<SelfCheckView> = {}): SelfCheckView => ({
     browser: "camoufox 0.4.11",
     ffmpeg: "ffmpeg version 7.0.2-static",
     nopecha: "not loaded · NOPECHA_KEY is not set",
+    solver: "solver: healthy (0 solving, 0 queued) at http://127.0.0.1:8191",
     commit: "ed00038",
     image: "ghcr.io/nopethedev/rift-webdl:sha-ed00038",
     node: "v22.14.0",
@@ -42,7 +43,7 @@ describe("the self check block", () => {
     for (const text of ["Environment", "WEB_DL_HEADLESS", "false", "display", ":99", "camoufox 0.4.11", "ffmpeg version 7.0.2-static", "not loaded · NOPECHA_KEY is not set", "ed00038", "sha-ed00038", "v22.14.0"]) {
       expect(out).toContain(text);
     }
-    expect(envRows(view().env).map((r) => r.label)).toEqual(["WEB_DL_HEADLESS", "display", "browser", "ffmpeg", "nopecha", "commit", "image", "node"]);
+    expect(envRows(view().env).map((r) => r.label)).toEqual(["WEB_DL_HEADLESS", "display", "browser", "ffmpeg", "nopecha", "solver", "commit", "image", "node"]);
     expect(envRows(null)).toEqual([]);
   });
 

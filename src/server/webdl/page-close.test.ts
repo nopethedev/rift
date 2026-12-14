@@ -17,9 +17,8 @@ describe("a click never runs against a closed page", () => {
     expect(py).toContain("def page_alive(page) -> bool:");
     expect(py).toContain("async def send_click(");
     expect(py).toContain("raise PageClosed(page_gone_reason())");
-    // The two click sites go through it: the saved/admin point and the tick box rounds.
+    // The one click site left is the saved/admin point: the tick box is no longer clicked by this browser at all.
     expect(py).toContain("await send_click(page, x * width, y * height)");
-    expect(py).toContain("await send_click(page, x, y, rng)");
     // No instant down and up is left anywhere: every press goes down, holds and comes up inside `send_click`.
     expect(py.split("await page.mouse.click(").length - 1).toBe(0);
     expect(py).toContain("await page.mouse.down()");
@@ -35,15 +34,17 @@ describe("a click never runs against a closed page", () => {
   });
 
   it("ends the wait with the reason instead of clicking a page that is gone", () => {
-    // The challenge loop would read a closed page as "cleared" (no title, no widget), so liveness comes first.
-    expect(py).toContain("if not page_alive(page):\n            reason = page_gone_reason()");
+    // A closed page has no title and no widget, which would read as "cleared": liveness is checked first, and again after
+    // the solver's token, so a close during the wait ends the run with the close and not with a quiet pass.
+    expect(py).toContain('log(f"challenge: {reason}; the token path stops")');
+    expect(py).toContain("raise PageClosed(reason)");
     // The live wait for the admin's click ends with the same sentence.
     expect(py).toContain("        if not page_alive(page):\n            raise PageClosed(page_gone_reason())");
-    // The click of a cadence attempt goes through the same fence, so a close under it ends the run with the sentence.
-    expect(py).toContain("landed = await click_onto(\n            page, rng, press_target, min(CLICK_PATH_MAX_S");
-    expect(py).toContain(
-      "async def click_onto(page, rng: random.Random, target: tuple[float, float], budget_s: float, step: str = \"plain\") -> str",
-    );
+    // A challenge path that no longer clicks on a timer: the aim/cadence machinery is gone, and the token path starts
+    // with the page's own liveness check so a closed page is still a reason and never a silent pass.
+    expect(py.includes("async def click_onto(")).toBe(false);
+    expect(py.includes("def curved_path(")).toBe(false);
+    expect(py).toContain("if not page_alive(page):\n        raise PageClosed(page_gone_reason())");
   });
 });
 

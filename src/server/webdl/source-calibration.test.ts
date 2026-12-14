@@ -108,17 +108,19 @@ describe("the sidecar applies the source click after its own attempt", () => {
   });
 
   it("holds a saved host click until a tick box is really on the page", () => {
-    // A spinner page has nothing to hit: the point goes down only once a box is measurable, and it is also the fallback
-    // target of every cadence attempt whose box the detector cannot see.
-    expect(py).toContain("if await widget_point(page) is not None:");
-    expect(py).toContain("target = last_point or await saved_spot()");
+    // A spinner page has nothing to hit: the point goes down only once a box is measurable, and the row says it waits.
+    expect(py).toContain("if await widget_point(page) is None:");
+    expect(py).toContain('log("the saved click waits: this page shows no tick box yet")');
   });
 
   it("puts the point down once the automatic attempt has failed, then re-checks the page", () => {
-    expect(py).toContain('due = rounds >= 1 if kind == "widget" else time.monotonic() - started >= SELF_CLEAR_WAIT_S');
+    // The automatic attempt is the solver's token now: the saved source click runs after it, once, while the page is
+    // really a challenge.
+    expect(py).toContain("if calibration_after and saved_point.get(\"purpose\") == \"challenge\":");
+    expect(py).toContain('emit({"type": "calibration", "used": "challenge", "url": page.url, "timing": "after-attempt"})');
     // The page is re-checked after the click, and the answer travels to the row.
     expect(py).toContain("await wait_challenge_cleared(page, min(CLICK_SETTLE_S");
-    expect(py).toContain('"cleared": False');
+    expect(py).toContain('"cleared": cleared');
   });
 });
 

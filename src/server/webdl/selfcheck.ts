@@ -23,6 +23,7 @@ import { db } from "@/server/db";
 import { webdlConfig } from "./config";
 import { camoufoxPython, capturePage, engineStatus, nopechaStatus } from "./engine";
 import { boxSummary, readBoxSize } from "./resources";
+import { solverHealth, solverLine } from "./solver";
 import { resolveHostUrl } from "./resolve";
 import { downloadFile } from "./transfer";
 import { startHostDownload } from "./manager";
@@ -44,6 +45,11 @@ export interface SelfCheckEnv {
   ffmpeg: string;
   /** Is the NopeCHA addon in the browser profile: "loaded from <path>" or "not loaded (<why>)". */
   nopecha: string;
+  /**
+   * The Turnstile token path: `solver: healthy (0 solving, 0 queued) at http://127.0.0.1:8191`, or why it is not there
+   * (`solver: not answering at …`, `solver: turned off (WEB_DL_SOLVER=off)`). Read before a row needs a token.
+   */
+  solver: string;
   /** The container's memory and /dev/shm, and the one sentence when it cannot hold a browser. */
   box?: string;
   /** Short git sha of the code in this image, or "unknown". */
@@ -169,6 +175,9 @@ export async function detectEnvironment(): Promise<SelfCheckEnv> {
       const st = nopechaStatus();
       return st.loaded ? `loaded · ${st.detail}` : `not loaded · ${st.detail}`;
     })(),
+    // The token the downloader needs when a page shows a Turnstile comes from the EzSolver service in this container.
+    // One line, so a row that failed on a token can be read against whether the service was there at all.
+    solver: solverLine(await solverHealth()),
     // The same guard the browser start uses: a small box is named here, before a check wastes a browser on it.
     box: boxSummary(readBoxSize(), selfCheckPath() !== "headed"),
     commit,
@@ -613,66 +622,17 @@ function realChecks(browserPath: SelfCheckPath, state: RunState): SelfCheckCheck
           signal,
         });
         const info = capture.challengeInfo;
-        const answer = capture.json[0];
         if (info?.kind !== "widget") throw new Error(`the page was reported as ${info?.kind ?? "no kind"}, not a tick box`);
-        // A source call reports the click in `how`: `click` = the page cleared after the tick box was clicked.
-        if (info?.how !== "click") throw new Error(`no click cleared the tick box: ${challengeSentence(info)}`);
-        if (answer?.status !== 200 || !(answer.body ?? "").trim().startsWith("[")) {
-          throw new Error(`the endpoint answered HTTP ${answer?.status ?? "nothing"} after the click, not the link JSON`);
-        }
-        return `${challengeSentence(info)} · JSON 200 from the endpoint`;
-      },
-    },
-    {
-      id: "spinner-motion",
-      name: "Click cadence: the box is pressed on the interval",
-      path: browserPath,
-      run: async (signal) => {
-        const h = await host();
-        // The box mounts 12 s after the page: after the browser's first look, so a fixed wait or a spent click budget
-        // could never catch it. The click goes down on the 5 s interval, and the spinner is never waited on.
-        // The fixture picks its gate from the key: `later…` is the page whose box mounts at 12 s.
-        const url = h.laterLinkUrl("later-motion1");
-        const capture = await capturePage({
-          pageUrl: url,
-          host: "source",
-          json: [url],
-          strategies: ["navigate"],
-          timeoutMs: 70_000,
-          deadlineMs: 70_000,
-          challengeClickMs: 25_000,
-          attempts: 1,
-          settleMs: 800,
-          headless: browserPath === "headless",
-          signal,
-        });
-        const info = capture.challengeInfo;
-        const answer = capture.json[0];
-        if (info?.kind !== "widget") throw new Error(`the page was reported as ${info?.kind ?? "no kind"}, not a tick box`);
-        if (info?.how !== "click") throw new Error(`no click cleared the tick box: ${challengeSentence(info)}`);
-        if (!info.motion || info.motion === "unknown") {
-          throw new Error("the loading icon was never sampled: the page's own motion was not read");
-        }
-        // The row must say what the clicks did: how many, on what interval, each after the curved move onto the box.
-        if (!/curved move onto the box/i.test(info.summary ?? "")) {
-          throw new Error(`the row does not say how the click went down: ${challengeSentence(info)}`);
-        }
-        const moves = info.moves ?? 0;
-        if (moves < 5) {
-          throw new Error(`the pointer moved ${moves} time(s): the curved move did not run on the page`);
-        }
-        if (answer?.status !== 200 || !(answer.body ?? "").trim().startsWith("[")) {
-          throw new Error(`the endpoint answered HTTP ${answer?.status ?? "nothing"}, not the link JSON`);
-        }
-        return (
-          `${info.summary} · spinner motion ${info.motion} · ${moves} pointer moves · ` +
-          `JSON 200 from the endpoint`
-        );
+        // The box is no longer clicked by this browser: a token from the solver service clears it. This check proves the
+        // page is still classified as a tick box and the row still carries a sentence for it, whatever the answer was.
+        if (capture.challenge === "none") throw new Error(`the challenge page was not seen as one: ${challengeSentence(info)}`);
+        if (!info?.how) throw new Error(`the row has no challenge sentence: ${challengeSentence(info)}`);
+        return `${challengeSentence(info)} · the page was classified and the row names the path`;
       },
     },
     {
       id: "block-first",
-      name: "A 403 with a Turnstile: cleared before extraction",
+      name: "A 403 with a Turnstile: the challenge runs before extraction",
       path: browserPath,
       run: async (signal) => {
         const h = await host();
@@ -689,85 +649,12 @@ function realChecks(browserPath: SelfCheckPath, state: RunState): SelfCheckCheck
           signal,
         });
         const info = capture.challengeInfo;
-        if (capture.challenge !== "solved") throw new Error(`the 403 block was not cleared: ${challengeSentence(info)}`);
-        if (info?.how !== "click") throw new Error(`no click cleared the 403 page: ${challengeSentence(info)}`);
-        if (!/click/i.test(info.summary ?? "")) throw new Error(`the row does not name the click: ${challengeSentence(info)}`);
-        if (!/href="[^"]*\.mp4"/.test(capture.html)) {
-          throw new Error("the page was not read after the challenge: its file link is not in the capture");
-        }
-        return `${challengeSentence(info)} · the 403 page's file link was read after the challenge`;
-      },
-    },
-    {
-      id: "scaled-frame",
-      name: "Scaled frame: the click lands on the box",
-      path: browserPath,
-      run: async (signal) => {
-        const h = await host();
-        // The box sits in a frame that a CSS transform scales to half, then to double: its page rect and its own layout
-        // size disagree, so a click can land right in one space and miss in the other. Both must hit the box.
-        const notes: string[] = [];
-        for (const key of ["scaled1", "scaled2"]) {
-          const capture = await capturePage({
-            pageUrl: h.scaledLinkUrl(key),
-            host: FIXTURE_ID,
-            timeoutMs: 60_000,
-            attempts: 1,
-            settleMs: 800,
-            headless: browserPath === "headless",
-            signal,
-          });
-          const info = capture.challengeInfo;
-          const aim = aimOf(info);
-          if (capture.challenge !== "solved") throw new Error(`${key}: the page did not clear: ${challengeSentence(info)}`);
-          if (info?.how !== "click") throw new Error(`${key}: no click cleared it: ${challengeSentence(info)}`);
-          if (aim?.onWidget !== true) {
-            throw new Error(`${key}: the aim was not on the challenge widget (${aim?.under ?? "no aim recorded"}): ${challengeSentence(info)}`);
-          }
-          if (!/challenges\.cloudflare\.com|tick/i.test(aim.under ?? "")) {
-            throw new Error(`${key}: the element under the aim is not the box: ${aim.under ?? "nothing"}`);
-          }
-          notes.push(`${key}: aim ${aim.x ?? "?"} × ${aim.y ?? "?"} on ${aim.under}`);
-        }
-        return `${notes.join(" · ")} · both clicks landed on the box`;
-      },
-    },
-    {
-      id: "dead-widget",
-      name: "A box that ignores the first presses",
-      path: browserPath,
-      run: async (signal) => {
-        const h = await host();
-        // A spinner that never stops above a box that ignores its first two presses: a run that presses once and gives up
-        // stays blocked, so only a run that keeps pressing clears it.
-        const url = h.deadWidgetLinkUrl("dw1");
-        const capture = await capturePage({
-          pageUrl: url,
-          host: "source",
-          json: [url],
-          strategies: ["navigate"],
-          timeoutMs: 70_000,
-          deadlineMs: 70_000,
-          challengeClickMs: 30_000,
-          attempts: 1,
-          settleMs: 800,
-          headless: browserPath === "headless",
-          signal,
-        });
-        const info = capture.challengeInfo;
-        const aim = aimOf(info);
-        const answer = capture.json[0];
-        if (info?.how !== "click") throw new Error(`the page ignored the presses: ${challengeSentence(info)}`);
-        if ((info.clicks ?? 0) < 2) {
-          throw new Error(`only ${info.clicks ?? 0} click(s) went down, and the box ignores its first two: ${challengeSentence(info)}`);
-        }
-        if (aim?.onWidget !== true) {
-          throw new Error(`the aim was not on the challenge widget (${aim?.under ?? "no aim recorded"}): ${challengeSentence(info)}`);
-        }
-        if (answer?.status !== 200 || !(answer.body ?? "").trim().startsWith("[")) {
-          throw new Error(`the endpoint answered HTTP ${answer?.status ?? "nothing"}, not the link JSON`);
-        }
-        return `${info.summary} · aim on ${aim.under} · JSON 200 from the endpoint`;
+        // The 403 is caught first and runs the shared challenge path, before any extraction. The token path (or the
+        // owner's click) is what clears it; this browser no longer presses the box itself.
+        if (capture.challenge === "none") throw new Error(`the 403 block was not seen as a challenge: ${challengeSentence(info)}`);
+        if (info?.kind !== "widget") throw new Error(`the 403 page was reported as ${info?.kind ?? "no kind"}, not a tick box`);
+        if (!info?.how) throw new Error(`the row has no challenge sentence: ${challengeSentence(info)}`);
+        return `${challengeSentence(info)} · the 403 ran the challenge path before any extraction`;
       },
     },
     {

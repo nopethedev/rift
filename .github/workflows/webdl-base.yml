@@ -1,13 +1,14 @@
-# The heavy half of the video-host image: python, Camoufox with its browser build, ffmpeg, Xvfb, the NopeCHA addon.
+# The heavy half of the video-host image: python, Camoufox with its browser build, Google Chrome with nodriver (the
+# Turnstile token service), ffmpeg, Xvfb, the NopeCHA addon.
 #
-# Why a separate workflow: that image is about 3 GB. It changes only when docker/webdl/base.Dockerfile changes (a system
-# package, the camoufox version, the NopeCHA .xpi). It is published as
+# Why a separate workflow: that image is about 3.5 GB. It changes only when docker/webdl/base.Dockerfile changes (a system
+# package, the camoufox or nodriver version, Chrome, the NopeCHA .xpi). It is published as
 #   ghcr.io/nopethedev/rift-webdl-base:<version>   and   :latest
 # and docker/webdl/Dockerfile starts FROM that exact version, so a normal code commit never rebuilds it.
 #
 # This workflow runs on a push that touches the base file (or itself), and on a manual dispatch with a version. Run it by
-# hand when you bump the camoufox version:
-#   Actions → "Video-host base image" → Run workflow → base_version = 2
+# hand when you bump the camoufox or nodriver version:
+#   Actions → "Video-host base image" → Run workflow → base_version = 3
 # Then bump BASE_VERSION / the build-arg in the Docker workflow (variable WEB_DL_BASE_VERSION, or the default there).
 name: Video-host base image
 
@@ -17,7 +18,7 @@ on:
       base_version:
         description: "Base version to publish. docker/webdl/Dockerfile pins this exact tag."
         required: true
-        default: "2"
+        default: "3"
   push:
     branches: [main]
     paths:
@@ -45,7 +46,7 @@ jobs:
       - name: Image name and base version
         run: |
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}-webdl-base" >> "$GITHUB_ENV"
-          echo "BASE_VERSION=${{ github.event.inputs.base_version || vars.WEB_DL_BASE_VERSION || '2' }}" >> "$GITHUB_ENV"
+          echo "BASE_VERSION=${{ github.event.inputs.base_version || vars.WEB_DL_BASE_VERSION || '3' }}" >> "$GITHUB_ENV"
       - name: Say what this run publishes
         run: |
           echo "publishing ${IMAGE}:${BASE_VERSION} and ${IMAGE}:latest"

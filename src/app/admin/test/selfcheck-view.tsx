@@ -20,6 +20,7 @@ export function envRows(env: SelfCheckEnv | null): Array<{ label: string; value:
     { label: "ffmpeg", value: env.ffmpeg },
     ...(env.box ? [{ label: "container", value: env.box }] : []),
     { label: "nopecha", value: env.nopecha },
+    { label: "solver", value: env.solver },
     { label: "commit", value: env.commit },
     { label: "image", value: env.image },
     { label: "node", value: env.node },

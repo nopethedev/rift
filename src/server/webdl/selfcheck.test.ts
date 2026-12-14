@@ -17,6 +17,7 @@ const env: SelfCheckEnv = {
   browser: "camoufox 0.4.11",
   ffmpeg: "ffmpeg version 7.0.2-static",
   nopecha: "not loaded · NOPECHA_KEY is not set",
+  solver: "solver: healthy (0 solving, 0 queued) at http://127.0.0.1:8191",
   commit: "ed00038",
   image: "ghcr.io/nopethedev/rift:sha-ed00038",
   node: "v22.0.0",

@@ -60,6 +60,99 @@ admin wizard  ──POST (start)──►  ffmpeg -c copy  ──►  <downloadD
 Cookies never go to the browser. `resolve` stores the stream and its headers in a server-side map for 15 minutes under a
 UUID; the wizard gets only the header names.
 
+## The Turnstile token comes from EzSolver (2026-12-14)
+
+Rift used to clear a Cloudflare challenge with its own clicker: a curved pointer path, a press ladder, a read-back of the
+box, reloads and retries. **That is gone.** A challenge is now cleared by a Turnstile token for the page's real sitekey,
+minted by [EzSolver](https://github.com/ismoiloffS/EzSolver) (MIT, a real Google Chrome over `nodriver`) and injected into
+the page we already have open. No paid solving API, and no NopeCHA key, is needed for Turnstile.
+
+### What was removed, and what stayed
+
+Removed from `scripts/camoufox/capture.py` (39 functions, about 1 250 lines): `solve_challenge`'s click cadence and its
+retry loop; the bezier path (`curved_path`, `path_step_delay`, `pointer_target`, `click_onto`); the press ladder and its
+proof (`hold_click`, `key_press_box`, `frame_press`, `os_press`, `xdotool`, `press_geometry`, `click_truth`,
+`truth_sentence`, `press_evidence`); the aim recorder and its pictures (`aim_record`, `aim_shot`, `aim_mark`,
+`challenge_debug_dir`, `element_at`, `pixel_facts`); the reload-between-rounds (`reload_page`, `watch_between_clicks`),
+and the helpers that only those used. The sidecar no longer clicks a Turnstile box at all.
+
+Removed tests (they proved the removed code, not the app): `scripts/camoufox/test_aim.py`,
+`src/server/webdl/challenge-aim.test.ts`, `spinner-motion.test.ts`, `spinner-motion.live.test.ts`,
+`calibrate-late-box.live.test.ts`, `source-self-challenge.live.test.ts`. Two `/admin/test` checks went with them
+("Scaled frame", "A box that ignores the first presses"); "Cloudflare challenge with a tick box" and "A 403 with a
+Turnstile" now prove the classification and the 403-first order, not a click.
+
+**Kept, untouched:** the 403/`cf-mitigated` check before any extraction, the per-host source routes, the link cache and
+the one-week source TTL, the per-host saved calibrations (still savable and deletable), the live frames, the VNC click,
+the spinner/box classification, the fingerprint and the humanized pointer (the pointer ring still moves and still shows
+in the frames). A saved click for a host still goes first, and a source call still gets it after the automatic attempt.
+
+### How a challenge is cleared now
+
+1. `capture.py` classifies the page (a tick box, a spinner that clears itself, an image grid) and says so in the row.
+2. It reads the page's **own sitekey**, in this order: a `[data-sitekey]` element, the challenge iframe's URL, then
+   `window._cf_chl_opt`.
+3. It asks the local service: `POST /solve {"sitekey", "siteurl": <the page's URL>, "timeout"}`. The answer is
+   `{"token", "elapsed"}` or HTTP 500 `{"error"}`.
+4. It writes the token into the page's own `cf-turnstile-response` field(s), fires the widget's `data-callback` when the
+   page names one, and submits the page's own form. Then it waits for the challenge to go, the clearance cookie to
+   appear, or the budget to end.
+5. Four different sentences, one for each way it can fail: no sitekey readable, the service not answering, the service
+   answering with an error (its own words), or a token that did not clear the page. Every one of them ends the row at the
+owner's click card, as before.
+
+### Why the token is injected, and not carried by a cookie
+
+| Path | Verdict |
+| --- | --- |
+| **Inject the token into the page we already have open** | **Chosen.** The page keeps its own Camoufox session, its cookies and its fingerprint; only the token crosses from Chrome. |
+| Reuse EzSolver's Chrome profile so the clearance cookie comes with it | Rejected: EzSolver's browser is Chrome, ours is Camoufox/Firefox. A `cf_clearance` cookie belongs to the browser, the IP and the user agent that solved it, so it cannot move between two different browsers. |
+| Solve the real target page inside EzSolver's Chrome and then drive that browser | Rejected: it would throw away Camoufox's fingerprint, the live frames, the VNC click and the per-host saved clicks, and the host session would live in a browser Rift does not control. |
+
+**This path is not proven against a real host from this machine.** There is no Chrome, no display and no route to a
+video host here. What was run is listed under [Checks](#checks-2026-12-14); the first real proof is the owner's next VPS
+run. If that run still fails, the row now says what the service answered and what the page did, and it stops at the
+click card instead of looping.
+
+### The service, its settings and its licensing
+
+The service runs inside the video-host container, on the loopback only (never published, no `EXPOSE`):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `EZ_SOLVER_PORT` | `8191` | The port the service listens on (also passed as `PORT`, which is what upstream reads). |
+| `EZ_SOLVER_URL` | `http://127.0.0.1:8191` | Where the sidecar and the app find it. Set it to reach a service on another box. |
+| `EZ_SOLVER_TIMEOUT_S` | `60` | How long one solve may take, clamped to 10–180 s. The old click budget (`WEB_DL_SOURCE_CHALLENGE_MS`) no longer clicks anything; this is the time a token gets. |
+| `EZ_SOLVER_HEALTH_S` | `2` | How long a `/health` check may take, clamped to 1–10 s. |
+| `EZ_SOLVER_MAX_RESTARTS` | `3` | How many times `supervise.py` restarts the service in the container's life, clamped to 0–10. After the cap it says so once and stops; the downloader keeps working without it. |
+| `EZ_SOLVER_READY_S` | `90` | How long the entrypoint waits for `/health` before it starts the app anyway. |
+| `EZ_SOLVER_NO_SANDBOX` | `1` in the image | Rift's one patch to `solver.py`: Chrome runs without its sandbox, which a container without user namespaces needs. |
+| `WEB_DL_SOLVER` | unset (on) | `off` turns the token path off: a stuck challenge goes straight to the owner's click. |
+| `CHROME_PATH` | `/usr/bin/google-chrome-stable` | The Chrome the service drives. |
+
+- The service is a separate process: **a dead one costs a row a sentence, never the whole worker.** The client checks
+  `/health` first (2 s), every solve has a timeout, and a 500 is a normal failure whose text goes into the row.
+- `/admin/test` shows one line for it: `solver: healthy (0 solving, 0 queued) at http://127.0.0.1:8191`, or why not.
+- **`WEB_DL_HEADLESS` now means the Camoufox page browser only.** The solver's Chrome always needs a display, and it
+  starts its own Xvfb on `:99` when `DISPLAY` is unset. In headed mode the entrypoint starts Xvfb first, and the service
+  reuses it. The VNC lines are unchanged.
+- Licensing: EzSolver is MIT. Its `LICENSE` sits in `scripts/ezsolver/LICENSE`, `scripts/ezsolver/VENDORED.md` names the
+  upstream commit (`5eefb00`) and the one patch, and [CREDITS.md](../CREDITS.md) names it with the others. `nodriver` is
+  pinned in `docker/webdl/base.Dockerfile`.
+- The image grew: the base tag is now `rift-webdl-base:3` (base 3 is the first with Chrome and `nodriver`). The Chrome
+  package alone is 152 MB to download and about 460 MB installed, so expect the base to be roughly 3.5 GB.
+
+### Checks (2026-12-14)
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Types | `npx tsc --noEmit` | 0 |
+| Webdl suite | `npx vitest run src/server/webdl src/app/admin/test` | see the commit message |
+| Solver client | `python3 scripts/ezsolver/test_solver.py` | healthy, 500, unreachable, timeout, restart cap: all five |
+| Frames | `python3 scripts/camoufox/test_frames.py` | the recovery checks ran; the browser part needs Camoufox |
+| Sidecar syntax | `python3 -m py_compile scripts/camoufox/capture.py` | 0 |
+| Entrypoint | `sh -n docker/webdl/entrypoint.sh` | 0 |
+
 ## The rows say what really happened (2026-12-12)
 
 Every failed row used to say **"the browser exited without a result"**. That sentence hid the cause. It is gone. A failed
@@ -608,11 +701,11 @@ See the real sizes yourself (the numbers the PR quotes come from exactly these c
 ```bash
 # the whole image and the base it sits on
 docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl:sha-<short>
-docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl-base:2
+docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl-base:3
 
 # a measured pull of each, from the registry
 time docker pull ghcr.io/nopethedev/rift-webdl:sha-<short>
-time docker pull ghcr.io/nopethedev/rift-webdl-base:2
+time docker pull ghcr.io/nopethedev/rift-webdl-base:3
 
 # the layers a patch adds above the base
 docker history --no-trunc ghcr.io/nopethedev/rift-webdl:sha-<short> | head

@@ -144,6 +144,7 @@ jobs:
               - 'docker/webdl/**'
               - 'src/server/webdl/**'
               - 'scripts/camoufox/**'
+              - 'scripts/ezsolver/**'
               - 'scripts/fixtures/**'
               - 'package.json'
               - 'package-lock.json'
@@ -176,7 +177,7 @@ jobs:
           echo "SHORT_SHA=sha-$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           # The base the code image starts FROM. Set the repository variable WEB_DL_BASE_VERSION to move it; the default
           # must match the ARG default in docker/webdl/Dockerfile.
-          echo "BASE_VERSION=${{ vars.WEB_DL_BASE_VERSION || '2' }}" >> "$GITHUB_ENV"
+          echo "BASE_VERSION=${{ vars.WEB_DL_BASE_VERSION || '3' }}" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:

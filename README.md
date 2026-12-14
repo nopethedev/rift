@@ -256,6 +256,13 @@ src/server         auth, TMDB, catalog, torrents,   prisma/   schema + SQLite mi
 
 `npm run dev | build | start` · `npm run start:worker` · `npm run db:setup` · `npm run db:migrate:dev -- <name>` (SQLite) · `npm test` · `npm run test:worker` · `npm run typecheck`
 
+## Video-host downloader
+
+Host downloads (admin only, optional) live in `scripts/camoufox` (the browser sidecar) and `scripts/ezsolver` (the
+Cloudflare Turnstile service). The token now comes from the vendored [EzSolver](scripts/ezsolver/VENDORED.md) (MIT), not
+from Rift's own clicks. The whole picture, the environment variables, what was removed and what is not proven yet are in
+[docs/DOWNLOADER.md](docs/DOWNLOADER.md).
+
 ## Credits
 
 The people and projects this work builds on are listed in [CREDITS.md](CREDITS.md).
