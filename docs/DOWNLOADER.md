@@ -335,7 +335,7 @@ browsers at once: 1 (WEB_DL_BROWSER_CONCURRENCY)
 ```bash
 docker run -d --name rift \
   -p 3000:3000 -p 4100:4100 \
-  --shm-size=1g --memory=2g \
+  --shm-size=1g --memory=3g \
   -v rift-data:/app/data -v rift-media:/media \
   ghcr.io/nopethedev/rift-webdl:main
 ```
@@ -347,7 +347,7 @@ services:
   web:
     image: ghcr.io/nopethedev/rift-webdl:main
     shm_size: 1gb
-    mem_limit: 2g
+    mem_limit: 3g
 ```
 
 ### Why the browser sat on the root
@@ -812,11 +812,11 @@ rest of the app is the same.
 ```bash
 docker build -f docker/webdl/Dockerfile -t rift-webdl .
 docker run -d --name rift-webdl -p 3000:3000 -p 4100:4100 \
-  --shm-size=1g --memory=2g \
+  --shm-size=1g --memory=3g \
   -v rift-data:/app/data -v rift-media:/media rift-webdl
 ```
 
-`--shm-size=1g --memory=2g` is required for the browser, not a preference. See
+`--shm-size=1g --memory=3g` is required for the browser, not a preference. See
 [The box must fit the browser](#the-box-must-fit-the-browser-and-the-endpoint-is-the-page-2026-12-12).
 
 The image sets `CAMOUFOX_PYTHON=/opt/camoufox/bin/python`, `CAMOUFOX_SCRIPT=/app/scripts/camoufox/capture.py`,
@@ -852,7 +852,7 @@ registry answers 404 `MANIFEST_UNKNOWN`. The script sends both.
 
 docker pull ghcr.io/nopethedev/rift-webdl:main
 docker run -d --name rift -p 3000:3000 -p 4100:4100 \
-  --shm-size=1g --memory=2g \
+  --shm-size=1g --memory=3g \
   -v rift-data:/app/data -v rift-media:/media ghcr.io/nopethedev/rift-webdl:main
 ```
 
@@ -927,7 +927,7 @@ for a headed run:
 ```bash
 docker run -d --name rift \
   -p 3000:3000 -p 4100:4100 \
-  --shm-size=1g --memory=2g \
+  --shm-size=1g --memory=3g \
   -v rift-data:/data -v rift-media:/media \
   -e WEB_DL_HEADLESS=false \
   ghcr.io/nopethedev/rift-webdl:main
