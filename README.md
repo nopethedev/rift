@@ -255,3 +255,7 @@ src/server         auth, TMDB, catalog, torrents,   prisma/   schema + SQLite mi
 ## Scripts
 
 `npm run dev | build | start` · `npm run start:worker` · `npm run db:setup` · `npm run db:migrate:dev -- <name>` (SQLite) · `npm test` · `npm run test:worker` · `npm run typecheck`
+
+## Credits
+
+The people and projects this work builds on are listed in [CREDITS.md](CREDITS.md).

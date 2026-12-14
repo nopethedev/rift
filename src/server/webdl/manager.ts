@@ -466,8 +466,10 @@ function resolveNote(r: ResolveResult): string | undefined {
   const info = r.capture.challengeInfo;
   // The generic engine says what it found in plain words: that line belongs in the row, next to the challenge line.
   const found = r.stream.notes.find((note) => note.startsWith("found ") || note.startsWith("generic engine:"));
+  // The page went away and came back: the row says how many relaunches or fresh pages that took.
+  const recovered = r.stream.notes.find((note) => note.startsWith("page lost:"));
   const challenge = info && info.how !== "none" ? challengeSentence(info) : null;
-  return joinNotes([challenge, found ?? null]) ?? undefined;
+  return joinNotes([challenge, recovered ?? null, found ?? null]) ?? undefined;
 }
 
 /** The row note from its parts: no repeats, no empty pieces, at most one line. */

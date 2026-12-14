@@ -14,6 +14,7 @@ display). It proves three things the admin test page depends on:
 """
 import asyncio
 import base64
+import random
 import sys
 from pathlib import Path
 
@@ -22,12 +23,146 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import capture as sidecar  # noqa: E402
 
 
-async def main() -> int:
-    from camoufox.async_api import AsyncCamoufox
+class FakeShot:
+    """A page that takes a real shot without a browser: only the calls `grab_frame` makes."""
 
+    def __init__(self, closed: bool = False, url: str = "https://example.test/page"):
+        self.closed = closed
+        self.url = url
+        self.viewport_size = {"width": 1280, "height": 720}
+        self.screenshots = 0
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def on(self, _name, _fn) -> None:
+        return None
+
+    async def wait_for_function(self, *_a, **_k) -> None:
+        return None
+
+    async def evaluate(self, *_a, **_k):
+        return None
+
+    async def screenshot(self, **_k) -> bytes:
+        if self.closed:
+            raise RuntimeError("Target page, context or browser has been closed")
+        self.screenshots += 1
+        return b"\xff\xd8" + b"0" * 2048
+
+
+class FakeContext:
+    async def cookies(self):
+        return []
+
+    async def close(self) -> None:
+        return None
+
+
+class FakeProcess:
+    def __init__(self, code=None):
+        self.pid = 4242
+        self._code = code
+        # No file to read: `process_tail` says so instead of guessing a stderr tail.
+        self.stderr = None
+
+    def poll(self):
+        return self._code
+
+
+class FakeBrowser:
+    def __init__(self, connected: bool = True, code=None):
+        self._connected = connected
+        self.process = FakeProcess(code)
+
+    def is_connected(self) -> bool:
+        return self._connected
+
+
+class FakeSession:
+    """The parts of `Session` the pump reads, with a page that can be swapped the way a reopen swaps it."""
+
+    def __init__(self, page):
+        self.page = page
+        self.over = False
+        self.live = False
+
+
+async def check_reopen(events: list[dict]) -> list[str]:
+    """The closed-page-then-reopen path, with no browser: the pump waits, and the frames resume on their own."""
+    failures: list[str] = []
+    sidecar.RELAUNCHES[0] = 0
+    sidecar.REOPENS[0] = 0
+    sidecar.SHOTS_LOGGED.clear()
+
+    gone = FakeShot(closed=True)
+    session = FakeSession(gone)
+    stop = asyncio.Event()
+    events.clear()
+    task = asyncio.create_task(sidecar.pump_frames(gone, stop, session))
+    await asyncio.sleep(0.4)
+    if task.done():
+        failures.append("closed page: the pump ended instead of waiting for the next page")
+    closed_errors = [e for e in events if e.get("type") == "frame-error"]
+    if not closed_errors:
+        failures.append("closed page: no frame-error event at all")
+    elif "closed" not in str(closed_errors[0].get("error", "")).lower():
+        failures.append(f"closed page: the reason does not name the close ({closed_errors[0].get('error')!r})")
+    # The page comes back: frames resume with no restart and no new task.
+    session.page = FakeShot()
+    await asyncio.sleep(0.9)
+    stop.set()
+    await task
+    if not [e for e in events if e.get("type") == "frame"]:
+        failures.append("reopen: no frame arrived after the fresh page")
+
+    # What went away is named: a dead browser carries its exit code, a page that moved on says the browser is up.
+    dead = await sidecar.page_loss(FakeShot(), FakeContext(), FakeBrowser(connected=False, code=-9))
+    if dead["what"] != "browser":
+        failures.append(f"browser loss read as {dead['what']!r}, not 'browser'")
+    if "-9" not in dead["sentence"] or "out of memory" not in dead["sentence"]:
+        failures.append(f"browser loss did not name the exit code: {dead['sentence']!r}")
+    page_only = await sidecar.page_loss(FakeShot(), FakeContext(), FakeBrowser())
+    if page_only["what"] != "page" or "still running" not in page_only["sentence"]:
+        failures.append(f"page loss did not say the browser is up: {page_only['sentence']!r}")
+
+    # A fresh page in the live browser, then the cap, then the same for a dead browser: two relaunches, no more.
+    session = sidecar.Session({"headless": True}, "https://example.test/s", 0.0, random.Random(1))
+    session.browser, session.context, session.page = FakeBrowser(), FakeContext(), FakeShot(closed=True)
+    events.clear()
+    if not await session.recover("the page was closed"):
+        failures.append("recover: a page loss in a live browser was not recovered")
+    if session.reopens != 1:
+        failures.append(f"recover: reopens counted {session.reopens}, not 1")
+    if not [e for e in events if e.get("type") == "recovery" and e.get("mode") == "reopen"]:
+        failures.append("recover: no recovery event for the fresh page")
+    session.reopens = sidecar.MAX_REOPENS
+    if await session.recover("closed again"):
+        failures.append("recover: the page cap did not stop the reopen")
+
+    session = sidecar.Session({"headless": True}, "https://example.test/s", 0.0, random.Random(1))
+    session.browser, session.context, session.page = FakeBrowser(connected=False, code=-9), FakeContext(), FakeShot(closed=True)
+    answers = [await session.recover("Target page, context or browser has been closed") for _ in range(3)]
+    if answers != [True, True, False]:
+        failures.append(f"relaunch: the cap answered {answers}, not [True, True, False]")
+    if session.relaunches != sidecar.MAX_RELAUNCHES:
+        failures.append(f"relaunch: counted {session.relaunches}, not {sidecar.MAX_RELAUNCHES}")
+    return failures
+
+
+async def main() -> int:
     failures: list[str] = []
     events: list[dict] = []
     sidecar.emit = lambda ev: events.append(ev)  # type: ignore[assignment]
+    # The closed-page-then-reopen path needs no browser: fake pages are enough to prove the pump resumes.
+    failures += await check_reopen(events)
+    try:
+        from camoufox.async_api import AsyncCamoufox
+    except Exception as e:  # noqa: BLE001 - this run only checked the recovery path
+        print(f"no browser here ({e}): the recovery checks ran, the rest did not")
+        for f in failures:
+            print(f" - {f}")
+        return 1 if failures else 0
 
     launch = {"headless": True, "humanize": False, "locale": "en-US"}
     async with AsyncCamoufox(**launch) as browser:
@@ -105,7 +240,9 @@ async def main() -> int:
         for f in failures:
             print(f" - {f}")
         return 1
-    print("FRAMES OK: a slow page gives JPEG bytes, a gone page gives a reason, the ring moves in the frames")
+    print(
+        "FRAMES OK: a slow page gives JPEG bytes, a gone page gives a reason and comes back, the ring moves in the frames"
+    )
     return 0
 
 

@@ -348,6 +348,11 @@ export interface CaptureResult {
   nopecha?: { loaded: boolean; keySet: string; detail?: string; skipped?: boolean };
   /** Why the last screenshot failed (null = the shots worked or none were asked for). */
   frameError?: string | null;
+  /**
+   * The page (or the browser) went away during this capture, and what the run did about it: a fresh page or a relaunched
+   * browser, and how many of each this row used. Null when the page never went away.
+   */
+  recovery?: string | null;
   /** A saved click really ran in this capture, and what it was for. */
   calibrationUsed?: "challenge" | "extract";
   /** The saved click ran and the challenge page then cleared (false = it was still up). Undefined = not reported. */
@@ -526,6 +531,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
   let calibrationUsed: CaptureResult["calibrationUsed"];
   let calibrationCleared: CaptureResult["calibrationCleared"];
   let frameError: string | null = null;
+  let recovery: string | null = null;
   let catalogueRead: CatalogueRead | undefined;
   let followResult: FollowResult | undefined;
   const json: CapturedJson[] = [];
@@ -792,6 +798,41 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
             }
             break;
           }
+          case "page-lost": {
+            // One line the moment a page, its context or its browser is seen closed. The sidecar sends the browser's exit
+            // code and the end of its stderr, so a browser the container killed is not read as a page that moved on.
+            const what = String(ev.what ?? "page");
+            const running =
+              ev.running === true
+                ? "the browser was still running"
+                : ev.running === false
+                  ? "the browser was not running"
+                  : "the browser's state was not read";
+            const code = ev.code === null || ev.code === undefined ? "" : `, exit code ${String(ev.code)}`;
+            const tail = String(ev.stderr ?? "")
+              .trim()
+              .split("\n")
+              .filter(Boolean)
+              .slice(-2)
+              .join(" | ");
+            log.push(
+              `page lost: the ${what} closed${ev.url ? ` at ${String(ev.url)}` : ""} (${running}${code})` +
+                `${ev.reason ? `; ${String(ev.reason)}` : ""}${tail ? ` — stderr: ${tail}` : ""}`,
+            );
+            break;
+          }
+          case "recovery": {
+            // The row says what the run did about the loss, and how many times this job has done it.
+            const relaunches = Number(ev.relaunches ?? 0);
+            const reopens = Number(ev.reopens ?? 0);
+            const cap = Number(ev.cap ?? 0);
+            recovery =
+              ev.mode === "relaunch"
+                ? `page lost: a new browser was launched (${relaunches} of ${cap} for this row), back to the same URL`
+                : `page lost: a fresh page was opened in the same browser (${reopens} of ${cap} for this row)`;
+            log.push(recovery);
+            break;
+          }
           case "stage": {
             const name = String(ev.stage ?? "");
             if (name === "nav" || name === "challenge" || name === "extraction") {
@@ -851,7 +892,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     throw error;
   }
 
-  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed, calibrationCleared, frameError, stage, ending: endingOf(), ...(catalogueRead ? { catalogue: catalogueRead } : {}), ...(followResult ? { followed: followResult } : {}) };
+  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed, calibrationCleared, frameError, recovery, stage, ending: endingOf(), ...(catalogueRead ? { catalogue: catalogueRead } : {}), ...(followResult ? { followed: followResult } : {}) };
   })();
   return { result, send: (line) => send(line), stop: () => stop() };
 }

@@ -24,6 +24,7 @@ import {
   type CalibrationPurpose,
   type SavedCalibration,
 } from "./calibration";
+import { handoffSeconds } from "./handoff";
 import { isSourcePage, sourcePageUrl } from "./sources/page";
 import { assertPublicUrl } from "./resolve";
 
@@ -212,6 +213,9 @@ export function startCalibration(input: {
     settleMs: target.settleMs,
     frames: true,
     calibrate: input.purpose,
+    // The page stays open for the owner this long after the session ends: the sidecar is told, and the kill switch adds
+    // the same time to its budget, so the page is never closed under his hand.
+    handoffMs: handoffSeconds() * 1000,
     timeoutMs: input.timeoutMs ?? 180_000,
     attempts: 1,
     onFrame: (f) => {

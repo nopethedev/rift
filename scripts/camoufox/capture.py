@@ -2739,76 +2739,8 @@ async def solve_challenge(
         return x * width, y * height
 
     async def human_press() -> tuple[str, dict | None]:
-        """The last real press the page saw, and the spot it landed on as a fraction of the page.
-
-        A live calibration is the one place where a person presses the page himself, through VNC. Those presses are real
-        to the browser, so the same listener the window-system press uses records them. A press inside the challenge frame
-        is moved onto the page with that frame's own rectangle, because the saved spot is a fraction of the page and that
-        is the space every later press uses.
-        """
-        width = height = 0.0
-        try:
-            width, height = await _viewport(page)
-        except Exception:  # noqa: BLE001 - a page mid-navigation reports no size
-            pass
-
-        def fraction(x: float, y: float) -> dict | None:
-            if not width or not height or not (0.0 <= x <= width and 0.0 <= y <= height):
-                return None
-            return {"x": round(x / width, 4), "y": round(y / height, 4), "width": int(width), "height": int(height)}
-
-        frames: list[str] = []
-        top: list[str] = []
-        spot: dict | None = None
-        for place in _child_frames(page)[:8]:
-            try:
-                found = await place.evaluate("() => window.__riftPressEvents || []")
-            except Exception:  # noqa: BLE001 - a frame that went away took its record with it
-                continue
-            if not isinstance(found, list):
-                continue
-            seen = [item for item in found if isinstance(item, dict)]
-            if not seen:
-                continue
-            frames.append(event_summary(seen))
-            if spot is not None:
-                continue
-            for item in reversed(seen):
-                if not item.get("trusted") or item.get("type") not in ("mousedown", "click"):
-                    continue
-                try:
-                    handle = await place.frame_element()
-                    box = await handle.bounding_box()
-                except Exception:  # noqa: BLE001 - a detached frame has no box
-                    box = None
-                if not box:
-                    continue
-                spot = fraction(
-                    float(item.get("x") or 0) + float(box.get("x") or 0),
-                    float(item.get("y") or 0) + float(box.get("y") or 0),
-                )
-                if spot:
-                    break
-        try:
-            found = await page.evaluate("() => window.__riftPressEvents || []")
-        except Exception:  # noqa: BLE001 - a closed page has no record
-            found = None
-        if isinstance(found, list):
-            seen = [item for item in found if isinstance(item, dict)]
-            if seen:
-                top.append(event_summary(seen))
-                if spot is None:
-                    for item in reversed(seen):
-                        if not item.get("trusted") or item.get("type") not in ("mousedown", "click"):
-                            continue
-                        spot = fraction(float(item.get("x") or 0), float(item.get("y") or 0))
-                        if spot:
-                            break
-        if frames:
-            return f"a trusted press reached the challenge frame ({frames[-1]})", spot
-        if top:
-            return f"no trusted press reached the challenge frame; the page saw {top[-1]}", spot
-        return "no trusted press reached the page", spot
+        """The last real press the page saw, and the spot it landed on, as a fraction of the page (see `press_spot`)."""
+        return await press_spot(page)
 
     def aim_line(record: dict) -> str:
         """One line for the last attempt: where the click aimed, where the pointer really was, and what was under it."""
@@ -3670,8 +3602,20 @@ async def wait_for_paint(page, cap_s: float = FRAME_PAINT_CAP_S, settle_s: float
     await asyncio.sleep(max(0.0, settle_s))
 
 
+# Why the last shot failed, "" when it worked. `grab_frame` and `emit_frame` both write it, so the pump can tell a shot
+# that failed on a live page (a JPEG error) from a page that went away.
+SHOT_REASON = [""]
+
+
 async def grab_frame(page) -> bytes:
-    """One JPEG of what the page shows, taken by the browser itself (works under Xvfb and headless), retried once."""
+    """One JPEG of what the page shows, taken by the browser itself (works under Xvfb and headless), retried once.
+
+    A page that closed is named as closed, apart from a shot that really failed: the two used to look the same, and the
+    panel then said `Page.screenshot: Target page, context or browser has been closed` with no page behind it.
+    """
+    if not page_alive(page):
+        SHOT_REASON[0] = "the page was closed while the frame was taken"
+        raise FrameError(SHOT_REASON[0])
     await wait_for_paint(page)
     # The ring goes back to where the pointer last was, so a frame taken after a navigation still shows it.
     await place_pointer(page)
@@ -3684,12 +3628,18 @@ async def grab_frame(page) -> bytes:
             clip = {"x": 0, "y": 0, "width": FRAME_MAX_WIDTH, "height": int(box.get("height") or 800)} if width > FRAME_MAX_WIDTH else None
             shot = await page.screenshot(type="jpeg", quality=60, timeout=8000, scale="css", animations="disabled", clip=clip)
             if shot:
+                SHOT_REASON[0] = ""
                 return shot
             reason = "the screenshot call returned no bytes"
         except Exception as e:  # noqa: BLE001 - the reason goes to the admin
             reason = (str(e) or e.__class__.__name__).strip().splitlines()[0][:200]
+            # The page went during the shot: that is the reason, not the protocol error under it.
+            if not page_alive(page):
+                reason = "the page was closed while the frame was taken"
+                break
         if attempt == 1:
             await asyncio.sleep(0.3)
+    SHOT_REASON[0] = reason
     raise FrameError(reason)
 
 
@@ -3698,7 +3648,9 @@ async def emit_frame(page, step: str = "") -> bool:
     try:
         shot = await grab_frame(page)
     except Exception as e:  # noqa: BLE001
-        emit({"type": "frame-error", "error": str(e) or "unknown reason", "url": safe_url(page), "step": step})
+        reason = str(e) or "unknown reason"
+        SHOT_REASON[0] = reason
+        emit({"type": "frame-error", "error": reason, "url": safe_url(page), "step": step})
         return False
     emit({"type": "frame", "data": base64.b64encode(shot).decode("ascii"), "url": safe_url(page), "step": step})
     return True
@@ -3766,22 +3718,54 @@ def safe_url(page) -> str:
         return ""
 
 
-async def pump_frames(page, stop: asyncio.Event) -> None:
-    """Emit a JPEG frame about twice a second until `stop` is set or the page closes. A failed shot is reported once."""
+async def await_page(session, stop: asyncio.Event, timeout_s: float = 60.0) -> bool:
+    """Wait for the job's next page, so the frames come back on their own. False when the job stopped instead."""
+    end = time.monotonic() + timeout_s
+    while not stop.is_set() and not session.over and time.monotonic() < end:
+        if session.page is not None and page_alive(session.page):
+            return True
+        await asyncio.sleep(0.2)
+    return False
+
+
+async def pump_frames(page, stop: asyncio.Event, session=None) -> None:
+    """Emit a JPEG frame about twice a second until `stop` is set.
+
+    A closed page is a reason for the row, never the end of the pump. With a `session` the pump waits for the job's next
+    page and the frames resume on their own, so the panel shows live again. A shot that fails with the same reason twice
+    in a row on a page that is up is logged once per job, so a JPEG error is not hidden behind a closed-page line.
+    """
     reported = False
     while not stop.is_set():
-        # A closed page means the attempt ended: stop the pump instead of failing forever on a dead page.
-        try:
-            if page.is_closed():
-                return
-        except Exception:  # noqa: BLE001
+        current = session.page if session is not None else page
+        if current is None or not page_alive(current):
+            if session is not None:
+                # One reason for the row the first time the page is found gone: it was closed, never a silent panel.
+                if not reported and session.page is not None:
+                    reported = True
+                    await emit_frame(session.page)
+                if await await_page(session, stop):
+                    reported = False
+                    continue
             return
-        ok = await emit_frame(page)
-        if not ok and not reported:
-            reported = True
-            log("frame capture failed: the live panel stops refreshing until the next shot works")
-        if ok:
-            reported = False
+        if session is not None and session.live:
+            # The owner's own press is kept while the page is still here, so a close cannot lose his spot.
+            await sample_vnc(session, current)
+        if await emit_frame(current):
+            SHOT_FAILS[0] = ""
+        else:
+            reason = SHOT_REASON[0] or "unknown reason"
+            after = session.page if session is not None else page
+            if after is None or not page_alive(after):
+                # The page went while the shot was taken: the close is the reason, and the next page brings frames back.
+                log(f"frame capture stopped with the page: {reason}")
+                if session is not None and await await_page(session, stop):
+                    continue
+                return
+            if SHOT_FAILS[0] == reason and reason not in SHOTS_LOGGED:
+                SHOTS_LOGGED.add(reason)
+                log(f"frame capture fails on a live page with the same reason twice: {reason}")
+            SHOT_FAILS[0] = reason
         try:
             await asyncio.wait_for(stop.wait(), timeout=FRAME_INTERVAL_S)
         except asyncio.TimeoutError:
@@ -3800,11 +3784,450 @@ def parse_cookie_header(value: str, domain: str) -> list[dict]:
     return cookies
 
 
+# ---------------------------------------------------------------- One page can go away; the job must not
+#
+# A page that closes under a live view used to end the frames for the rest of the attempt: the panel died, and the row only
+# said `frame capture failed`. From here the close is named once (page, context or browser, with the browser's exit code and
+# the end of its stderr), and the job carries on: a fresh page in the live browser, or one fresh browser per job at most.
+MAX_RELAUNCHES = 2
+MAX_REOPENS = 3
+RELAUNCHES = [0]                 # fresh browsers this job started after the first one went
+REOPENS = [0]                    # fresh pages this job opened inside a live browser
+LOST_PAGE = [""]                 # the last loss sentence, for the row
+SHOTS_LOGGED: set[str] = set()   # shot reasons already logged once for this job
+SHOT_FAILS = [""]                # the reason the last shot failed, "" when it worked
+
+
+def browser_process(browser):
+    """The browser's own process, when this build exposes it. Camoufox keeps it behind Playwright: never raises."""
+    for owner in (browser, getattr(browser, "_impl_obj", None)):
+        if owner is None:
+            continue
+        for name in ("process", "_process", "_browser_process"):
+            item = getattr(owner, name, None)
+            if item is not None and (hasattr(item, "poll") or hasattr(item, "returncode")):
+                return item
+    return None
+
+
+def process_tail(proc, limit: int = 2048) -> str:
+    """The last `limit` bytes the browser wrote on stderr. Empty when this build gives no pipe to read."""
+    stream = getattr(proc, "stderr", None)
+    try:
+        fd = stream.fileno()
+    except Exception:  # noqa: BLE001 - no pipe, a closed pipe, a stream without a file: no tail to read
+        return ""
+    try:
+        os.set_blocking(fd, False)
+        chunks: list[bytes] = []
+        while True:
+            try:
+                part = os.read(fd, 8192)
+            except (BlockingIOError, OSError):
+                break
+            if not part:
+                break
+            chunks.append(part)
+        return b"".join(chunks)[-limit:].decode("utf-8", "replace").strip()
+    except Exception:  # noqa: BLE001 - a tail that cannot be read is said so, never guessed
+        return ""
+
+
+def browser_state(browser) -> dict:
+    """Is the browser process still running? When it is gone: its exit code and the end of its stderr."""
+    info = {"connected": False, "running": None, "pid": None, "code": None, "stderr": ""}
+    try:
+        info["connected"] = bool(browser.is_connected())
+    except Exception:  # noqa: BLE001 - a browser object with no connection is not alive
+        info["connected"] = False
+    proc = browser_process(browser) if browser is not None else None
+    if proc is None:
+        # No process handle in this build: the connection is the only truth there is.
+        info["running"] = info["connected"]
+        return info
+    info["pid"] = getattr(proc, "pid", None)
+    try:
+        info["code"] = proc.poll()
+    except Exception:  # noqa: BLE001
+        info["code"] = getattr(proc, "returncode", None)
+    info["running"] = info["code"] is None
+    if not info["running"]:
+        info["stderr"] = process_tail(proc)
+    return info
+
+
+def loss_reading(what: str, state: dict) -> str:
+    """One sentence that tells a killed browser from a page that moved on, in the row's own words."""
+    if what == "browser":
+        code = state.get("code")
+        if code is None:
+            return "the browser went away; its process was not readable, so no exit code is known"
+        if int(code) in (-9, 137):
+            return f"the browser was killed (exit code {code}: out of memory or a stop), so no page can be clicked"
+        return f"the browser exited (exit code {code}) while this job was still working"
+    where = "the browser is still running" if state.get("running") else "the browser's own state could not be read"
+    return f"the {what} closed; {where}"
+
+
+async def page_loss(page, context, browser, reason: str = "") -> dict:
+    """What went away, why, and one event for the row. Never raises."""
+    try:
+        url = safe_url(page) or ""
+    except Exception:  # noqa: BLE001 - a closed page has no URL
+        url = ""
+    state = browser_state(browser)
+    what = "page"
+    if browser is None or not state.get("connected"):
+        what = "browser"
+    else:
+        # A context that refuses a cookie read is a context that closed, not only the tab.
+        try:
+            await context.cookies()
+        except Exception:  # noqa: BLE001
+            what = "context"
+    sentence = loss_reading(what, state)
+    details = f"{sentence} (page {url or 'unknown'})" if url else sentence
+    if reason:
+        details += f"; the browser said: {reason[:200]}"
+    if what == "browser" and state.get("stderr"):
+        details += "; last stderr: " + state["stderr"][-400:].replace("\n", " | ")
+    LOST_PAGE[0] = details
+    return {
+        "sentence": details,
+        "what": what,
+        "event": {
+            "type": "page-lost",
+            "what": what,
+            "url": url,
+            "running": state.get("running"),
+            "pid": state.get("pid"),
+            "code": state.get("code"),
+            "stderr": (state.get("stderr") or "")[-2048:],
+            "reason": reason[:200],
+        },
+    }
+
+
+def hold_seconds() -> float:
+    """How long a watched page stays open after its attempt ends: `WEB_DL_HANDOFF_SECONDS`, as the row passes it."""
+    raw = JOB.get("handoffMs")
+    try:
+        seconds = float(raw) / 1000.0 if raw else 0.0
+    except (TypeError, ValueError):
+        seconds = 0.0
+    if seconds <= 0:
+        try:
+            seconds = float(os.environ.get("WEB_DL_HANDOFF_SECONDS") or 0)
+        except ValueError:
+            seconds = 0.0
+    if seconds <= 0:
+        seconds = 120.0
+    return max(0.0, min(600.0, seconds))
+
+
+async def sample_vnc(session, page) -> None:
+    """Keep the owner's real press on the shared screen, so a page that closes right after it does not lose his spot."""
+    try:
+        _note, spot = await press_spot(page)
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no press record
+        return
+    if spot:
+        session.vnc_point = spot
+
+
+class Session:
+    """The one browser a job keeps, so a lost page or a dead browser does not end the run.
+
+    A page that closed inside a live browser is replaced by a fresh context and page, with the cookies and the user agent
+    this job already had, on the same URL. A browser that died is started again with the same launch settings, at most
+    `MAX_RELAUNCHES` times per job. The frames follow the current page, so the panel comes back on its own.
+    """
+
+    def __init__(self, launch: dict, url: str, start: float, rng: random.Random, frames: bool = False,
+                 cookie_header: str = "", user_agent: str = ""):
+        self.launch = launch
+        self.url = url
+        self.start = start
+        self.rng = rng
+        self.frames = frames
+        self.user_agent = user_agent
+        self.browser = None
+        self.context = None
+        self.page = None
+        self.cookies = parse_cookie_header(cookie_header, urlparse(url).hostname or "")
+        self.relaunches = 0
+        self.reopens = 0
+        self.browser_gone = False
+        self.over = False
+        self.on_response = None
+        # The owner's press on the shared screen, kept the moment the page shows it, so a reopen never loses his spot.
+        self.vnc_point: dict | None = None
+
+    @property
+    def live(self) -> bool:
+        """The owner is watching this page (a calibration session): it is never closed under his hand."""
+        return bool(JOB.get("calibrate"))
+
+    async def open_page(self) -> None:
+        """A fresh context and page in the current browser, with the cookies and user agent this job already had."""
+        context_args: dict = {"service_workers": "allow"} if JOB.get("generic") else {}
+        if self.user_agent:
+            context_args["user_agent"] = self.user_agent
+        # The page viewport the working script uses. A page sees it, and it is the size its tick box was found at. A generic
+        # capture keeps the window's own size: its ranking is about answers, not about a click.
+        if not JOB.get("generic"):
+            context_args["viewport"] = {"width": CHALLENGE_VIEWPORT[0], "height": CHALLENGE_VIEWPORT[1]}
+        self.context = await self.browser.new_context(**context_args)
+        if self.cookies:
+            try:
+                await self.context.add_cookies(self.cookies)
+                log(
+                    f"restored {len(self.cookies)} cookie(s) from the saved clearance "
+                    f"(user agent {'replayed' if self.user_agent else 'default'})"
+                )
+            except Exception:  # noqa: BLE001 - a cookie this browser refuses is not a reason to stop
+                pass
+        # The NopeCHA addon solves the image challenge a headed browser can meet, but it must hold the key before the
+        # challenge page is opened. A failed setup is logged and never stops the capture.
+        addon_ready = os.path.isfile(os.path.join(nopecha_path(), "manifest.json"))
+        if nopecha_configured() and addon_ready:
+            try:
+                nopecha = await setup_nopecha(self.context)
+                emit({"type": "nopecha", **nopecha})
+            except Exception as e:  # noqa: BLE001
+                log(f"nopecha setup failed: {type(e).__name__}: {e}")
+                emit({"type": "nopecha", "loaded": False, "detail": f"setup failed: {str(e).splitlines()[0][:160]}"})
+        else:
+            detail = (
+                "NOPECHA_KEY is not set"
+                if not nopecha_configured()
+                else f"no manifest.json in {nopecha_path()}"
+            )
+            log(f"nopecha: not loaded ({detail})")
+            emit({"type": "nopecha", "loaded": False, "detail": detail})
+
+        self.page = await self.context.new_page()
+        # A fresh page starts with no close behind it, and the close of this page is news from the first moment.
+        PAGE_CLOSED[0] = ""
+        LOST_PAGE[0] = ""
+        watch_page_close(self.page)
+        emit_browser_started()
+        await install_pointer(self.page)
+        if self.on_response is not None:
+            self.page.on("response", lambda r: asyncio.create_task(self.on_response(r)))
+            if JOB.get("generic"):
+                # Page code in a worker or a service worker makes requests the document never sees: take them too.
+                self.context.on("response", lambda r: asyncio.create_task(self.on_response(r)))
+
+    async def remember_cookies(self) -> None:
+        """Keep this context's cookies, so a fresh page continues where the closed one was."""
+        try:
+            found = await self.context.cookies()
+        except Exception:  # noqa: BLE001 - a closed context has no cookies to read
+            return
+        if found:
+            self.cookies = found
+
+    async def drop_context(self) -> None:
+        """Close the closed page's context, so the job never holds two."""
+        try:
+            await self.context.close()
+        except Exception:  # noqa: BLE001 - a context that is already gone needs no close
+            pass
+        self.context = None
+        self.page = None
+
+    async def recover(self, reason: str) -> bool:
+        """Name what went away, then open a fresh page (or relaunch the browser). False when this job is done."""
+        loss = await page_loss(self.page, self.context, self.browser, reason)
+        emit(loss["event"])
+        log(loss["sentence"])
+        self.browser_gone = loss["what"] == "browser"
+        if self.browser_gone:
+            if self.relaunches >= MAX_RELAUNCHES:
+                log(f"no more browsers for this job: {self.relaunches} relaunch(es) already (the cap)")
+                self.over = True
+                return False
+            self.relaunches += 1
+            RELAUNCHES[0] = self.relaunches
+            emit({
+                "type": "recovery",
+                "mode": "relaunch",
+                "relaunches": self.relaunches,
+                "reopens": self.reopens,
+                "cap": MAX_RELAUNCHES,
+                "url": mask_url(self.url),
+            })
+            log(
+                f"launching the browser again ({self.relaunches} of {MAX_RELAUNCHES} for this job), the same settings, "
+                f"back to {mask_url(self.url)}"
+            )
+            return True
+        if self.reopens >= MAX_REOPENS:
+            log(f"no more pages for this job: {self.reopens} fresh page(s) already (the cap)")
+            self.over = True
+            return False
+        await self.remember_cookies()
+        # The owner's press on the shared screen is kept before the old page is dropped: his spot is not lost.
+        if self.live and self.vnc_point:
+            emit({
+                "type": "calibrate",
+                "phase": "clicked",
+                "url": safe_url(self.page) or self.url,
+                "purpose": str(JOB.get("calibrate") or "challenge"),
+                "point": self.vnc_point,
+                "source": "vnc",
+            })
+            log("the spot the owner pressed on the shared screen is kept for this host, across the reopened page")
+            self.vnc_point = None
+        self.reopens += 1
+        REOPENS[0] = self.reopens
+        emit({
+            "type": "recovery",
+            "mode": "reopen",
+            "relaunches": self.relaunches,
+            "reopens": self.reopens,
+            "cap": MAX_REOPENS,
+            "url": mask_url(self.url),
+        })
+        await self.drop_context()
+        log(f"opening a fresh page in the same browser ({self.reopens} of {MAX_REOPENS}) at {mask_url(self.url)}")
+        return True
+
+    async def attempt(self, requests: list[dict], budget_s: float, settle_ms: int, click_text: list[str]) -> dict:
+        """Load, solve, listen, and return the attempt data. Raises `PageClosed` when the page went away."""
+        try:
+            return await watch_page(
+                self.page, self.context, self.url, self.start, requests, budget_s, settle_ms, click_text, self.rng,
+                play=self.frames, frames=self.frames,
+            )
+        except PageClosed:
+            raise
+        except Exception as e:  # noqa: BLE001 - a broken page names its stage instead of killing the process
+            # When the page is gone, that is the reason: the error under it is only a symptom (a goto or a click on a
+            # graph that no longer exists says "Invalid url" or "Mouse.click", and neither names the close).
+            if await closed_just_after(self.page):
+                raise PageClosed(page_gone_reason()) from e
+            reason = f"{type(e).__name__}: {str(e).splitlines()[0][:200]}"
+            emit_stage("extraction", safe_url(self.page) or self.url, reason)
+            log(f"stage extraction ({self.url}): {reason}")
+            return attempt_failure(self.page, requests, self.start, reason, "extraction", self.url)
+
+    async def hold_page(self) -> None:
+        """Keep the page open for the owner after a live attempt ends, so his click on the shared screen still counts."""
+        total = hold_seconds()
+        if total <= 0 or not page_alive(self.page):
+            return
+        emit({"type": "calibrate", "phase": "holding", "url": safe_url(self.page), "seconds": int(total)})
+        log(f"the page stays open {int(total)} s for the owner: a click on the shared screen still counts")
+        try:
+            await install_press_events(self.page)
+        except Exception:  # noqa: BLE001 - a page mid-navigation takes no listener, and the hold still runs
+            pass
+        end = time.monotonic() + total
+        while time.monotonic() < end:
+            if not page_alive(self.page):
+                log("the page closed while it was held open for the owner")
+                return
+            # A click from the frame page still goes into the page while it is held.
+            if pending_click():
+                await poll_admin_click(self.page, str(JOB.get("calibrate") or "challenge"))
+            _note, spot = await press_spot(self.page)
+            if spot:
+                emit({
+                    "type": "calibrate",
+                    "phase": "clicked",
+                    "url": safe_url(self.page),
+                    "purpose": str(JOB.get("calibrate") or "challenge"),
+                    "point": spot,
+                    "source": "vnc",
+                })
+                log(
+                    f"the owner pressed the shared screen after the session ended: {spot['x']:.3f}, {spot['y']:.3f} "
+                    "of the page is kept for this host"
+                )
+                return
+            await asyncio.sleep(0.5)
+
+
+async def press_spot(page) -> tuple[str, dict | None]:
+    """The last real press the page saw, and the spot it landed on as a fraction of the page.
+
+    A live calibration is the one place where a person presses the page himself, through VNC. Those presses are real
+    to the browser, so the same listener the window-system press uses records them. A press inside the challenge frame
+    is moved onto the page with that frame's own rectangle, because the saved spot is a fraction of the page and that
+    is the space every later press uses.
+    """
+    width = height = 0.0
+    try:
+        width, height = await _viewport(page)
+    except Exception:  # noqa: BLE001 - a page mid-navigation reports no size
+        pass
+
+    def fraction(x: float, y: float) -> dict | None:
+        if not width or not height or not (0.0 <= x <= width and 0.0 <= y <= height):
+            return None
+        return {"x": round(x / width, 4), "y": round(y / height, 4), "width": int(width), "height": int(height)}
+
+    frames: list[str] = []
+    top: list[str] = []
+    spot: dict | None = None
+    for place in _child_frames(page)[:8]:
+        try:
+            found = await place.evaluate("() => window.__riftPressEvents || []")
+        except Exception:  # noqa: BLE001 - a frame that went away took its record with it
+            continue
+        if not isinstance(found, list):
+            continue
+        seen = [item for item in found if isinstance(item, dict)]
+        if not seen:
+            continue
+        frames.append(event_summary(seen))
+        if spot is not None:
+            continue
+        for item in reversed(seen):
+            if not item.get("trusted") or item.get("type") not in ("mousedown", "click"):
+                continue
+            try:
+                handle = await place.frame_element()
+                box = await handle.bounding_box()
+            except Exception:  # noqa: BLE001 - a detached frame has no box
+                box = None
+            if not box:
+                continue
+            spot = fraction(
+                float(item.get("x") or 0) + float(box.get("x") or 0),
+                float(item.get("y") or 0) + float(box.get("y") or 0),
+            )
+            if spot:
+                break
+    try:
+        found = await page.evaluate("() => window.__riftPressEvents || []")
+    except Exception:  # noqa: BLE001 - a closed page has no record
+        found = None
+    if isinstance(found, list):
+        seen = [item for item in found if isinstance(item, dict)]
+        if seen:
+            top.append(event_summary(seen))
+            if spot is None:
+                for item in reversed(seen):
+                    if not item.get("trusted") or item.get("type") not in ("mousedown", "click"):
+                        continue
+                    spot = fraction(float(item.get("x") or 0), float(item.get("y") or 0))
+                    if spot:
+                        break
+    if frames:
+        return f"a trusted press reached the challenge frame ({frames[-1]})", spot
+    if top:
+        return f"no trusted press reached the challenge frame; the page saw {top[-1]}", spot
+    return "no trusted press reached the page", spot
+
+
 async def run_attempt(
     launch: dict, url: str, budget_s: float, settle_ms: int, click_text: list[str], rng: random.Random,
     frames: bool = False, cookie_header: str = "", user_agent: str = "",
 ) -> dict:
-    """One fresh context: load, solve the challenge, wait for media. Returns data, never raises for a missing stream."""
+    """One job's browser: load, solve the challenge, wait for media. A lost page or browser does not end the run."""
     from camoufox.async_api import AsyncCamoufox
 
     start = time.monotonic()
@@ -3865,78 +4288,46 @@ async def run_attempt(
                 pass
         requests.append(info)
 
-    async with AsyncCamoufox(**launch) as browser:
-        context_args: dict = {"service_workers": "allow"} if JOB.get("generic") else {}
-        if user_agent:
-            context_args["user_agent"] = user_agent
-        # The page viewport the working script uses. A page sees it, and it is the size its tick box was found at. A generic
-        # capture keeps the window's own size: its ranking is about answers, not about a click.
-        if not JOB.get("generic"):
-            context_args["viewport"] = {"width": CHALLENGE_VIEWPORT[0], "height": CHALLENGE_VIEWPORT[1]}
-        context = await browser.new_context(**context_args)
-        restored = parse_cookie_header(cookie_header, urlparse(url).hostname or "")
-        if restored:
-            await context.add_cookies(restored)
-            log(f"restored {len(restored)} cookie(s) from the saved clearance (user agent {'replayed' if user_agent else 'default'})")
-        # The NopeCHA addon solves the image challenge a headed browser can meet, but it must hold the key before the
-        # challenge page is opened. A failed setup is logged and never stops the capture.
-        addon_ready = os.path.isfile(os.path.join(nopecha_path(), "manifest.json"))
-        if nopecha_configured() and addon_ready:
-            try:
-                nopecha = await setup_nopecha(context)
-                emit({"type": "nopecha", **nopecha})
-            except Exception as e:  # noqa: BLE001
-                log(f"nopecha setup failed: {type(e).__name__}: {e}")
-                emit({"type": "nopecha", "loaded": False, "detail": f"setup failed: {str(e).splitlines()[0][:160]}"})
-        else:
-            detail = (
-                "NOPECHA_KEY is not set"
-                if not nopecha_configured()
-                else f"no manifest.json in {nopecha_path()}"
-            )
-            log(f"nopecha: not loaded ({detail})")
-            emit({"type": "nopecha", "loaded": False, "detail": detail})
-
-        page = await context.new_page()
-        # A fresh attempt starts with no close behind it, and the close of this page is news from the first moment.
-        PAGE_CLOSED[0] = ""
-        watch_page_close(page)
-        emit_browser_started()
-        await install_pointer(page)
-        page.on("response", lambda r: asyncio.create_task(handle_response(r)))
-        if generic:
-            # Page code in a worker or a service worker makes requests the document never sees: take them too.
-            context.on("response", lambda r: asyncio.create_task(handle_response(r)))
-
-        stop_frames = asyncio.Event()
-        frame_task = asyncio.create_task(pump_frames(page, stop_frames)) if frames else None
-        try:
-            return await watch_page(
-                page, context, url, start, requests, budget_s, settle_ms, click_text, rng, play=frames, frames=frames
-            )
-        except PageClosed as e:
-            # The page went away mid-run: the row gets that sentence, and the exit code says the run failed (see main).
-            reason = str(e) or page_gone_reason()
-            emit_stage("extraction", safe_url(page) or url, reason)
-            emit({"type": "error", "message": reason})
-            log(f"stage extraction ({url}): {reason}")
-            return attempt_failure(page, requests, start, reason, "extraction", url)
-        except Exception as e:  # noqa: BLE001 - a broken page names its stage instead of killing the process
-            # When the page is gone, that is the reason: the error under it is only a symptom (a goto or a click on a
-            # graph that no longer exists says "Invalid url" or "Mouse.click", and neither names the close).
-            reason = (
-                page_gone_reason()
-                if await closed_just_after(page)
-                else f"{type(e).__name__}: {str(e).splitlines()[0][:200]}"
-            )
-            emit_stage("extraction", safe_url(page) or url, reason)
-            log(f"stage extraction ({url}): {reason}")
-            return attempt_failure(page, requests, start, reason, "extraction", url)
-        finally:
-            if frame_task:
-                stop_frames.set()
-                await frame_task
-
+    session = Session(launch, url, start, rng, frames, cookie_header, user_agent)
+    session.on_response = handle_response
+    RELAUNCHES[0] = 0
+    REOPENS[0] = 0
+    LOST_PAGE[0] = ""
+    while True:
+        # One pass per browser: a browser that died is started again here, with the same launch settings.
+        async with AsyncCamoufox(**launch) as browser:
+            session.browser = browser
+            while True:
+                # One pass per page in this browser: a page that closed is replaced, and the run goes on from its URL.
+                stop_frames = asyncio.Event()
+                frame_task = None
+                try:
+                    await session.open_page()
+                    if frames:
+                        frame_task = asyncio.create_task(pump_frames(session.page, stop_frames, session))
+                    try:
+                        result = await session.attempt(requests, budget_s, settle_ms, click_text)
+                        if session.live:
+                            # The owner is watching: the page is held open for him, never closed under his hand.
+                            await session.hold_page()
+                        return result
+                    except PageClosed as e:
+                        reason = str(e) or page_gone_reason()
+                        if not await session.recover(reason):
+                            emit_stage("extraction", safe_url(session.page) or url, reason)
+                            emit({"type": "error", "message": reason})
+                            log(f"stage extraction ({url}): {reason}")
+                            return attempt_failure(session.page, requests, start, reason, "extraction", url)
+                        if session.browser_gone:
+                            break  # out of this browser: the next pass launches one again
+                        continue   # the browser is up: a fresh page carries on with the same run
+                finally:
+                    stop_frames.set()
+                    if frame_task is not None:
+                        await frame_task
+            if session.over:
+                break
+    return attempt_failure(None, requests, start, LOST_PAGE[0] or "the page was never captured", "extraction", url)
 
 def attempt_failure(page, requests: list[dict], start: float, reason: str, stage: str, url: str) -> dict:
     """A failed attempt with a named stage: same shape as a good one, so the caller never needs a special case."""

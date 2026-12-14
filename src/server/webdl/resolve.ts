@@ -317,6 +317,8 @@ export async function resolveHostUrl(rawUrl: string, opts: ResolveOptions = {}):
   if (genericNote) stream.notes.unshift(genericNote);
   if (calibrationNote) stream.notes.unshift(calibrationNote);
   if (challengeLine && capture.challengeInfo?.how !== "none") stream.notes.unshift(challengeLine);
+  // A page that went away mid-run: the row says it was reopened or relaunched, never that nothing happened.
+  if (capture.recovery) stream.notes.unshift(capture.recovery);
   stream.notes.unshift(...domainNotes);
   // The host checks the session that asked for the link: its cookies and UA go into the replay headers.
   if (opts.linkSession) {
