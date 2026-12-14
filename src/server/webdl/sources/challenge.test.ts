@@ -14,6 +14,16 @@ import type { SavedCalibration } from "../calibration";
 
 const URL_L = "https://primesrc.test/api/v1/l?key=abc";
 
+/**
+ * The owner's case (2026-12-14): the challenge really cleared, and the page then rendered blank. The verdict must say
+ * `cleared, page empty` with the page's own facts, and it must never say `unsolved` or blame the solver.
+ */
+const clearedButEmpty = (): CaptureResult =>
+  clearedCapture({
+    bodyText: "",
+    json: [{ url: URL_L, status: 200, body: "", contentType: "text/html; charset=utf-8", strategy: "same-context" }],
+  });
+
 const SAVED: SavedCalibration = {
   id: "cal-1",
   host: "primesrc.test",
@@ -204,5 +214,40 @@ describe("the cleared source answer", () => {
     });
     await expect(primesrcProvider.lookup(query, { fetchJson: challenged, store: empty })).rejects.toThrow(/challenge/);
     expect(await empty.list()).toEqual([]);
+  });
+});
+
+describe("a challenge that clears and leaves an empty page", () => {
+  it("says cleared, page empty on the link call, and never blames the solver", async () => {
+    const error = (await fetchJsonFromPage(URL_L, {
+      capture: async () => clearedButEmpty(),
+      cache: false,
+      savedClick: async () => null,
+    }).catch((e: unknown) => e)) as Error & { code?: string };
+    expect(error.code).toBe("source-cleared-empty");
+    expect(error.message).toMatch(/^cleared, page empty/);
+    expect(error.message).not.toMatch(/unsolved/i);
+    // The page's own facts travel with the sentence: status, content type, first bytes.
+    expect(error.message).toContain("HTTP 200");
+    expect(error.message).toContain("text/html");
+    expect(error.message).toContain("(empty body)");
+    expect(error.message).toContain("the challenge passed");
+  });
+
+  it("says the same on the list call", async () => {
+    const error = (await fetchSourceJson(URL_L, {
+      capture: async () => clearedButEmpty(),
+      http: async () => ({ status: 200, body: "", contentType: "text/html" }),
+    }).catch((e: unknown) => e)) as Error & { code?: string };
+    expect(error.code).toBe("source-cleared-empty");
+    expect(error.message).toMatch(/^cleared, page empty/);
+    expect(error.message).not.toMatch(/unsolved/i);
+    expect(error.message).toContain("HTTP 200");
+  });
+
+  it("keeps an empty answer out of the cache and out of the rows", async () => {
+    const store = memoryStore();
+    await fetchJsonFromPage(URL_L, { capture: async () => clearedButEmpty(), store, savedClick: async () => null }).catch(() => {});
+    expect(await store.list()).toEqual([]);
   });
 });

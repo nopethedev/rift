@@ -263,6 +263,8 @@ export function challengeDebugFile(named: string | null | undefined): string | n
 export function rowErrorText(message: string): string {
   const text = message.trim();
   if (/open Calibrations/i.test(text)) return text;
+  // A challenge that cleared and left an empty page is not a click problem: Calibrations would not fix it.
+  if (/^cleared, page empty/i.test(text)) return text;
   const challenge = /challenge|turnstile|no click came|just a moment|attention required|captcha/i.test(text);
   return challenge ? `${text.replace(/\.$/, "")}. open Calibrations to fix this host` : text;
 }
@@ -346,7 +348,7 @@ export interface FromIdInput extends SourceQuery {
 
 export interface FromIdResult {
   source: string;
-  /** How the source list was obtained: `via the page's source table` or `via api fallback`. */
+  /** How the source list was obtained: `via the primesrc api` or `via the page's source table`. */
   route: string;
   /** The item page that was rendered, and the title it printed (the page route). */
   pageUrl?: string;
@@ -361,18 +363,21 @@ export interface FromIdResult {
 
 const normalise = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
 
-/**
- * Look a title up by id (TMDb or IMDb) instead of a pasted URL: ask the source for its servers, then, when the operator
- * picked a host, turn that server's key into the host page and resolve it with the normal engine. The page-URL path stays
- * as it is; this only finds the page.
- */
+  /**
+   * Look a title up by id (TMDb or IMDb) instead of a pasted URL: ask the source for its servers, then, when the operator
+   * picked a host, turn that server's key into the host page and resolve it with the normal engine. The page-URL path stays
+   * as it is; this only finds the page.
+   *
+   * The route is the site's own api by default (`/api/v1/s` for the list, `/api/v1/l` for the key). The item page is only
+   * read when `WEB_DL_SOURCE_ROUTE=page`, or as the switch-guarded fallback. Servers an adapter cannot open are reported
+   * in `skipped`, never resolved.
+   */
 export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> {
   await refreshWebdlSettings();
-  // The normal route: the site's own item page, rendered in the browser, with its own source table. The JSON endpoint is
-  // only a fallback inside the provider, and the row names which route really ran.
   const found = await primesrcProvider.lookupResult!(input);
   const views = mapSourceServers(found.servers);
-  const skipped = views.filter((v) => !v.adapter).map((v) => ({ name: v.name, key: v.key }));
+  // The provider already dropped what no adapter handles and named it; a page-route answer may still carry some.
+  const skipped = found.skipped?.length ? found.skipped : views.filter((v) => !v.adapter).map((v) => ({ name: v.name, key: v.key }));
   const result: FromIdResult = {
     source: primesrcProvider.id,
     route: found.route.label,
@@ -391,7 +396,7 @@ export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> 
     throw new WebdlError(`The source has no server for "${hostInput}". It listed: ${names}.`, 404, "source-no-host");
   }
 
-  const link = await primesrcProvider.link(choice.key, { gosUrl: choice.gosUrl });
+  const link = await primesrcProvider.link(choice.key, { gosUrl: choice.gosUrl, token: choice.token });
   const r = await resolveHostUrl(link.link, { linkSession: link });
   const id = randomUUID();
   const saved: SavedResolution = { at: Date.now(), stream: r.stream, title: r.capture.title, note: resolveNote(r) };

@@ -1,23 +1,31 @@
 /**
- * PrimeSrc (the Primewire source) as a source provider.
+ * PrimeSrc as a source provider. The default route is the site's own JSON API, by id:
  *
- * The normal route is the site's own item page, rendered in the Camoufox browser:
+ *   GET {base}/s?imdb=tt0110357&type=movie             → { servers: [ { name, key, quality, file_size, file_name, … } ] }
+ *   GET {base}/s?tmdb=32726&season=1&episode=1&type=tv  → the same shape, for one episode
+ *   GET {base}/l?key=_ot5l                             → { link: "https://voe.sx/e/…", host: "voe.sx", host_id: 48 }
  *
- *   https://primewire.channel/  → the page's own search box → `/filter?s=…&ds=…` → the item page
- *   the item page's `table.movie_version` rows → host, host id, quality, views, and the `/links/gos/<key>` link the page
- *   itself writes into each row. Following that link solves its own Turnstile and lands on the host page.
+ * `{base}` is `WEB_DL_SOURCE_URL`, default `https://primesrc.me/api/v1`. Both calls go through the cleared browser session
+ * (`sources/session.ts`): a 403 or a challenge page gets the same EzSolver / humanized-click path a video host gets. A
+ * saved `cf_clearance` pair is only a seed for that browser, never the route itself.
  *
- * Nothing here calls `/api/v1/s` on the normal route. That endpoint stays as a hidden fallback for an item page that
- * carries no source table at all, and the row says which route ran (`via the page's source table` / `via api fallback`).
+ * The page route is kept, and is off by default: open the item page the catalogue site renders, read its
+ * `table.movie_version` rows, and follow the `/links/gos/<key>` link the page writes into each row. Two switches pick it:
+ *   - `WEB_DL_SOURCE_ROUTE=page`   use the page route instead of the api, for every lookup;
+ *   - `WEB_DL_SOURCE_PAGE_FALLBACK=1`  use it only when the api call could not be cleared.
  *
- * The item page's id is Primewire's own, never a TMDb one (their 671 is not TMDb's 671), so the page is found through the
- * site's own search, and the page's title and year are checked against the film that was asked for. A mismatch never
- * produces rows.
+ * The api route lists servers only the downloader can really open: a name no adapter handles is dropped and named in the
+ * row (`skipped`), so a run never spends a browser on a host it cannot resolve.
+ *
+ * The item page's id is Primewire's own, never a TMDb one (their 671 is not TMDb's 671), so on the page route the page is
+ * found through the site's own search, and the page's title and year are checked against the film that was asked for. A
+ * mismatch never produces rows.
  */
 import { capturePage, type CaptureOptions, type CatalogueRead, type HandoffEvent } from "../engine";
 import { WebdlError } from "../types";
 import { fetchJsonFromPage, fetchSourceJson } from "./session";
 import { cachedLookup, defaultStore, keys } from "../cache";
+import { adapterForSourceName } from "../hosts";
 import {
   SOURCE_ROUTES,
   parseProviderJson,
@@ -44,9 +52,42 @@ export function catalogueBaseUrl(): string {
   return (process.env.WEB_DL_CATALOGUE_URL || DEFAULT_CATALOGUE_URL).replace(/\/+$/, "");
 }
 
+/** `api` is the default route; `page` is the old item-page route. */
+export type SourceRouteMode = "api" | "page";
+
+/**
+ * Which route lists the servers. Read at call time, so a deployment (or a test) changes it without a rebuild.
+ * `WEB_DL_SOURCE_ROUTE=page` goes back to the item page; anything else, or nothing, is the api.
+ */
+export function sourceRouteMode(raw: string | undefined = process.env.WEB_DL_SOURCE_ROUTE): SourceRouteMode {
+  return (raw ?? "").trim().toLowerCase() === "page" ? "page" : "api";
+}
+
+/**
+ * Does the page route run when the api call cannot be cleared? Only when `WEB_DL_SOURCE_PAGE_FALLBACK` is `1` (or `on`,
+ * `true`, `yes`). Off by default: the api is the route, and a fallback nobody asked for is a second silent browser.
+ */
+export function pageFallbackOn(raw: string | undefined = process.env.WEB_DL_SOURCE_PAGE_FALLBACK): boolean {
+  return ["1", "on", "true", "yes"].includes((raw ?? "").trim().toLowerCase());
+}
+
+/**
+ * Split the servers a source listed into the ones an adapter handles and the ones it does not. The api route uses this: a
+ * server no adapter handles would only cost a browser and fail, so it is dropped and named. Order is kept on both sides.
+ */
+export function splitServers(servers: SourceServer[]): { usable: SourceServer[]; skipped: SourceServer[] } {
+  const usable: SourceServer[] = [];
+  const skipped: SourceServer[] = [];
+  for (const server of servers) (adapterForSourceName(server.name) ? usable : skipped).push(server);
+  return { usable, skipped };
+}
+
 export function primesrcSearchUrl(query: SourceQuery, base = sourceBaseUrl()): string {
   const params = new URLSearchParams();
-  if (query.imdbId) params.set("imdb", query.imdbId);
+  // A movie is asked by its IMDb id when it has one; an episode is asked by the TMDb show id the site documents, so a TMDb
+  // id wins there even when an IMDb id came along.
+  if (query.type === "tv" && query.tmdbId) params.set("tmdb", String(query.tmdbId));
+  else if (query.imdbId) params.set("imdb", query.imdbId);
   else if (query.tmdbId) params.set("tmdb", String(query.tmdbId));
   else throw new WebdlError("A source lookup needs a TMDb or IMDb id.", 400, "source-no-id");
   params.set("type", query.type);
@@ -312,7 +353,7 @@ function serversFromJson(data: unknown): SourceServer[] {
   return servers;
 }
 
-/** The hidden fallback: ask the JSON endpoint, only when the rendered page carried no table. */
+/** The list call, `/s`. The default route asks this first; the page route asks it only when the page carried no table. */
 async function apiServers(fetchJson: JsonFetch, query: SourceQuery): Promise<SourceServer[]> {
   const url = primesrcSearchUrl(query);
   const res = await fetchJson(url);
@@ -358,7 +399,9 @@ export const primesrcProvider: SourceProvider = {
 
   async lookupResult(query, opts = {}) {
     const store = opts.store ?? defaultStore();
-    const base = catalogueBaseUrl();
+    // The api is the default route; `WEB_DL_SOURCE_ROUTE=page` asks for the item page instead.
+    const mode = sourceRouteMode();
+    const base = mode === "page" ? catalogueBaseUrl() : sourceBaseUrl();
     const fetchJson =
       opts.fetchJson ??
       ((url: string) =>
@@ -372,67 +415,101 @@ export const primesrcProvider: SourceProvider = {
     const read = opts.catalogue ?? ((spec) => defaultCatalogueRead(spec, opts));
     const titleFor = opts.titleFor ?? tmdbTitleFor;
 
+    /** The api route: `/s` for the list, `/l` per server later. It keeps only servers an adapter can open. */
+    const apiRoute = async (): Promise<SourceLookup> => {
+      const listed = await apiServers(fetchJson, query);
+      const { usable, skipped } = splitServers(listed);
+      if (!listed.length) return { servers: [], skipped: [], route: SOURCE_ROUTES.api };
+      // Every server unusable: say which ones, instead of an empty list the row cannot explain.
+      if (!usable.length) {
+        throw new WebdlError(
+          `The source listed ${listed.length} server(s) and no adapter handles any of them: ${skipped.map((s) => s.name).join(", ")}.`,
+          502,
+          "source-no-adapter",
+        );
+      }
+      const dropped = skipped.length ? `; skipped ${skipped.length} with no adapter (${skipped.map((s) => s.name).join(", ")})` : "";
+      console.log(`[webdl] source: ${usable.length} usable server(s) from ${primesrcSearchUrl(query)}${dropped}`);
+      return { servers: usable, skipped, route: SOURCE_ROUTES.api };
+    };
+
+    /** The page route: the item page the catalogue site renders, and the table it carries. Off unless asked for. */
+    const pageRoute = async (): Promise<SourceLookup> => {
+      const wanted = await titleFor(query);
+      if (!wanted) {
+        throw new WebdlError(
+          `The source needs the film's title to search the site, and TMDb did not answer for ${query.imdbId ?? query.tmdbId}.`,
+          502,
+          "source-no-title",
+        );
+      }
+      const spec = {
+        query: wanted.name,
+        year: wanted.year,
+        type: query.type,
+        season: query.season,
+        episode: query.episode,
+        // The site's own home page holds the search box; the item page is found from there, never from a TMDb id.
+        root: `${catalogueBaseUrl()}/home`,
+      };
+      const page = await read(spec);
+
+      // A title the page is not: the rows are never used. Said plainly, with both names, and never cached.
+      const check = titleAgrees(page.pageTitle, wanted, query.type, wanted.name);
+      if (!check.ok) {
+        throw new WebdlError(`The source page is not the film that was asked for: ${check.reason}.`, 502, "source-title-mismatch");
+      }
+
+      const servers = catalogueServers(page);
+      const chosenTitle = page.chosenTitle || page.pageTitle;
+      if (servers.length) {
+        console.log(
+          `[webdl] source: ${servers.length} server(s) off the item page ${page.url} (chosen "${chosenTitle}", page title "${page.pageTitle}")`,
+        );
+        return { servers, route: SOURCE_ROUTES.page, pageUrl: page.url, pageTitle: page.pageTitle, chosenTitle };
+      }
+
+      // No table on the page at all: the api, named as such in the row.
+      console.log(`[webdl] source: the item page ${page.url} carried no source table; asking the api`);
+      const fallback = await apiServers(fetchJson, query);
+      if (!fallback.length) {
+        throw new WebdlError(
+          `The item page ${page.url} carried no source table, and the api listed no servers either.`,
+          502,
+          "source-empty",
+        );
+      }
+      return { servers: fallback, route: SOURCE_ROUTES.api, pageUrl: page.url, pageTitle: page.pageTitle, chosenTitle };
+    };
+
     return cachedLookup<SourceLookup>({
       kind: "source",
       key: keys.source(query, base),
       name: "source",
       store,
-      // Only a real table is kept, and only for a title the page really is. A mismatch and an error are asked again.
+      // Only a real list is kept; a challenge, a mismatch and an error are asked again.
       keep: (found) => found.servers.length > 0,
       produce: async () => {
-        const wanted = await titleFor(query);
-        if (!wanted) {
-          throw new WebdlError(
-            `The source needs the film's title to search the site, and TMDb did not answer for ${query.imdbId ?? query.tmdbId}.`,
-            502,
-            "source-no-title",
-          );
+        if (mode === "page") return pageRoute();
+        try {
+          return await apiRoute();
+        } catch (e) {
+          // The fallback runs only when the owner asked for it, and never hides why the api failed.
+          if (!pageFallbackOn()) throw e;
+          const why = e instanceof Error ? e.message : String(e);
+          console.log(`[webdl] source: the api route failed (${why}); WEB_DL_SOURCE_PAGE_FALLBACK is on, asking the item page`);
+          const found = await pageRoute();
+          return { ...found, route: SOURCE_ROUTES["page-fallback"] };
         }
-        const spec = {
-          query: wanted.name,
-          year: wanted.year,
-          type: query.type,
-          season: query.season,
-          episode: query.episode,
-          // The site's own home page holds the search box; the item page is found from there, never from a TMDb id.
-          root: `${base}/home`,
-        };
-        const page = await read(spec);
-
-        // A title the page is not: the rows are never used. Said plainly, with both names, and never cached.
-        const check = titleAgrees(page.pageTitle, wanted, query.type, wanted.name);
-        if (!check.ok) {
-          throw new WebdlError(`The source page is not the film that was asked for: ${check.reason}.`, 502, "source-title-mismatch");
-        }
-
-        const servers = catalogueServers(page);
-        const chosenTitle = page.chosenTitle || page.pageTitle;
-        if (servers.length) {
-          console.log(
-            `[webdl] source: ${servers.length} server(s) off the item page ${page.url} (chosen "${chosenTitle}", page title "${page.pageTitle}")`,
-          );
-          return { servers, route: SOURCE_ROUTES.page, pageUrl: page.url, pageTitle: page.pageTitle, chosenTitle };
-        }
-
-        // No table on the page at all: the hidden JSON fallback, named as such in the row.
-        console.log(`[webdl] source: the item page ${page.url} carried no source table; asking the api fallback`);
-        const fallback = await apiServers(fetchJson, query);
-        if (!fallback.length) {
-          throw new WebdlError(
-            `The item page ${page.url} carried no source table, and the api fallback listed no servers either.`,
-            502,
-            "source-empty",
-          );
-        }
-        return { servers: fallback, route: SOURCE_ROUTES.api, pageUrl: page.url, pageTitle: page.pageTitle, chosenTitle };
       },
     });
   },
 
   async link(key, opts = {}) {
     const token = opts.token?.trim() || "";
-    // The page's own link first: it solves its own Turnstile and goes on to the host, so no JSON call is needed.
-    if (opts.gosUrl) {
+    // The page route only (`WEB_DL_SOURCE_ROUTE=page`): follow the `/links/gos/<key>` page the item page wrote. The api
+    // route asks `/l` for the key and never opens the catalogue page.
+    if (opts.gosUrl && sourceRouteMode() === "page") {
       const followed = await (opts.followPage ?? defaultFollowPage)(opts.gosUrl, opts);
       const host = followed.redirected ? safeHost(followed.finalUrl) : null;
       if (host && /^https?:\/\//i.test(followed.finalUrl)) {

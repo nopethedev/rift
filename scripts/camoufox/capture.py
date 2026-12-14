@@ -3169,10 +3169,14 @@ async def watch_page(
     # handler clears it: one shared challenge path with its measured box, its 5 s cadence and its retries. A new host that
     # shows a Turnstile needs no adapter of its own, and a block is never left to fail later as an empty capture.
     state, click_reason = "none", ""
+    # Did this page really pass its challenge? Evidence only: the caller still needs a JSON answer or real content. A page
+    # that cleared and then renders nothing is reported as a cleared, empty page, never as a solver failure.
+    cleared = False
     blocked = await blocked_answer(page, response)
     if blocked:
         log(f"the page answered with a block ({blocked}): the challenge handler runs before any extraction")
         state, click_reason, _how, _secs = await solve_challenge(page, rng, deadline)
+        cleared = state == "solved"
         log(f"the challenge {state} ({click_reason or 'no reason given'}); the page is read from here")
     # A positive content signal, bounded by the budget: an empty page must not eat the whole attempt.
     content_budget = min(CONTENT_SIGNAL_MAX_S, max(1.0, deadline - time.monotonic()))
@@ -3223,6 +3227,7 @@ async def watch_page(
     if not blocked:
         # No block on the answer: the same handler still runs, because a challenge page can be mounted without a status.
         state, click_reason, _how, _secs = await solve_challenge(page, rng, deadline)
+        cleared = cleared or state == "solved"
 
     await click_texts(page, click_text)
     if frames:
@@ -3404,7 +3409,7 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
     content_type = (response.headers.get("content-type") if response else "") or ""
     text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
     if looks_like_json(text) or (200 <= status < 300 and "json" in content_type.lower()):
-        return {"url": target, "status": status, "body": text[:MAX_BODY], "type": content_type}
+        return {"url": target, "status": status, "body": text[:MAX_BODY], "type": content_type, "cleared": cleared}
 
     if await challenge_present(page):
         # Which Cloudflare page is this? A tick box can be clicked; a spinner-only interstitial can only clear itself.
@@ -3455,8 +3460,9 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
         status = response.status if response else 0
         content_type = (response.headers.get("content-type") if response else "") or ""
         text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
+        cleared = cleared or state == "solved"
         if looks_like_json(text) or (200 <= status < 300 and "json" in content_type.lower()):
-            return {"url": target, "status": status, "body": text[:MAX_BODY], "type": content_type}
+            return {"url": target, "status": status, "body": text[:MAX_BODY], "type": content_type, "cleared": cleared}
         log(f"{short}: the endpoint answered HTTP {status} ({content_type or 'no type'}) after the challenge")
 
     # Not JSON in the document: ask again from inside the cleared page (same cookies and clearance), from the endpoint.
@@ -3487,6 +3493,11 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
         except Exception as e:  # noqa: BLE001
             return {"url": target, "status": 0, "body": f"{type(e).__name__}: {e}", "type": ""}
     item["strategy"] = "same-context"
+    # The document itself says whether the interstitial is gone: that is the clearance evidence the caller reports.
+    try:
+        item["cleared"] = cleared or not await challenge_present(page)
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no DOM
+        item["cleared"] = cleared
     return item
 
 
@@ -3536,6 +3547,9 @@ async def run_api_main(
     hard_end = time.monotonic() + max(4.0, (deadline_ms or timeout_ms) / 1000.0)
     # The last thing that went wrong, so a run that never answered says why instead of only "never returned JSON".
     last_failure = ""
+    # The last attempt's answers, kept for the final sentence: they carry the status, the content type, the first bytes and
+    # whether the challenge really cleared.
+    last_results: list[dict] = []
     for n in range(1, attempts + 1):
         page = None
         left = hard_end - time.monotonic()
@@ -3594,6 +3608,7 @@ async def run_api_main(
                             data.append(item)
                         worked, reason = judge_api_answer(data)
                         results = data
+                        last_results = data
                         state = "solved" if worked else "unsolved"
                     elif name == "same-context":
                         log(f"strategy 2: in-page fetch from the page at {mask_url(page.url)}")
@@ -3602,6 +3617,7 @@ async def run_api_main(
                             item["strategy"] = "same-context"
                         worked, reason = judge_api_answer(data)
                         results = data
+                        last_results = data
                         state = "solved" if worked else "unsolved"
                     else:
                         worked, reason = False, f"unknown strategy {name}"
@@ -3659,13 +3675,23 @@ async def run_api_main(
                     }
                 )
                 return 1
-    emit(
-        {
-            "type": "error",
-            "message": "the source API never returned JSON from a cleared session"
-            + (f": the last attempt failed with {last_failure}" if last_failure else ""),
-        }
-    )
+    # A challenge that really cleared and left nothing on the page is named as that, with the page's own facts. It is not
+    # reported as an unsolved challenge, and the solver is not blamed for it.
+    first = last_results[0] if last_results else {}
+    cleared = any(bool(r.get("cleared")) for r in last_results)
+    if cleared:
+        body = (first.get("body") or "").lstrip()[:200].replace("\n", " ") or "(empty body)"
+        facts = (
+            f"{mask_url(urls[0]) if urls else 'the endpoint'} \u00b7 HTTP {first.get('status', 0)} \u00b7 "
+            f"{(first.get('type') or 'no content type').split(';')[0]} \u00b7 {body}"
+        )
+        message = f"cleared, page empty: the challenge passed and the endpoint gave no answer \u00b7 {facts}"
+        log(f"api: {message}")
+    else:
+        message = "the source API never returned JSON from a cleared session" + (
+            f": the last attempt failed with {last_failure}" if last_failure else ""
+        )
+    emit({"type": "error", "message": message})
     return 1
 
 

@@ -53,6 +53,30 @@ afterEach(() => {
   delete process.env.WEB_DL_SOURCE_TTL_MS;
 });
 
+describe("an episode's list", () => {
+  it("is keyed by show, season and episode, and asked once per episode", async () => {
+    const store = memoryStore();
+    const fetchJson = vi.fn(jsonFetch());
+    const ep1 = { type: "tv" as const, tmdbId: 32726, imdbId: "tt0944947", season: 1, episode: 1 };
+    const ep2 = { ...ep1, episode: 2 };
+    const later = { ...ep1, season: 2 };
+    // The key asks by the id the request really uses (TMDb for a show), and never shares a row between episodes.
+    expect(keys.source(ep1, "b")).toBe("source:b:tv:tmdb:32726:s1:e1");
+    expect(keys.source(ep2, "b")).toBe("source:b:tv:tmdb:32726:s1:e2");
+    expect(keys.source(later, "b")).toBe("source:b:tv:tmdb:32726:s2:e1");
+
+    await primesrcProvider.lookup(ep1, { fetchJson, store });
+    await primesrcProvider.lookup(ep1, { fetchJson, store });
+    expect(fetchJson).toHaveBeenCalledTimes(1); // the same episode: one week of the same list, no second challenge
+    await primesrcProvider.lookup(ep2, { fetchJson, store });
+    expect(fetchJson).toHaveBeenCalledTimes(2); // a different episode: its own list
+    expect((await store.list()).map((r) => r.key).sort()).toEqual([
+      "source:https://primesrc.me/api/v1:tv:tmdb:32726:s1:e1",
+      "source:https://primesrc.me/api/v1:tv:tmdb:32726:s1:e2",
+    ]);
+  });
+});
+
 describe("source cache", () => {
   it("a hit does not call the source at all", async () => {
     const store = memoryStore();

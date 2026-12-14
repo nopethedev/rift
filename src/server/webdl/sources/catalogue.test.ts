@@ -1,11 +1,14 @@
 /**
- * The source route the owner asked for: the item page the site itself renders, not the JSON endpoint.
+ * The two source routes, and which one is the default.
+ *
+ * The default is the site's own api by id (`/api/v1/s`, then `/api/v1/l`): it needs no page render and no title search.
+ * The item page route is kept for `WEB_DL_SOURCE_ROUTE=page` and for the switch-guarded fallback, so its tests stay here.
  *
  * The fixture is a real capture, taken live from primewire.channel on 2026-12-13 with
  * `scripts/camoufox/capture.py` in catalogue mode: 17 rows off
  * `/movie/382104-the-lord-of-the-rings-the-return-of-the-king`, each with the `/links/gos/<key>` link the page's own
  * script wrote into it. These tests pin what is done with it: the title check, the route label, the one-week cache, the
- * hidden fallback, and the gos link being followed before any JSON call.
+ * fallback when the page carries no table, and the gos link being followed only on that route.
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -14,7 +17,7 @@ import type { CatalogueRead } from "../engine";
 import { memoryStore } from "../cache";
 import { catalogueServers, primesrcLinkUrl, primesrcProvider, titleAgrees, titleWords, titleYear } from "./primesrc";
 import { SOURCE_ROUTES } from "./types";
-import { fakeJsonFetch, ok } from "./fixtures";
+import { CHALLENGE_HTML, fakeJsonFetch, ok } from "./fixtures";
 
 const LIVE = JSON.parse(
   readFileSync(path.join(process.cwd(), "src", "server", "webdl", "sources", "__fixtures__", "catalogue-lotr3.json"), "utf8"),
@@ -26,7 +29,15 @@ const WANTED = { name: "The Lord of the Rings: The Return of the King", year: 20
 beforeEach(() => {
   delete process.env.WEB_DL_SOURCE_URL;
   delete process.env.WEB_DL_CATALOGUE_URL;
+  delete process.env.WEB_DL_SOURCE_ROUTE;
+  delete process.env.WEB_DL_SOURCE_PAGE_FALLBACK;
 });
+
+/** The page route runs only when it is asked for: the api is the default. */
+const pageMode = () => {
+  process.env.WEB_DL_SOURCE_ROUTE = "page";
+  return () => delete process.env.WEB_DL_SOURCE_ROUTE;
+};
 
 describe("the real item page capture", () => {
   it("carries every source row with the gos link the page filled in", () => {
@@ -87,6 +98,7 @@ describe("the title check", () => {
 
 describe("the page route", () => {
   it("returns the rows with the route the row shows, and keeps them for a week", async () => {
+    pageMode();
     const read = vi.fn(async () => LIVE);
     const titleFor = vi.fn(async () => WANTED);
     const store = memoryStore();
@@ -106,6 +118,7 @@ describe("the page route", () => {
   });
 
   it("never uses the rows of a page that is not the film, and never caches that", async () => {
+    pageMode();
     const store = memoryStore();
     const read = vi.fn(async () => LIVE);
     const error = (await primesrcProvider
@@ -121,7 +134,8 @@ describe("the page route", () => {
     expect(read).toHaveBeenCalledTimes(2);
   });
 
-  it("uses the hidden api only when the page carries no table, and names that route", async () => {
+  it("uses the api only when the page carries no table, and names that route", async () => {
+    pageMode();
     const empty: CatalogueRead = { ...LIVE, rows: [], total: 0, filled: 0 };
     const fetchJson = fakeJsonFetch({
       [`https://primesrc.test/api/v1/s?tmdb=122&type=movie`]: ok(JSON.stringify({ servers: [{ name: "Voe", key: "aK5a0" }] })),
@@ -134,11 +148,12 @@ describe("the page route", () => {
       store: memoryStore(),
     });
     expect(found.route).toBe(SOURCE_ROUTES.api);
-    expect(found.route.label).toBe("via api fallback");
+    expect(found.route.label).toBe("via the primesrc api");
     expect(found.servers).toEqual([{ name: "Voe", key: "aK5a0", quality: null, fileName: null, fileSize: null }]);
   });
 
   it("stops with a clear line when TMDb cannot give the title to search for", async () => {
+    pageMode();
     const error = (await primesrcProvider
       .lookupResult!({ type: "movie", imdbId: "tt0167260" }, { catalogue: async () => LIVE, titleFor: async () => null, store: memoryStore() })
       .catch((e: unknown) => e)) as Error & { code?: string };
@@ -147,8 +162,9 @@ describe("the page route", () => {
   });
 });
 
-describe("the gos link is followed before any JSON call", () => {
+describe("the gos link is followed only on the page route", () => {
   it("takes the host page the redirect page reached, and reports the challenge it passed", async () => {
+    pageMode();
     const link = await primesrcProvider.link("Mn9h0", {
       gosUrl: "https://primewire.channel/links/gos/Mn9h0",
       followPage: async () => ({
@@ -168,6 +184,7 @@ describe("the gos link is followed before any JSON call", () => {
   });
 
   it("falls back to the link endpoint when the gos page never leaves", async () => {
+    pageMode();
     const fetchJson = fakeJsonFetch({
       "https://primesrc.me/api/v1/l?key=Mn9h0&token=t0k": ok('[{"link":"https://voe.sx/e/fallback","host":"voe.sx","host_id":48}]'),
     });
@@ -192,5 +209,109 @@ describe("the gos link is followed before any JSON call", () => {
       "https://primesrc.me/api/v1/l?key=aK5a0&token=t%200k",
     );
     expect(primesrcLinkUrl("aK5a0", "https://primesrc.me/api/v1")).toBe("https://primesrc.me/api/v1/l?key=aK5a0");
+  });
+});
+
+describe("the api route is the default", () => {
+  const API = "https://primesrc.test/api/v1";
+  const MOVIE_S = `${API}/s?tmdb=122&type=movie`;
+
+  beforeEach(() => {
+    process.env.WEB_DL_SOURCE_URL = API;
+  });
+
+  it("asks /s by id, names that route, and never renders the item page", async () => {
+    const read = vi.fn(async () => LIVE);
+    const titleFor = vi.fn(async () => WANTED);
+    const fetchJson = fakeJsonFetch({
+      [MOVIE_S]: ok(JSON.stringify({ servers: [{ name: "Voe", key: "aK5a0", quality: "1080p" }, { name: "Streamtape", key: "st1" }] })),
+    });
+    const found = await primesrcProvider.lookupResult!(MOVIE, { catalogue: read, titleFor, fetchJson, store: memoryStore() });
+    expect(found.route).toBe(SOURCE_ROUTES.api);
+    expect(found.route.label).toBe("via the primesrc api");
+    expect(found.servers.map((s) => s.name)).toEqual(["Voe", "Streamtape"]);
+    expect(found.skipped).toEqual([]);
+    expect(read).not.toHaveBeenCalled();
+    expect(titleFor).not.toHaveBeenCalled();
+  });
+
+  it("drops a server no adapter can open, and names it", async () => {
+    const fetchJson = fakeJsonFetch({
+      [MOVIE_S]: ok(
+        JSON.stringify({
+          servers: [
+            { name: "Voe", key: "aK5a0" },
+            { name: "Unknownhost", key: "u1" },
+            { name: "Filemoon", key: "f1" },
+          ],
+        }),
+      ),
+    });
+    const found = await primesrcProvider.lookupResult!(MOVIE, { fetchJson, store: memoryStore() });
+    expect(found.servers.map((s) => s.name)).toEqual(["Voe", "Filemoon"]);
+    expect(found.skipped?.map((s) => s.name)).toEqual(["Unknownhost"]);
+    expect(found.skipped?.[0].key).toBe("u1");
+  });
+
+  it("says which servers it could not use when none of them can be opened", async () => {
+    const fetchJson = fakeJsonFetch({ [MOVIE_S]: ok(JSON.stringify({ servers: [{ name: "Unknownhost", key: "u1" }] })) });
+    const error = (await primesrcProvider
+      .lookupResult!(MOVIE, { fetchJson, store: memoryStore() })
+      .catch((e: unknown) => e)) as Error & { code?: string };
+    expect(error.code).toBe("source-no-adapter");
+    expect(error.message).toContain("no adapter handles any of them: Unknownhost");
+  });
+
+  it("keeps the list for the week, so a second lookup asks nothing", async () => {
+    const store = memoryStore();
+    let calls = 0;
+    const fetchJson = async () => {
+      calls += 1;
+      return ok(JSON.stringify({ servers: [{ name: "Voe", key: "aK5a0" }] }));
+    };
+    await primesrcProvider.lookupResult!(MOVIE, { fetchJson, store });
+    const second = await primesrcProvider.lookupResult!(MOVIE, { fetchJson, store });
+    expect(second.servers).toHaveLength(1);
+    expect(calls).toBe(1);
+  });
+
+  it("keeps the api failure unless the page fallback is switched on", async () => {
+    const read = vi.fn(async () => LIVE);
+    const fetchJson = fakeJsonFetch({ [MOVIE_S]: { status: 403, body: CHALLENGE_HTML, contentType: "text/html" } });
+    const error = (await primesrcProvider
+      .lookupResult!(MOVIE, { catalogue: read, fetchJson, store: memoryStore() })
+      .catch((e: unknown) => e)) as Error & { code?: string };
+    expect(error.code).toBe("source-challenge");
+    expect(read).not.toHaveBeenCalled();
+
+    process.env.WEB_DL_SOURCE_PAGE_FALLBACK = "1";
+    const found = await primesrcProvider.lookupResult!(MOVIE, {
+      catalogue: read,
+      titleFor: async () => WANTED,
+      fetchJson,
+      store: memoryStore(),
+    });
+    expect(found.route).toBe(SOURCE_ROUTES["page-fallback"]);
+    expect(found.route.label).toBe("via the page's source table (fallback)");
+    expect(found.servers).toHaveLength(17);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("never follows a gos page: the link call goes to /l", async () => {
+    const fetchJson = fakeJsonFetch({
+      [`${API}/l?key=aK5a0`]: ok('[{"link":"https://voe.sx/e/t3isw0ddjm9v","host":"voe.sx","host_id":48}]'),
+    });
+    let followed = false;
+    const link = await primesrcProvider.link("aK5a0", {
+      gosUrl: "https://primewire.channel/links/gos/aK5a0",
+      followPage: async () => {
+        followed = true;
+        return { url: "", finalUrl: "", redirected: false, challenge: "unsolved", seconds: 0 };
+      },
+      fetchJson,
+    });
+    expect(followed).toBe(false);
+    expect(link.link).toBe("https://voe.sx/e/t3isw0ddjm9v");
+    expect(link.host).toBe("voe.sx");
   });
 });

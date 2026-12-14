@@ -407,7 +407,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   const store = deps.store ?? defaultStore();
   // Frames go to the step that is running: the source step owns the source browser, the adapter step the host pages.
   const sink: FrameSink = {};
-  // The normal lookup reads the item page the site renders; an injected lookup (a test) keeps the api route label.
+  // The normal lookup asks the site's own api by id; an injected lookup (a test) keeps the api route label too.
   const link = deps.link ?? ((key: string, gosUrl?: string | null) => primesrcProvider.link(key, { frames: sink, gosUrl }));
   const doFetch = deps.fetchImpl ?? fetch;
   const onFrame = (f: { data: string; url: string }) => {
@@ -446,8 +446,8 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   const sourceHit = await getEntry<SourceServer[]>(sourceKey, store);
   setStep(state, "source", { cache: cacheLabel(sourceHit), detail: cacheDetail(sourceHit) });
   let servers: SourceServer[];
-  // Which route really ran, in the owner's words: the page's own table, or the hidden api fallback.
-  let sourceRoute = SOURCE_ROUTES.page.label;
+  // Which route really ran, in the owner's words: the api, or the item page (`WEB_DL_SOURCE_ROUTE=page`).
+  let sourceRoute = SOURCE_ROUTES.api.label;
   let pageTitle = "";
   try {
     // The source browser's frames belong to this step, so the panel has a picture for the source lookup too.

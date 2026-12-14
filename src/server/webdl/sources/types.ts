@@ -58,25 +58,32 @@ export interface SourceServer {
 }
 
 /**
- * How the source list was really obtained, in the words a row shows. `page` is the normal route (the rendered item page's
- * own source table); `api` is the hidden fallback for a page that carries no table at all.
+ * How the source list was really obtained, in the words a row shows. `api` is the normal route (the site's own JSON API by
+ * id); `page` is the item page's own source table, used when `WEB_DL_SOURCE_ROUTE=page`; `page-fallback` is that same page
+ * used because the api call could not be cleared and `WEB_DL_SOURCE_PAGE_FALLBACK=1`.
  */
-export type SourceRouteId = "page" | "api";
+export type SourceRouteId = "api" | "page" | "page-fallback";
 
 export interface SourceRoute {
   id: SourceRouteId;
-  /** `via the page's source table` or `via api fallback`. */
+  /** `via the primesrc api` or `via the page's source table`. */
   label: string;
 }
 
 export const SOURCE_ROUTES: Record<SourceRouteId, SourceRoute> = {
+  api: { id: "api", label: "via the primesrc api" },
   page: { id: "page", label: "via the page's source table" },
-  api: { id: "api", label: "via api fallback" },
+  "page-fallback": { id: "page-fallback", label: "via the page's source table (fallback)" },
 };
 
 /** A source lookup with the route it took, the page it read and the match it chose. */
 export interface SourceLookup {
   servers: SourceServer[];
+  /**
+   * Servers the source listed that no adapter can open. The api route drops them from `servers` and names them here, so a
+   * run never spends a browser on a host it cannot resolve, and the row still reports what was skipped.
+   */
+  skipped?: { name: string; key: string }[];
   route: SourceRoute;
   /** The item page that was rendered (page route only). */
   pageUrl?: string;
@@ -155,8 +162,8 @@ export interface SourceProvider {
     } & ChallengeHandoff,
   ): Promise<SourceServer[]>;
   /**
-   * The lookup the admin path uses: the source table read off the rendered item page, with the route that really ran.
-   * Optional so a provider can be written against `lookup` alone.
+   * The lookup the admin path uses: the api by id, or the rendered item page when the page route is asked for, with the
+   * route that really ran. Optional so a provider can be written against `lookup` alone.
    */
   lookupResult?(
     query: SourceQuery,
@@ -219,8 +226,12 @@ export function bodySnippet(body: string, max = 200): string {
  * in the owner's words and is never called a JSON error. The row appends the Calibrations line.
  */
 export function sourceFailureText(input: {
-  /** `challenge` when the body is a challenge page, `not-json` when the endpoint answered something else. */
-  kind: "challenge" | "not-json";
+  /**
+   * `challenge` when the body is a challenge page, `not-json` when the endpoint answered something else, and
+   * `cleared-empty` when the challenge really passed and the page then carried nothing. The last one is never a solver
+   * failure, so it never says "unsolved".
+   */
+  kind: "challenge" | "not-json" | "cleared-empty";
   url?: string;
   status: number;
   contentType?: string;
@@ -238,7 +249,9 @@ export function sourceFailureText(input: {
   const head =
     input.kind === "challenge"
       ? `cloudflare challenge on the source endpoint — ${why}`
-      : "the source endpoint did not answer JSON";
+      : input.kind === "cleared-empty"
+        ? "cleared, page empty — the challenge passed and the endpoint gave no answer"
+        : "the source endpoint did not answer JSON";
   return `${head} · ${at} · HTTP ${input.status} · ${type} · ${snippet}${hint}`;
 }
 

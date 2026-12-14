@@ -146,6 +146,8 @@ export interface SourceServerView {
   hostId: number | null;
   version: string | null;
   views: string | null;
+  /** A token the source attaches to the link call, when it gave one. */
+  token: string | null;
   /** Adapter id, or null when no adapter handles that server. */
   adapter: string | null;
   supported: boolean;
@@ -165,6 +167,7 @@ export function mapSourceServers(servers: SourceServer[]): SourceServerView[] {
       hostId: s.hostId ?? null,
       version: s.version ?? null,
       views: s.views ?? null,
+      token: s.token?.trim() || null,
       adapter: adapter?.id ?? null,
       supported: !!adapter,
     };

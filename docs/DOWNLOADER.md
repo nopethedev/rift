@@ -719,41 +719,87 @@ fails on purpose and says to run the base workflow first.
 The operator does not have to find a host page. `src/server/webdl/sources/` asks a source provider where the servers are
 for a movie or an episode, and the adapter for the returned host page does the rest.
 
-The normal route reads the **item page the site itself renders**. Its JSON endpoint is not called: the page's own script
-has already fetched the list and written each row's link, and the browser is the one the challenge already cleared.
+**The default route is the site's own JSON API, by id.** No page is rendered, no title is searched for, and no item page
+is read: the API takes the TMDb or IMDb id, and the response carries the servers.
 
 ```
 {action:"from-id", tmdbId | imdbId, type, season?, episode?, host?}
    │
+   ▼  the list call, inside the cleared browser
+GET   {WEB_DL_SOURCE_URL}/s?imdb=tt0110357&type=movie
+GET   {WEB_DL_SOURCE_URL}/s?tmdb=32726&season=1&episode=1&type=tv
+   │     → { "servers": [ { quality, name, key, file_size, file_name, audio_type, audio_language } ] }
+   ▼  every server no adapter can open is dropped and named in the row (`skipped`)
+   ▼  the link call, for the chosen row only
+GET   {WEB_DL_SOURCE_URL}/l?key=_ot5l
+   │     → { "link": "https://voe.sx/e/t3isw0ddjm9v", "host_id": 48, "host": "voe.sx" }
+   ▼  the host page
+resolveHostUrl(link)  → Voe through voe-dl, the other adapters as before
+```
+
+- Movie: `GET /s?imdb=tt0110357&type=movie` (an IMDb id wins when both are given) or `GET /s?tmdb=8587&type=movie`.
+- TV: `GET /s?tmdb=32726&season=1&episode=1&type=tv`.
+- Link: `GET /l?key=<key>` returns `{ link, host_id, host }`; `link` is the real host page (`https://voe.sx/e/…`). The
+  site sends a bare array (`[{…}]`) today, and both shapes are read. `&token=` is sent exactly as the site sends it, and
+  only when the list answer carried one.
+- Base URL: `WEB_DL_SOURCE_URL`, default `https://primesrc.me/api/v1`. Nothing else is hardcoded.
+- The list is cached for one week (`WEB_DL_SOURCE_TTL_MS`), keyed by the id, the type and the season/episode. Only a
+  non-empty list is kept: a challenge, an empty answer and an error are asked again. A challenge page is never cached.
+- Both calls go through the same cleared browser a video host uses (`sources/session.ts`): a `403`, a
+  `cf-mitigated: challenge` header or `<title>Just a moment...</title>` runs the shared challenge handler (the measured
+  tick box, the saved click, the owner's hand-off card, the pictures). EzSolver supplies the Turnstile token. A saved
+  `cf_clearance` pair (Settings, or `WEB_DL_CLEARANCE`) is only **seeded into that browser**, never the route itself: a
+  `401`/`403` answer deletes the pair and the browser runs once more without it.
+- A server no adapter can open is dropped **before** any browser is spent on it: it appears in `skipped` in the answer and
+  in one log line, and never in the list the operator picks from. When the api lists servers and not one of them is usable,
+  the call stops with `source-no-adapter` and names them: `The source listed 3 server(s) and no adapter handles any of
+  them: Foo, Bar, Baz.`
+- An episode is asked by the TMDb show id with `season` and `episode`, for any season
+  (`/s?tmdb=1399&type=tv&season=2&episode=3`). The list cache key carries the show, the season and the episode, so
+  episode 2 gets its own list and the same episode never repeats the challenge.
+- A challenge that really clears and then leaves an empty page is **not** reported as an unsolved challenge, and the
+  solver is not blamed for it. The call fails with `cleared, page empty — the challenge passed and the endpoint gave no
+  answer · <url> · HTTP 200 · text/html · (empty body)` (code `source-cleared-empty`), and the row does not add
+  "open Calibrations". The verdict `solved` needs a real answer — JSON from the endpoint, or real content on the page —
+  never one marker such as a filled `cf-turnstile-response` field, a fired callback or a vanished widget. The same
+  sentence comes from the sidecar when the api mode ends on a cleared page.
+- The row says which route ran: `via the primesrc api`, `via the page's source table`, or
+  `via the page's source table (fallback)`.
+
+The names map to adapters in `hosts/index.ts` (`Voe` → voe, `Filemoon` → vidhide, `Dood` → dood, `Mixdrop` → mixdrop,
+`Streamtape` → streamtape, `Streamplay` → streamplay, `Luluvdoo` → luluvdo, and the rest of the list there).
+
+### The page route: kept, off by default
+
+The older route — open the item page the catalogue site renders, read its table, follow its own `/links/gos/<key>` link —
+is still here, and no longer the default. Two switches select it:
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `WEB_DL_SOURCE_ROUTE` | `api` | `page` uses the item page for every lookup instead of the api, and follows the row's gos link instead of calling `/l`. |
+| `WEB_DL_SOURCE_PAGE_FALLBACK` | off | `1` (or `on`, `true`, `yes`) runs the item page **only** when the api call could not be cleared. The api error is logged, then the page route runs; the row says `via the page's source table (fallback)`. |
+
+```
    ▼  TMDb title and year (the site's search needs a name, not an id)
    ▼  the item page, rendered in the Camoufox browser
 open  {WEB_DL_CATALOGUE_URL}/home, type the title in #search_term, Enter   → /filter?s=…&ds=…
 open  the best result (title words + year), read table.movie_version
    │     host, host_id, link_version, quality, views, and the `/links/gos/<key>` the page writes on hover
-   ▼  the page's own link for the chosen row
+   ▼  the page's own link for the chosen row (page route only)
 open  {WEB_DL_CATALOGUE_URL}/links/gos/<key>
    │     its own Turnstile, solved by the shared challenge handler, then its own redirect
-   ▼  the host page (for example https://voe.sx/…)
-resolveHostUrl(link)  → Voe through voe-dl, the other adapters as before
+   ▼  the host page
 ```
 
-- The id in a Primewire URL is Primewire's own, never TMDb's (their `671` is not TMDb's `671`). The item page is therefore
-  found only through the site's own search box; a URL is never built from a TMDb id.
-- The item page's title and year are checked against the TMDb title before any row is used. A remake with the same name,
-  or an unrelated film, gives `source-title-mismatch` and **no rows**: `The source page is not the film that was asked for:
-  the item page says "… (1955)" (the page's year is 1955 and the film's is 2003); it was not used for …`.
-- The parsed table is cached for one week (`WEB_DL_SOURCE_TTL_MS`), keyed by TMDb id and season/episode. Only a real table
-  is cached: a mismatch, an empty page and an error are asked again.
-- If the item page carries no source table at all, the JSON endpoint is used as a hidden fallback. The row names the route
-  that ran: `21 server(s): … · via the page's source table` or `… · via api fallback`.
-- The row's pre-fix format remains for the older fallback: `GET {WEB_DL_SOURCE_URL}/s?imdb=…&type=movie` → `servers[]`,
-  `GET {WEB_DL_SOURCE_URL}/l?key=<key>` → `{ link, host_id, host }`. The link call is used only when the gos page never
-  leaves, and it sends `&token=` exactly as the site does when the source gave one.
-
-- Movie: `GET /s?imdb=tt0110357&type=movie` or `GET /s?tmdb=8587&type=movie`.
-- TV: `GET /s?tmdb=32726&season=1&episode=1&type=tv`.
-- Link: `GET /l?key=<key>` returns `{ link, host_id, host }`; `link` is the real host page (`https://voe.sx/e/…`).
-- Base URL: `WEB_DL_SOURCE_URL`, default `https://primesrc.me/api/v1`. Nothing else is hardcoded.
+- On the page route the id in a Primewire URL is Primewire's own, never TMDb's (their `671` is not TMDb's `671`). The
+  item page is therefore found only through the site's own search box; a URL is never built from a TMDb id.
+- On the page route the item page's title and year are checked against the TMDb title before any row is used. A remake with
+  the same name, or an unrelated film, gives `source-title-mismatch` and **no rows**: `The source page is not the film that
+  was asked for: the item page says "… (1955)" (the page's year is 1955 and the film's is 2003); it was not used for …`.
+- On the page route a page that carries no source table at all falls back to the api, and the row says `via the primesrc
+  api`.
+- `WEB_DL_SOURCE_ROUTE=page` is the only case where a gos link is followed. The default api route never opens
+  `{WEB_DL_CATALOGUE_URL}`: the link comes from `/l?key=…`.
 - The API sits behind Cloudflare: a plain request gets `403`, `cf-mitigated: challenge` and `<title>Just a moment...</title>`.
   Every request therefore tries three strategies in order, and the first JSON answer wins:
   1. **same context** — the browser that passed the challenge loads the origin root and fetches the URL in that page
@@ -775,10 +821,8 @@ resolveHostUrl(link)  → Voe through voe-dl, the other adapters as before
   never parsed as JSON and never returned as an empty server list.
 - The clearance is cached per origin for the process. Once strategy 2 worked, later requests on that origin skip the
   browser entirely (`cached-clearance`).
-- The two JSON endpoints above exist only for the fallback and for the older `lookup` call; the normal route reads the
-  rendered page. A challenge page is still never parsed as JSON and never returned as an empty server list.
-- Server names map to adapters in `hosts/index.ts` (`Voe` → voe, `Filemoon` → vidhide, `Dood` → dood). A name with no
-  adapter (`Streamplay`, `Luluvdoo`) is listed as unsupported and skipped; the other servers stay usable.
+- A challenge page is never parsed as JSON and never returned as an empty server list, on either route.
+- A name with no adapter is dropped from the api answer and named in `skipped`; the other servers stay usable.
 - `host` picks one server and resolves it right away. Without `host`, the action only lists the servers so the UI can show
   the choices first.
 
@@ -884,9 +928,11 @@ All settings are environment variables. No secrets are committed.
 | `CAMOUFOX_PYTHON` | `python3` | Interpreter that has the `camoufox` package. |
 | `CAMOUFOX_SCRIPT` | `scripts/camoufox/capture.py` | Path to the sidecar script. |
 | `WEB_DL_ENGINE` | `on` | `off` disables host downloads even when Camoufox is installed. |
-| `WEB_DL_SOURCE_URL` | `https://primesrc.me/api/v1` | Source API base, used only by the hidden fallback of a `from-id` lookup. |
-| `WEB_DL_CATALOGUE_URL` | `https://primewire.channel` | The site whose rendered item page is the normal source route. The search box is found at `<this>/home`. |
-| `WEB_DL_CATALOGUE_MS` | `120000` | Budget for one catalogue read: the site's search, the item page, and the hover that fills every row's gos link. |
+| `WEB_DL_SOURCE_URL` | `https://primesrc.me/api/v1` | Source API base. The default route's list call (`/s`) and link call (`/l`) are built from it. |
+| `WEB_DL_SOURCE_ROUTE` | `api` | `page` uses the rendered item page instead of the api, for every `from-id` lookup, and follows the row's `/links/gos/<key>` link instead of calling `/l`. |
+| `WEB_DL_SOURCE_PAGE_FALLBACK` | off | `1` (or `on`, `true`, `yes`) runs the item page only when the api call could not be cleared. The row says `via the page's source table (fallback)`. |
+| `WEB_DL_CATALOGUE_URL` | `https://primewire.channel` | The site whose rendered item page is the page route and its fallback. The search box is found at `<this>/home`. Unused by the default api route. |
+| `WEB_DL_CATALOGUE_MS` | `120000` | Budget for one catalogue read (page route only): the site's search, the item page, and the hover that fills every row's gos link. |
 | `WEB_DL_SOURCE_TTL_MS` | `604800000` | How long a resolved server list is kept (7 days). A failure, a challenge page and an empty list are never kept. |
 | `WEB_DL_SOURCE_CHALLENGE_MS` | `25000` | Click budget for one whole source link call (`/l`), all browser attempts and all three strategies together, clamped to 5–90 s. A page with a tick box is clicked only inside this budget. When the challenge does not clear, the call fails with `challenge: unsolved after N s` and the first such result stops every later row of that host in the run. |
 | `WEB_DL_SOURCE_SELF_CHALLENGE_MS` | `90000` | Wait for a source page that only shows a spinner and has nothing to click, clamped to 5–90 s. The full clamp is the default: Cloudflare's own interstitial often takes 20–40 s. See [Two Cloudflare pages](#two-cloudflare-pages-a-tick-box-and-a-spinner-that-clears-itself-2026-12-12). |

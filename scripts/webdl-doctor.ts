@@ -135,6 +135,9 @@ async function main(): Promise<void> {
   };
   console.log(`env WEB_DL_ENGINE: ${engine}`);
   show("WEB_DL_SOURCE_URL", process.env.WEB_DL_SOURCE_URL || "https://primesrc.me/api/v1 (default)");
+  // The api is the route; the item page runs only when it is asked for, or as the switch-guarded fallback.
+  console.log(`env WEB_DL_SOURCE_ROUTE: ${process.env.WEB_DL_SOURCE_ROUTE || "api (default)"}`);
+  console.log(`env WEB_DL_SOURCE_PAGE_FALLBACK: ${process.env.WEB_DL_SOURCE_PAGE_FALLBACK || "off (default)"}`);
   console.log(`env WEB_DL_CONNECTIONS: ${process.env.WEB_DL_CONNECTIONS ?? "not set"} (used: ${resolveConnections()})`);
   console.log(`env WEB_DL_HEADLESS: ${process.env.WEB_DL_HEADLESS ?? "true (default)"}`);
   const proxies = Object.keys(process.env).filter((k) => k === "WEB_DL_PROXY" || /^WEB_DL_PROXY_/.test(k));

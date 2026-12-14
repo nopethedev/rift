@@ -1,9 +1,9 @@
 /**
  * Ordered strategies for one source API request, and the per-process session that makes the second call cheap.
  *
- *   0. saved clearance  the `cf_clearance` pair the admin pasted in Settings (or WEB_DL_CLEARANCE) is restored in the
- *                       browser context, with the user agent it was solved with. That is the cheapest way past
- *                       "Just a moment..." and it needs no proxy. A 401/403 answer deletes the pair and falls through.
+ *   0. saved clearance  the `cf_clearance` pair the admin pasted in Settings (or WEB_DL_CLEARANCE) is only seeded into
+ *                       the browser context, with the user agent it was solved with: it is never the route by itself.
+ *                       A 401/403 answer deletes the pair, and the browser runs once more without it.
  *   1. same-context     the browser that passed the challenge stays open; load the origin root, then fetch the URL in
  *                       that page with `credentials: "include"`, a referrer and `mode: "same-origin"`.
  *   2. clearance-http   export the cookies (cf_clearance, __cf_bm, …) and the browser user agent, then ask from Node as
@@ -114,8 +114,43 @@ const sessions = new Map<string, Session>();
 export const forgetSourceSessions = (): void => void sessions.clear();
 export const sourceSession = (origin: string): Session | undefined => sessions.get(origin);
 
+/**
+ * Is this answer no answer at all? A challenge page, a socket failure, or an empty body: all three mean the call has to
+ * try again, and none of them is a JSON answer. A cleared challenge that leaves an empty page lands here too, and the
+ * failure then says `cleared, page empty` instead of blaming the challenge.
+ */
 const challenged = (hit: { status: number; body: string } | undefined): boolean =>
-  !hit || isChallengeBody(hit.body, hit.status) || (hit.status === 0 && !hit.body.trim());
+  !hit || isChallengeBody(hit.body, hit.status) || !hit.body.trim();
+
+/**
+ * Did a capture in this call really pass the challenge?
+ *
+ * This is evidence, not a verdict: a page can clear and then render nothing. It only decides which sentence a failure
+ * gets — a cleared page that carried nothing is named `cleared, page empty`, never `unsolved` and never a solver failure.
+ * The verdict `solved` itself needs a real answer: JSON from the endpoint, or real content on the page.
+ */
+export function clearedIn(
+  caps: Array<CaptureResult | null | undefined>,
+): NonNullable<CaptureResult["challengeInfo"]> | null {
+  for (const cap of caps) {
+    const info = cap?.challengeInfo;
+    if (info && info.state === "solved") return info;
+  }
+  return null;
+}
+
+/** The one sentence for a challenge that cleared and left an empty page: the page's own facts, and no blame on the solver. */
+export function clearedEmptyError(
+  url: string,
+  facts: { status: number; contentType?: string; body: string },
+  info: NonNullable<CaptureResult["challengeInfo"]>,
+): WebdlError {
+  return new WebdlError(
+    `${sourceFailureText({ kind: "cleared-empty", url, ...facts })} · the challenge passed (${info.how} in ${info.seconds} s)`,
+    502,
+    "source-cleared-empty",
+  );
+}
 
 const describe = (hit: { status: number; body: string } | undefined): string => {
   if (!hit) return "no answer";
@@ -350,9 +385,10 @@ export async function fetchJsonFromPage(
         calibrationCleared: cap.calibrationCleared,
       };
     }
-    // Otherwise the in-page fetch (same context, credentials included) is the answer.
+    // Otherwise the in-page fetch (same context, credentials included) is the answer — and only a real JSON body is an
+    // answer. An empty or HTML body after a cleared challenge is a page with nothing on it, not a solved call.
     const hit = cap.json[0];
-    if (hit && hit.status >= 200 && hit.status < 300 && !isChallengeBody(hit.body, hit.status)) {
+    if (hit && hit.status >= 200 && hit.status < 300 && !isChallengeBody(hit.body, hit.status) && /^[[{]/.test(hit.body.trim())) {
       return {
         status: hit.status,
         body: hit.body,
@@ -389,7 +425,9 @@ export async function fetchJsonFromPage(
     return answer;
   };
 
+  const caps: CaptureResult[] = [];
   let cap = await run(preset);
+  caps.push(cap);
   let used = !!preset;
   let answer = read(cap, used);
   if (answer) return await accept(answer, cap);
@@ -401,6 +439,7 @@ export async function fetchJsonFromPage(
       await dropClearance(deps, status, url);
       used = false;
       cap = await run(null);
+      caps.push(cap);
       answer = read(cap, used);
       if (answer) return await accept(answer, cap);
     }
@@ -410,6 +449,7 @@ export async function fetchJsonFromPage(
   const sessionCookies = cap.cookies.trim();
   if (sessionCookies && budgetMs - (Date.now() - started) > 3_000) {
     cap = await run(null, { cookies: sessionCookies, userAgent: cap.userAgent });
+    caps.push(cap);
     answer = read(cap, used);
     if (answer) return await accept(answer, cap);
   }
@@ -448,6 +488,15 @@ export async function fetchJsonFromPage(
   const facts = hit
     ? { status: hit.status, contentType: hit.contentType ?? undefined, body: hit.body }
     : { status: cap.bodyText ? 200 : 0, contentType: "text/html", body: cap.bodyText ?? "" };
+  // The challenge really cleared and the endpoint still had nothing to give. That is a cleared page with no answer, not a
+  // solver failure: the row says so, and names what the page really was (status, content type, first bytes).
+  const cleared = clearedIn(caps);
+  if (cleared) {
+    console.log(
+      `[webdl] source: cleared, page empty at ${maskSourceUrl(url)}: the challenge passed (${cleared.how} in ${cleared.seconds} s) and the page carried no answer`,
+    );
+    throw clearedEmptyError(url, facts, cleared);
+  }
   throw new WebdlError(
     `challenge: unsolved after ${seconds} s — ` +
       sourceFailureText({ kind: "challenge", url, ...facts, cause: `${kindNote ?? click}${tried}${withPair}`, hint }) +
@@ -563,6 +612,16 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   }
   if (!three) {
     const dir = await d.persist({ url, status: hit1?.status ?? 0, body: hit1?.body ?? "", log: log.filter((line) => !!line) });
+    // The challenge cleared and the call still answered nothing: a cleared, empty page, never a solver failure.
+    const cleared = clearedIn([one]);
+    if (cleared) {
+      console.log(`[webdl] source: cleared, page empty at ${maskSourceUrl(url)}: the challenge passed and the call had no answer`);
+      throw clearedEmptyError(
+        url,
+        { status: hit1?.status ?? (one.bodyText ? 200 : 0), contentType: hit1?.contentType ?? "text/html", body: hit1?.body ?? one.bodyText ?? "" },
+        cleared,
+      );
+    }
     throw new WebdlError(
       `challenge: unsolved after ${tookSeconds()} s: the source blocked the request on ${maskSourceUrl(url)}: every strategy got a Cloudflare challenge instead of JSON ` +
         `(strategy 1: ${reason1}; strategy 2: ${reason2}; strategy 3: skipped, the challenge budget ran out). ` +
@@ -590,6 +649,16 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
     body: last?.body ?? "",
     log: log.filter((line) => !!line),
   });
+  // The challenge cleared and the call still answered nothing: a cleared, empty page, never a solver failure.
+  const cleared = clearedIn([one, three]);
+  if (cleared) {
+    console.log(`[webdl] source: cleared, page empty at ${maskSourceUrl(url)}: the challenge passed and the call had no answer`);
+    throw clearedEmptyError(
+      url,
+      { status: last?.status ?? (three.bodyText ? 200 : 0), contentType: last?.contentType ?? "text/html", body: last?.body ?? three.bodyText ?? "" },
+      cleared,
+    );
+  }
   const reason = [`strategy 1: ${reason1}`, `strategy 2: ${reason2}`, `strategy 3: ${reason3}`].join("; ");
   throw new WebdlError(
     `challenge: unsolved after ${tookSeconds()} s: the source blocked the request on ${maskSourceUrl(url)}: every strategy got a Cloudflare challenge instead of JSON (${reason}). ` +

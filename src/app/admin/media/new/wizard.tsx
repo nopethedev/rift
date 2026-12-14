@@ -568,7 +568,7 @@ function IdStep({ title, onBack }: { title: Hit; onBack: () => void }) {
   const [season, setSeason] = useState(1);
   const [episode, setEpisode] = useState(1);
   const [servers, setServers] = useState<SourceServerRow[] | null>(null);
-  // Which route really listed these servers: the item page's own table, or the hidden api fallback.
+  // Which route really listed these servers: the default primesrc api, or the item page's own table.
   const [sourceRoute, setSourceRoute] = useState<string | null>(null);
   const [busy, setBusy] = useState("");
   const [err, setErr] = useState("");
@@ -612,7 +612,7 @@ function IdStep({ title, onBack }: { title: Hit; onBack: () => void }) {
       const found = await post(payload(row.name));
       const resolution = found.resolution;
       if (!resolution) throw new Error(found.error ?? "The source returned no stream for that server.");
-      await post({ action: "start", resolutionId: resolution.resolutionId, name, tmdbId: title.tmdbId, mediaType: type, ...(isTv ? { season } : {}) });
+      await post({ action: "start", resolutionId: resolution.resolutionId, name, tmdbId: title.tmdbId, mediaType: type, ...(isTv ? { season, episode } : {}) });
       setStarted(true);
     } catch (e) { setErr((e as Error).message); }
     setBusy("");

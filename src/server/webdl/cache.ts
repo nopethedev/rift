@@ -194,7 +194,9 @@ export async function cachedLookup<T>(o: CachedLookup<T>): Promise<T> {
 /** Keys: one stable string per request, so the same question never goes out twice. */
 export const keys = {
   source: (q: { type: "movie" | "tv"; imdbId?: string; tmdbId?: number; season?: number; episode?: number }, base: string): string => {
-    const id = q.imdbId ? `imdb:${q.imdbId}` : `tmdb:${q.tmdbId ?? ""}`;
+    // The id the request really asks by: a movie by its IMDb id when it has one, an episode by its TMDb show id. Both
+    // carry the season and the episode, so episode 2 never reads episode 1's list and the same episode never asks twice.
+    const id = q.type === "tv" && q.tmdbId ? `tmdb:${q.tmdbId}` : q.imdbId ? `imdb:${q.imdbId}` : `tmdb:${q.tmdbId ?? ""}`;
     const ep = q.type === "tv" ? `:s${q.season ?? ""}:e${q.episode ?? ""}` : "";
     return `source:${base}:${q.type}:${id}${ep}`;
   },

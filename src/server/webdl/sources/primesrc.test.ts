@@ -13,6 +13,7 @@ describe("PrimeSrc provider", () => {
   const previous = process.env.WEB_DL_SOURCE_URL;
   beforeEach(() => {
     process.env.WEB_DL_SOURCE_URL = SOURCE_BASE;
+    delete process.env.WEB_DL_SOURCE_ROUTE;
   });
   afterEach(() => {
     if (previous === undefined) delete process.env.WEB_DL_SOURCE_URL;
@@ -44,10 +45,25 @@ describe("PrimeSrc provider", () => {
     expect(link).toEqual({ link: "https://filemoon.sx/e/wkbmw1", host: "filemoon.sx", hostId: 51 });
   });
 
+  it("asks an episode by TMDb show id, season and episode, then resolves its key", async () => {
+    // Season 2, episode 3 of a real multi-season show: the season and episode from the request travel with the id.
+    const season2 = { type: "tv" as const, tmdbId: 1399, season: 2, episode: 3 };
+    const url = `${SOURCE_BASE}/s?tmdb=1399&type=tv&season=2&episode=3`;
+    const fetchJson = fakeJsonFetch({ [url]: ok(TV_SEARCH), [tvLinkUrl]: ok(TV_LINK) });
+    const servers = await primesrcProvider.lookup(season2, { fetchJson });
+    expect(servers.map((s) => s.name)).toEqual(["Filemoon", "Streamplay", "Voe"]);
+    const link = await primesrcProvider.link("wKBWM", { fetchJson });
+    expect(link.link).toBe("https://filemoon.sx/e/wkbmw1");
+  });
+
   it("builds the documented URLs, and only from what it was given", () => {
     expect(primesrcSearchUrl({ type: "movie", imdbId: "tt0110357" })).toBe(movieSearchUrl);
     expect(primesrcSearchUrl({ type: "tv", tmdbId: 32726, season: 1, episode: 1 })).toBe(tvSearchUrl);
     expect(primesrcSearchUrl({ type: "movie", tmdbId: 8587 })).toBe(`${SOURCE_BASE}/s?tmdb=8587&type=movie`);
+    // An episode is asked by the TMDb show id even when an IMDb id came along: that is the documented shape.
+    expect(primesrcSearchUrl({ type: "tv", imdbId: "tt0944947", tmdbId: 1399, season: 2, episode: 3 })).toBe(
+      `${SOURCE_BASE}/s?tmdb=1399&type=tv&season=2&episode=3`,
+    );
     expect(primesrcLinkUrl("_ot5l")).toBe(movieLinkUrl);
     expect(() => primesrcSearchUrl({ type: "movie" })).toThrow(/TMDb or IMDb id/);
   });
