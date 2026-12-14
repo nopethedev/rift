@@ -265,4 +265,24 @@ from Rift's own clicks. The whole picture, the environment variables, what was r
 
 ## Credits
 
-The people and projects this work builds on are listed in [CREDITS.md](CREDITS.md).
+Rift is built on other people's work. One line per project; the licence texts and the vendored copy are in
+[CREDITS.md](CREDITS.md).
+
+- [voE-dl](https://github.com/p4ul17/voe-dl) by p4ul17 (GPL-3.0): the VoE extractor that resolves and fetches a VoE link.
+- [EzSolver](https://github.com/ismoiloffS/EzSolver) by ismoiloff (MIT): the Cloudflare Turnstile solver, vendored at `scripts/ezsolver/` from commit `5eefb00`.
+- [Camoufox](https://camoufox.com/python) by daijro (MPL-2.0): the patched Firefox that opens the host pages.
+- [nodriver](https://github.com/UltrafunkAmsterdam/nodriver) by UltrafunkAmsterdam (AGPL-3.0): the Chrome driver EzSolver uses for a token.
+- [Next.js](https://github.com/vercel/next.js) by Vercel (MIT): the app, its routes and its API.
+- [React](https://github.com/react/react) (MIT): the interface.
+- [Prisma](https://github.com/prisma/orm) by Prisma (Apache-2.0): the database client, schema and migrations.
+- [Tailwind CSS](https://github.com/tailwindlabs/tailwindcss) by Tailwind Labs (MIT): the styles.
+- [WebTorrent](https://github.com/webtorrent/webtorrent) by WebTorrent (MIT): torrent downloads and the on-demand stream.
+- [Mediabunny](https://github.com/Vanilagy/mediabunny) by Vanilagy (MPL-2.0): in-browser remux and Dolby audio conversion.
+- [hls.js](https://github.com/video-dev/hls.js) by video-dev (Apache-2.0): HLS playback in the browser.
+- [FFmpeg](https://ffmpeg.org) (LGPL-2.1-or-later): transcoding, HLS packaging and audio conversion, through [fluent-ffmpeg](https://github.com/fluent-ffmpeg/node-fluent-ffmpeg) (MIT).
+- [torrent-search-api](https://github.com/JimmyLaurent/torrent-search-api) (MIT): the indexer search.
+- [TMDB](https://www.themoviedb.org) API: metadata and artwork. This product uses the TMDB API but is not endorsed or certified by TMDB.
+- [OpenSubtitles.com](https://www.opensubtitles.com) REST API: subtitle search and download.
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) (Unlicense): the on-demand music engine.
+- [Lavalink](https://github.com/lavalink-devs/Lavalink) (MIT), with [youtube-source](https://github.com/lavalink-devs/youtube-source) (MIT), [LavaSrc](https://github.com/topi314/LavaSrc) and [LavaLyrics](https://github.com/topi314/LavaLyrics) (Apache-2.0): the other music engine, its YouTube source and lyrics.
+- [Transformers.js](https://github.com/huggingface/transformers.js) by Hugging Face (Apache-2.0), running OpenAI's Whisper models (MIT): subtitles written on the worker.

@@ -1,43 +1,42 @@
 # Credits
 
 Rift is built on other people's work. Some of it ships inside Rift, so it gets
-named here.
+named here. Each line says what Rift uses the project for, who wrote it, and its
+licence. The same list is in the `## Credits` section of [README.md](README.md).
 
-## voe-dl
+| Project | Author / org | Licence | What Rift uses it for |
+| --- | --- | --- | --- |
+| [voE-dl](https://github.com/p4ul17/voe-dl) | p4ul17 | GPL-3.0 | The VoE extractor: the video-host image builds it from a pinned commit and Rift runs `python -m voe_dl` to resolve a VoE link and fetch the file. |
+| [EzSolver](https://github.com/ismoiloffS/EzSolver) | ismoiloff | MIT | The Cloudflare Turnstile solver: a real Chrome over `nodriver` answers a token for a sitekey. Vendored at `scripts/ezsolver/` from commit `5eefb00`, with its licence in `scripts/ezsolver/LICENSE`; see `scripts/ezsolver/VENDORED.md`. |
+| [Camoufox](https://camoufox.com/python) | daijro | MPL-2.0 | The patched Firefox that opens the video-host and source pages (fingerprint, humanized pointer, frames). |
+| [nodriver](https://github.com/UltrafunkAmsterdam/nodriver) | UltrafunkAmsterdam | AGPL-3.0 | The Chrome driver EzSolver drives to get a token. Pinned in `docker/webdl/base.Dockerfile`. |
+| [Next.js](https://github.com/vercel/next.js) | Vercel | MIT | The app: pages, routes and the API. |
+| [React](https://github.com/react/react) | Meta and the React contributors | MIT | The interface. |
+| [Prisma](https://github.com/prisma/orm) | Prisma | Apache-2.0 | The database client, the schema and the migrations (SQLite, PostgreSQL, MySQL/MariaDB). |
+| [Tailwind CSS](https://github.com/tailwindlabs/tailwindcss) | Tailwind Labs | MIT | The styles. |
+| [WebTorrent](https://github.com/webtorrent/webtorrent) | WebTorrent | MIT | Torrent downloads and the on-demand stream that plays from a partial file. |
+| [Mediabunny](https://github.com/Vanilagy/mediabunny) | Vanilagy | MPL-2.0 | In-browser remux and the Dolby Digital / Digital Plus audio conversion to AAC or Opus. |
+| [hls.js](https://github.com/video-dev/hls.js) | video-dev | Apache-2.0 | HLS playback in the browser for the FFmpeg worker's output. |
+| [FFmpeg](https://ffmpeg.org) | FFmpeg team | LGPL-2.1-or-later | Transcoding, HLS packaging and audio conversion, driven through [fluent-ffmpeg](https://github.com/fluent-ffmpeg/node-fluent-ffmpeg) (MIT) by its author, the fluent-ffmpeg contributors. |
+| [torrent-search-api](https://github.com/JimmyLaurent/torrent-search-api) | JimmyLaurent | MIT | The indexer search behind Search & torrent. |
+| [TMDB](https://www.themoviedb.org) API | TMDB | Service terms, no open-source licence | Film and TV metadata, posters and trailers. This product uses the TMDB API but is not endorsed or certified by TMDB. |
+| [OpenSubtitles.com](https://www.opensubtitles.com) REST API | OpenSubtitles | Service terms, no open-source licence | Subtitle search and download. |
+| [yt-dlp](https://github.com/yt-dlp/yt-dlp) | yt-dlp | Unlicense | The on-demand music engine (and its search). |
+| [Lavalink](https://github.com/lavalink-devs/Lavalink) | lavalink-devs | MIT | The other music engine, as a node Rift talks to. |
+| [youtube-source](https://github.com/lavalink-devs/youtube-source) | lavalink-devs | MIT | The YouTube source plugin Rift writes into the bundled Lavalink's config. |
+| [LavaSrc](https://github.com/topi314/LavaSrc) | topi314 | Apache-2.0 | The lyrics-capable source plugin for the bundled Lavalink (account-free sources only). |
+| [LavaLyrics](https://github.com/topi314/LavaLyrics) | topi314 | Apache-2.0 | Time-synced lyrics in the music player. |
+| [Transformers.js](https://github.com/huggingface/transformers.js) | Hugging Face | Apache-2.0 | Runs Whisper on the worker's CPU, through ONNX Runtime. |
+| [Whisper](https://github.com/openai/whisper) models | OpenAI | MIT | The speech model that writes subtitles when a title has none. |
 
-**[voe-dl](https://github.com/p4ul17/voe-dl)** by [p4ul17](https://github.com/p4ul17) and its
-contributors, licensed **GPL-3.0**.
+## Licence notes for redistribution
 
-This is the downloader behind Rift's **Voe** (voe.sx) support. The video-host
-image (`docker/webdl/`) builds voe-dl from a pinned commit, and Rift drives it to
-resolve the page and fetch the file. Without this project, Voe links would not
-work at all.
+- **voe-dl is GPL-3.0.** If you redistribute the video-host image, the GPL-3.0
+  notice that comes with voe-dl goes with it.
+- **EzSolver is MIT.** Its licence ships in `scripts/ezsolver/LICENSE` and goes
+  with any copy of Rift.
+- **nodriver is AGPL-3.0** and runs as part of the EzSolver service in the
+  video-host image. Its source is public at the link above.
 
-Thank you to p4ul17 and everyone who keeps voe-dl working as the site changes.
-
-If you redistribute the video-host image, the GPL-3.0 licence notice that comes
-with voe-dl goes with it.
-
-## EzSolver
-
-**[EzSolver](https://github.com/ismoiloffS/EzSolver)** by
-[ismoiloff](https://github.com/ismoiloffS) and its contributors, licensed **MIT**.
-
-This is the Cloudflare Turnstile solver behind Rift's video-host downloader. It
-drives a real Google Chrome through `nodriver` and answers a token for a sitekey,
-so Rift no longer clicks the tick box itself, and no paid solving API and no
-NopeCHA key are used for Turnstile.
-
-The copy ships inside `scripts/ezsolver/` at commit `5eefb00`, with its MIT
-licence kept intact in `scripts/ezsolver/LICENSE`. The files Rift added next to
-it (`rift_solver.py`, `supervise.py`, `test_solver.py`) are Rift's own. See
-`scripts/ezsolver/VENDORED.md` for what is upstream and the one local patch.
-
-If you redistribute Rift, the MIT notice from EzSolver goes with it.
-
-## Others
-
-Rift also uses these projects, and thanks their authors: Next.js, Prisma,
-Tailwind CSS, Camoufox, Playwright, FFmpeg, yt-dlp, Lavalink, LavaLyrics,
-LavaSrc, youtube-source, Whisper (through transformers.js), WebTorrent,
-OpenSubtitles and TMDB.
+Thank you to every author above, and to the contributors who keep these projects
+working as the sites and formats they handle change.
