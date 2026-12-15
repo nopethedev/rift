@@ -80,6 +80,20 @@ def mask_url(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, "&".join(pairs), parts.fragment))
 
 
+def same_origin(a: str, b: str) -> bool:
+    """True when both URLs are http(s) on the same scheme and host:port.
+
+    An in-page fetch with `mode: "same-origin"` only works from a page on the target's own origin. A fresh tab is at
+    about:blank, and Firefox rejects a fetch from there with "TypeError: Network error when attempting to fetch
+    resource." (status 0, no content type). Callers open the endpoint in the page first, then check this.
+    """
+    try:
+        pa, pb = urlsplit(str(a or "")), urlsplit(str(b or ""))
+    except Exception:  # noqa: BLE001
+        return False
+    return pa.scheme in ("http", "https") and (pa.scheme, pa.netloc) == (pb.scheme, pb.netloc)
+
+
 # In API mode this is the endpoint the call asks for, masked. Every frame and the waiting card show it, so the owner sees
 # `/api/v1/l?key=***` and not the site root a redirect happened to land on.
 API_ENDPOINT = ""
@@ -3401,6 +3415,9 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
     if not page_alive(page):
         raise PageClosed(page_gone_reason())
     before = page.url
+    # Evidence only: did this page pass its challenge? Defined before the first return, which reads it when the endpoint
+    # answers JSON on the first load with no challenge at all.
+    cleared = False
     response = await page.goto(target, wait_until="domcontentloaded", timeout=45_000)
     landed = page.url
     if landed.rstrip("/") != target.rstrip("/"):
@@ -3468,11 +3485,15 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
     # Not JSON in the document: ask again from inside the cleared page (same cookies and clearance), from the endpoint.
     if page.url.rstrip("/") != before.rstrip("/"):
         log(f"{short}: asking the endpoint from the page at {mask_url(page.url)}")
+    if not same_origin(page.url, target):
+        reason = f"the page is on {mask_url(page.url)}, not the source origin {mask_url(target)}"
+        log(f"{short}: {reason}")
+        return {"url": target, "status": 0, "body": reason, "type": "", "cleared": cleared}
     try:
         results = await page.evaluate(FETCH_SAME_ORIGIN_JS, [[target], page.url])
         item = results[0]
     except Exception as e:  # noqa: BLE001
-        return {"url": target, "status": 0, "body": f"{type(e).__name__}: {e}", "type": ""}
+        return {"url": target, "status": 0, "body": f"{type(e).__name__}: {e}", "type": "", "cleared": cleared}
     # The answer is checked before it is read: a 403 or a 503 means the block is still up, so the same challenge handler
     # runs and the endpoint is asked again. A blocked source never fails at extraction time without one more attempt.
     try:
@@ -3484,14 +3505,19 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
         state, reason, _how, _secs = await solve_challenge(
             page, rng, deadline, int(JOB.get("challengeClickMs") or CHALLENGE_CLICK_MS_DEFAULT)
         )
+        cleared = cleared or state == "solved"
         log(f"{short}: challenge {state} ({reason or 'no click needed'}) after HTTP {answer_status}")
         if not page_alive(page):
             raise PageClosed(page_gone_reason())
+        if not same_origin(page.url, target):
+            reason = f"the page is on {mask_url(page.url)}, not the source origin {mask_url(target)}"
+            log(f"{short}: {reason}")
+            return {"url": target, "status": 0, "body": reason, "type": "", "cleared": cleared}
         try:
             results = await page.evaluate(FETCH_SAME_ORIGIN_JS, [[target], page.url])
             item = results[0]
         except Exception as e:  # noqa: BLE001
-            return {"url": target, "status": 0, "body": f"{type(e).__name__}: {e}", "type": ""}
+            return {"url": target, "status": 0, "body": f"{type(e).__name__}: {e}", "type": "", "cleared": cleared}
     item["strategy"] = "same-context"
     # The document itself says whether the interstitial is gone: that is the clearance evidence the caller reports.
     try:
@@ -3611,10 +3637,29 @@ async def run_api_main(
                         last_results = data
                         state = "solved" if worked else "unsolved"
                     elif name == "same-context":
-                        log(f"strategy 2: in-page fetch from the page at {mask_url(page.url)}")
-                        data = await page.evaluate(FETCH_SAME_ORIGIN_JS, [urls, page.url])
-                        for item in data:
-                            item["strategy"] = "same-context"
+                        # A fresh tab starts at about:blank. A fetch from there is cross-origin, and Firefox refuses it
+                        # with "TypeError: Network error when attempting to fetch resource." (status 0, no content type).
+                        # Open the endpoint first, pass its challenge, and only then fetch from inside that page.
+                        if urls and not same_origin(page.url, urls[0]):
+                            log(f"strategy 2: open the endpoint {API_ENDPOINT} first, then fetch from inside the page")
+                            first = await navigate_endpoint(page, urls[0], rng, api_deadline)
+                            first["strategy"] = "same-context"
+                            data = [first]
+                            rest = urls[1:]
+                            if rest:
+                                if same_origin(page.url, urls[0]):
+                                    more = await page.evaluate(FETCH_SAME_ORIGIN_JS, [rest, page.url])
+                                else:
+                                    where = f"the page is on {mask_url(page.url)}, not the source origin {mask_url(urls[0])}"
+                                    more = [{"url": u, "status": 0, "body": where, "type": ""} for u in rest]
+                                for item in more:
+                                    item["strategy"] = "same-context"
+                                data.extend(more)
+                        else:
+                            log(f"strategy 2: in-page fetch from the page at {mask_url(page.url)}")
+                            data = await page.evaluate(FETCH_SAME_ORIGIN_JS, [urls, page.url])
+                            for item in data:
+                                item["strategy"] = "same-context"
                         worked, reason = judge_api_answer(data)
                         results = data
                         last_results = data
@@ -3680,13 +3725,22 @@ async def run_api_main(
     first = last_results[0] if last_results else {}
     cleared = any(bool(r.get("cleared")) for r in last_results)
     if cleared:
-        body = (first.get("body") or "").lstrip()[:200].replace("\n", " ") or "(empty body)"
-        facts = (
-            f"{mask_url(urls[0]) if urls else 'the endpoint'} \u00b7 HTTP {first.get('status', 0)} \u00b7 "
-            f"{(first.get('type') or 'no content type').split(';')[0]} \u00b7 {body}"
-        )
-        message = f"cleared, page empty: the challenge passed and the endpoint gave no answer \u00b7 {facts}"
-        log(f"api: {message}")
+        if int(first.get("status") or 0) == 0 and not (first.get("type") or "").strip():
+            # The challenge passed, then the browser's own request failed at network level: that is not an empty page.
+            cause = (first.get("body") or "").replace("\n", " ").strip()[:300] or "the browser gave no reason"
+            message = (
+                f"the browser could not reach {mask_url(urls[0]) if urls else 'the endpoint'} \u2014 "
+                f"the request failed before any HTTP answer ({cause})"
+            )
+            log(f"api: {message}")
+        else:
+            body = (first.get("body") or "").lstrip()[:200].replace("\n", " ") or "(empty body)"
+            facts = (
+                f"{mask_url(urls[0]) if urls else 'the endpoint'} \u00b7 HTTP {first.get('status', 0)} \u00b7 "
+                f"{(first.get('type') or 'no content type').split(';')[0]} \u00b7 {body}"
+            )
+            message = f"cleared, page empty: the challenge passed and the endpoint gave no answer \u00b7 {facts}"
+            log(f"api: {message}")
     else:
         message = "the source API never returned JSON from a cleared session" + (
             f": the last attempt failed with {last_failure}" if last_failure else ""

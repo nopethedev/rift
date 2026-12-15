@@ -26,7 +26,7 @@ import { defaultStore, getEntry, keys, putEntry, ttlFor, type CacheStore } from 
 import { WebdlError, isWebdlError, type FrameSink } from "../types";
 import { fetchWithClearance, persistSourceFailure } from "./http";
 import { describeRequestFailure, proxyForSource } from "./errors";
-import { isChallengeBody, sourceFailureText, type JsonResponse, type PageJson } from "./types";
+import { fetchFailureCause, fetchFailureText, isChallengeBody, sourceFailureText, type JsonResponse, type PageJson } from "./types";
 import { CHALLENGE_IP_HINT, aimSentence, challengeKindNote, nopechaLine } from "../types";
 import { maskSourceUrl } from "../mask";
 import { webdlRaw } from "../config";
@@ -120,7 +120,7 @@ export const sourceSession = (origin: string): Session | undefined => sessions.g
  * failure then says `cleared, page empty` instead of blaming the challenge.
  */
 const challenged = (hit: { status: number; body: string } | undefined): boolean =>
-  !hit || isChallengeBody(hit.body, hit.status) || !hit.body.trim();
+  !hit || hit.status === 0 || isChallengeBody(hit.body, hit.status) || !hit.body.trim();
 
 /**
  * Did a capture in this call really pass the challenge?
@@ -145,6 +145,15 @@ export function clearedEmptyError(
   facts: { status: number; contentType?: string; body: string },
   info: NonNullable<CaptureResult["challengeInfo"]>,
 ): WebdlError {
+  // The challenge passed and then the browser's own request failed at network level: that is not an empty page.
+  const cause = fetchFailureCause(facts);
+  if (cause) {
+    return new WebdlError(
+      `${fetchFailureText(url, cause)} · the challenge passed (${info.how} in ${info.seconds} s), then the request failed`,
+      502,
+      "source-fetch-failed",
+    );
+  }
   return new WebdlError(
     `${sourceFailureText({ kind: "cleared-empty", url, ...facts })} · the challenge passed (${info.how} in ${info.seconds} s)`,
     502,
@@ -154,6 +163,10 @@ export function clearedEmptyError(
 
 const describe = (hit: { status: number; body: string } | undefined): string => {
   if (!hit) return "no answer";
+  if (hit.status === 0) {
+    const cause = (hit.body ?? "").replace(/\s+/g, " ").trim() || "no reason was given";
+    return `no HTTP answer (${cause})`;
+  }
   const body = hit.body.trim();
   if (!body) return `HTTP ${hit.status}, empty body`;
   if (isChallengeBody(body, hit.status)) return `HTTP ${hit.status}, Cloudflare challenge page`;
@@ -353,7 +366,10 @@ export async function fetchJsonFromPage(
     capture({
       url,
       origin,
-      strategies: ["same-context", "navigate"],
+      // The navigate path opens the endpoint, passes its challenge, reads JSON from the document and falls back to an
+      // in-page fetch from the page it opened. One strategy covers both; asking for `same-context` as well would run
+      // the challenge twice in the same browser.
+      strategies: ["navigate"],
       timeoutMs: left(),
       challengeClickMs: sourceChallengeBudgetMs(),
       onChallenge: deps.onChallenge,
@@ -488,9 +504,17 @@ export async function fetchJsonFromPage(
   const facts = hit
     ? { status: hit.status, contentType: hit.contentType ?? undefined, body: hit.body }
     : { status: cap.bodyText ? 200 : 0, contentType: "text/html", body: cap.bodyText ?? "" };
+  // A failed in-page request (status 0, no content type) is neither an HTTP reply nor a blank page: name the URL and
+  // the browser's own cause in plain words.
+  const cleared = clearedIn(caps);
+  const fetchCause = fetchFailureCause(facts);
+  if (fetchCause) {
+    const sentence = `${fetchFailureText(url, fetchCause)}${cleared ? ` · the challenge passed (${cleared.how} in ${cleared.seconds} s), then the request failed` : ""}${savedLine}`;
+    console.log(`[webdl] source: ${sentence}`);
+    throw new WebdlError(sentence, 502, "source-fetch-failed");
+  }
   // The challenge really cleared and the endpoint still had nothing to give. That is a cleared page with no answer, not a
   // solver failure: the row says so, and names what the page really was (status, content type, first bytes).
-  const cleared = clearedIn(caps);
   if (cleared) {
     console.log(
       `[webdl] source: cleared, page empty at ${maskSourceUrl(url)}: the challenge passed (${cleared.how} in ${cleared.seconds} s) and the page carried no answer`,
@@ -622,6 +646,12 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
         cleared,
       );
     }
+    const firstCause = hit1 ? fetchFailureCause({ status: hit1.status, contentType: hit1.contentType ?? undefined, body: hit1.body }) : null;
+    if (firstCause) {
+      const sentence = fetchFailureText(url, firstCause);
+      console.log(`[webdl] source: ${sentence}`);
+      throw new WebdlError(sentence, 502, "source-fetch-failed");
+    }
     throw new WebdlError(
       `challenge: unsolved after ${tookSeconds()} s: the source blocked the request on ${maskSourceUrl(url)}: every strategy got a Cloudflare challenge instead of JSON ` +
         `(strategy 1: ${reason1}; strategy 2: ${reason2}; strategy 3: skipped, the challenge budget ran out). ` +
@@ -658,6 +688,12 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
       { status: last?.status ?? (three.bodyText ? 200 : 0), contentType: last?.contentType ?? "text/html", body: last?.body ?? three.bodyText ?? "" },
       cleared,
     );
+  }
+  const lastCause = last ? fetchFailureCause({ status: last.status, contentType: last.contentType ?? undefined, body: last.body }) : null;
+  if (lastCause) {
+    const sentence = fetchFailureText(url, lastCause);
+    console.log(`[webdl] source: ${sentence}`);
+    throw new WebdlError(sentence, 502, "source-fetch-failed");
   }
   const reason = [`strategy 1: ${reason1}`, `strategy 2: ${reason2}`, `strategy 3: ${reason3}`].join("; ");
   throw new WebdlError(

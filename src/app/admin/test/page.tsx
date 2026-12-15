@@ -25,6 +25,18 @@ const ROW_TONE = { resolved: "green", failed: "red", running: "accent", pending:
 /** The steps that open a browser: the source (only when the source is challenged), step 2 per row, step 3 the winner's. */
 const BROWSER_STEPS = new Set(["source", "adapter", "capture"]);
 
+/**
+ * A request to Rift's own admin API that never got an answer names the URL the page tried and the browser's own cause,
+ * instead of only "Network error when attempting to fetch resource".
+ */
+function reachError(url: string, e: unknown): string {
+  const cause = e instanceof Error ? e.message : String(e);
+  if (e instanceof TypeError || (e as { network?: unknown } | null)?.network) {
+    return `Could not reach the Rift server at ${url} — ${cause}. Check the page connection and that Rift is running.`;
+  }
+  return cause;
+}
+
 export default function TestModePage() {
   const [id, setId] = useState("tt0241527");
   const [type, setType] = useState<"movie" | "tv">("movie");
@@ -77,7 +89,7 @@ export default function TestModePage() {
         setFrame(last);
       }
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(reachError("/api/admin/webdl-test", e));
     }
   }, []);
 
@@ -126,7 +138,7 @@ export default function TestModePage() {
       if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
       if (j.selfCheck) setSelfCheck(j.selfCheck);
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(reachError("/api/admin/webdl-test/selfcheck", e));
     }
     setScBusy(false);
   };
@@ -139,7 +151,7 @@ export default function TestModePage() {
       if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
       if (j.selfCheck) setSelfCheck(j.selfCheck);
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(reachError("/api/admin/webdl-test/selfcheck", e));
     }
   };
 
@@ -195,7 +207,7 @@ export default function TestModePage() {
       setCalib(j);
       setPick(null);
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(reachError("/api/admin/webdl-test/calibrate", e));
     }
     setSending(false);
   };
@@ -217,7 +229,7 @@ export default function TestModePage() {
       if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
       setCalib(j);
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(reachError("/api/admin/webdl-test/calibrate", e));
     }
   };
 
@@ -227,7 +239,7 @@ export default function TestModePage() {
       setCalib((await r.json()) as Calibration);
       await loadSaved();
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(reachError("/api/admin/webdl-test/calibrate", e));
     }
   };
 
@@ -237,7 +249,7 @@ export default function TestModePage() {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       await loadSaved();
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(reachError(`/api/admin/calibrations?id=${encodeURIComponent(id)}`, e));
     }
   };
 
@@ -250,7 +262,7 @@ export default function TestModePage() {
       await api("/api/admin/webdl-test", { method: "POST", body: { id: id.trim(), type, season: type === "tv" ? season : undefined, episode: type === "tv" ? episode : undefined, pageUrl: pageUrl.trim() || undefined } });
       await load();
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(reachError("/api/admin/webdl-test", e));
     }
     setBusy(false);
   };
@@ -261,7 +273,7 @@ export default function TestModePage() {
       await api("/api/admin/webdl-test", { method: "DELETE" });
       await load();
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(reachError("/api/admin/webdl-test", e));
     }
   };
 

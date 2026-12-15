@@ -81,6 +81,21 @@ describe("PrimeSrc provider", () => {
     expect(error.code).toBe("source-challenge");
   });
 
+  it("says which URL failed and the browser's cause when the request gets no HTTP answer", async () => {
+    const fetchJson = fakeJsonFetch({
+      [movieSearchUrl]: { status: 0, body: "TypeError: Network error when attempting to fetch resource." },
+    });
+    const error = (await primesrcProvider.lookup({ type: "movie", imdbId: "tt0110357" }, { fetchJson }).catch((e: unknown) => e)) as Error & {
+      code?: string;
+    };
+    expect(error.code).toBe("source-bad-json");
+    expect(error.message).toContain("could not reach the source endpoint");
+    expect(error.message).toContain(movieSearchUrl);
+    expect(error.message).toContain("Network error when attempting to fetch resource.");
+    expect(error.message).not.toContain("HTTP 0");
+    expect(error.message).not.toContain("no content type");
+  });
+
   it("reports a non-JSON answer that is not a challenge", async () => {
     const fetchJson = fakeJsonFetch({ [movieSearchUrl]: { status: 500, body: "upstream exploded" } });
     const error = (await primesrcProvider.lookup({ type: "movie", imdbId: "tt0110357" }, { fetchJson }).catch((e: unknown) => e)) as Error & { code?: string };

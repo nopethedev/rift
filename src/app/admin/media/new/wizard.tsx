@@ -21,6 +21,25 @@ const STEP_LABEL: Record<Source, string[]> = {
   id: ["Source", "Title", "Find servers"],
 };
 
+/**
+ * POST to the downloader API on this same server. A request that never reaches Rift names the URL the page tried and the
+ * browser's own cause, never just "Network error".
+ */
+async function postHostApi<T>(body: unknown): Promise<T> {
+  const url = "/api/admin/downloads/host";
+  let r: Response;
+  try {
+    r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  } catch (e) {
+    throw new Error(
+      `Could not reach the Rift server at ${url} — ${e instanceof Error ? e.message : String(e)}. Check the page connection and try again.`,
+    );
+  }
+  const j = (await r.json().catch(() => ({}))) as T & { error?: string };
+  if (!r.ok) throw new Error(j.error ?? `The request failed (HTTP ${r.status})`);
+  return j;
+}
+
 export function Wizard() {
   const params = useSearchParams();
   const preTmdb = Number(params.get("tmdbId")) || 0;
@@ -462,9 +481,7 @@ function HostStep({ title, onBack }: { title: Hit; onBack: () => void }) {
   async function resolve() {
     setBusy(true); setErr(""); setRes(null);
     try {
-      const r = await fetch("/api/admin/downloads/host", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "resolve", url: url.trim() }) });
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.error);
+      const j = await postHostApi<{ resolution: HostResolution }>({ action: "resolve", url: url.trim() });
       setRes(j.resolution);
     } catch (e) { setErr((e as Error).message); }
     setBusy(false);
@@ -474,13 +491,7 @@ function HostStep({ title, onBack }: { title: Hit; onBack: () => void }) {
     if (!res) return;
     setBusy(true); setErr("");
     try {
-      const r = await fetch("/api/admin/downloads/host", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "start", resolutionId: res.resolutionId, name, tmdbId: title.tmdbId, mediaType: title.type, ...(isTv ? { season } : {}) }),
-      });
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.error);
+      await postHostApi<Record<string, unknown>>({ action: "start", resolutionId: res.resolutionId, name, tmdbId: title.tmdbId, mediaType: title.type, ...(isTv ? { season } : {}) });
       setStarted(true);
     } catch (e) { setErr((e as Error).message); }
     setBusy(false);
@@ -589,10 +600,7 @@ function IdStep({ title, onBack }: { title: Hit; onBack: () => void }) {
   });
 
   async function post(body: Record<string, unknown>) {
-    const r = await fetch("/api/admin/downloads/host", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    const j = await r.json();
-    if (!r.ok) throw new Error(j.error ?? "The request failed");
-    return j;
+    return await postHostApi<{ servers?: unknown; route?: unknown; resolution?: HostResolution; error?: string }>(body);
   }
 
   async function lookup() {

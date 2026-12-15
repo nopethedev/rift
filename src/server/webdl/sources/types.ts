@@ -238,9 +238,36 @@ export function bodySnippet(body: string, max = 200): string {
 }
 
 /**
+ * A request that got no HTTP answer at all: status 0, no content type, and the browser's own error text as the body
+ * (Firefox: `TypeError: Network error when attempting to fetch resource.`). Returns that cause; null for a real HTTP reply.
+ */
+export function fetchFailureCause(res: { status: number; contentType?: string; body: string }): string | null {
+  if (res.status !== 0) return null;
+  if ((res.contentType ?? "").trim()) return null;
+  const cause = (res.body ?? "").replace(/\s+/g, " ").trim();
+  return cause || "the browser gave no reason";
+}
+
+/** Plain words for a browser request that failed before any HTTP answer: which URL, the cause, and what to check. */
+export function fetchFailureText(url: string, cause: string): string {
+  const at = url ? maskSourceUrl(url) : "the source endpoint";
+  let host = "";
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    host = "";
+  }
+  return (
+    `could not reach the source endpoint ${at} — the request failed before any HTTP answer (${cause})` +
+    ` · check the container's connection${host ? ` to ${host}` : ""} and DNS, then try again`
+  );
+}
+
+/**
  * The one sentence a failed source call gives. It always names what came back, in this order: the cause, the endpoint
  * URL (key masked), the HTTP status, the content type and the first 200 characters of the body. A challenge page says so
- * in the owner's words and is never called a JSON error. The row appends the Calibrations line.
+ * in the owner's words and is never called a JSON error. A request that got no HTTP answer says which URL failed and
+ * the browser's own cause in plain words, never "HTTP 0, no content type". The row appends the Calibrations line.
  */
 export function sourceFailureText(input: {
   /**
@@ -259,10 +286,13 @@ export function sourceFailureText(input: {
   hint?: string;
 }): string {
   const at = input.url ? maskSourceUrl(input.url) : "the source endpoint";
+  const hint = input.hint?.trim() ? ` · ${input.hint.trim()}` : "";
+  // No HTTP answer at all (status 0, no content type): name the URL and the cause, never "HTTP 0, no content type".
+  const network = fetchFailureCause(input);
+  if (network) return `${fetchFailureText(input.url ?? "", network)}${hint}`;
   const type = input.contentType?.split(";")[0]?.trim() || "no content type";
   const snippet = bodySnippet(input.body) || "(empty body)";
   const why = input.cause?.trim() || "click to clear";
-  const hint = input.hint?.trim() ? ` · ${input.hint.trim()}` : "";
   const head =
     input.kind === "challenge"
       ? `cloudflare challenge on the source endpoint — ${why}`

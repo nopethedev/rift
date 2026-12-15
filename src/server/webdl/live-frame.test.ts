@@ -116,6 +116,18 @@ describe("the sidecar draws and reports", () => {
     expect(api).toContain("install_pointer(page)");
   });
 
+  it("opens the endpoint before an in-page fetch, never fetches from about:blank", () => {
+    // A fetch from about:blank has no origin: Firefox refuses it with "TypeError: Network error when attempting to
+    // fetch resource." (status 0, no content type). The same-context strategy must open the endpoint first.
+    expect(py).toContain("def same_origin(");
+    const start = py.indexOf('elif name == "same-context":');
+    expect(start).toBeGreaterThan(-1);
+    const branch = py.slice(start, py.indexOf("worked, reason = judge_api_answer(data)", start));
+    expect(branch).toContain("not same_origin(page.url, urls[0])");
+    expect(branch).toContain("navigate_endpoint(page, urls[0], rng, api_deadline)");
+    expect(branch).toContain("same_origin(page.url, urls[0])");
+  });
+
   it("reads the pointer position from the page, never from a fixed spot", () => {
     // The ring is drawn from the position the browser reports. The old build put it back at 0.5 x 0.5 of the frame on
     // every screenshot, which is why it never moved.

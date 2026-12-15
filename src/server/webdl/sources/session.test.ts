@@ -164,6 +164,58 @@ describe("source session strategies", () => {
     expect(capture).toHaveBeenCalledTimes(1);
   });
 
+  it("does not accept a browser request that never got an HTTP answer; the next strategy answers", async () => {
+    const failed = capture({
+      cookies: "",
+      json: [
+        {
+          url: URL_L,
+          status: 0,
+          body: "TypeError: Network error when attempting to fetch resource.",
+          strategy: "same-context",
+        },
+      ],
+    });
+    const captureMock = vi
+      .fn()
+      .mockResolvedValueOnce(failed)
+      .mockResolvedValueOnce(capture({ json: [{ url: URL_L, ...json, strategy: "navigate" }] }));
+    const http = vi.fn(async () => {
+      throw new Error("the plain request must not run without cookies");
+    });
+    const { d } = deps({ capture: captureMock, http });
+    const res = await fetchSourceJson(URL_L, d);
+    expect(res.strategy).toBe("navigate");
+    expect(res.body).toContain("voe.sx");
+    expect(http).not.toHaveBeenCalled();
+    expect(captureMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("names the URL and the browser's cause when the browser request never gets an HTTP answer", async () => {
+    const failed = () =>
+      capture({
+        cookies: "",
+        json: [
+          {
+            url: URL_L,
+            status: 0,
+            body: "TypeError: Network error when attempting to fetch resource.",
+            strategy: "same-context",
+          },
+        ],
+      });
+    const { d, persist } = deps({ capture: vi.fn(async () => failed()), timeoutMs: 5_000 });
+    const error = (await fetchSourceJson(URL_L, d).catch((e: unknown) => e)) as Error & { code?: string };
+    expect(error.code).toBe("source-fetch-failed");
+    expect(error.message).toContain("https://primesrc.test/api/v1/l?key=***");
+    expect(error.message).toContain("could not reach the source endpoint");
+    expect(error.message).toContain("Network error when attempting to fetch resource.");
+    expect(error.message).toContain("check the container's connection");
+    expect(error.message).not.toContain("HTTP 0");
+    expect(error.message).not.toContain("no content type");
+    expect(persist).toHaveBeenCalled();
+  });
+
   it("never turns a challenge into JSON", async () => {
     const { d } = deps({
       capture: vi.fn(async () => capture({ json: [{ url: URL_L, ...challenge }] })),

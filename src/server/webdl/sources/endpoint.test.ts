@@ -182,6 +182,61 @@ describe("what a failed source call says", () => {
     expect(row.endsWith("open Calibrations to fix this host")).toBe(true);
   });
 
+  it("names the URL and the browser's cause when the in-page request never gets an HTTP answer", async () => {
+    const noAnswer = result({
+      finalUrl: "https://primesrc.test/",
+      cookies: "",
+      challenge: "none",
+      json: [
+        {
+          url: URL_L,
+          status: 0,
+          body: "TypeError: Network error when attempting to fetch resource.",
+          strategy: "same-context",
+        },
+      ],
+    });
+    const error = (await fetchJsonFromPage(URL_L, {
+      capture: async () => noAnswer,
+      cache: false,
+      savedClick: async () => null,
+    }).catch((e: unknown) => e)) as Error & { code?: string };
+    expect(error.code).toBe("source-fetch-failed");
+    expect(error.message).toContain("https://primesrc.test/api/v1/l?key=***");
+    expect(error.message).toContain("could not reach the source endpoint");
+    expect(error.message).toContain("Network error when attempting to fetch resource.");
+    expect(error.message).not.toContain("HTTP 0");
+    expect(error.message).not.toContain("no content type");
+    expect(error.message).not.toContain("challenge: unsolved");
+  });
+
+  it("does not call a failed in-page request an empty page after the challenge passed", async () => {
+    const clearedThenFailed = result({
+      finalUrl: "https://primesrc.test/",
+      challenge: "solved",
+      challengeInfo: { state: "solved", how: "click", seconds: 3.4 },
+      cookies: "",
+      json: [
+        {
+          url: URL_L,
+          status: 0,
+          body: "TypeError: Network error when attempting to fetch resource.",
+          strategy: "navigate",
+        },
+      ],
+    });
+    const error = (await fetchJsonFromPage(URL_L, {
+      capture: async () => clearedThenFailed,
+      cache: false,
+      savedClick: async () => null,
+    }).catch((e: unknown) => e)) as Error & { code?: string };
+    expect(error.code).toBe("source-fetch-failed");
+    expect(error.message).toContain("could not reach the source endpoint");
+    expect(error.message).toContain("Network error when attempting to fetch resource.");
+    expect(error.message).toContain("the challenge passed (click in 3.4 s), then the request failed");
+    expect(error.message).not.toContain("cleared, page empty");
+  });
+
   it("says a non-JSON answer is not JSON, with the same facts", async () => {
     const error = (await primesrcProvider
       .link("abc", { page: async () => ({ status: 200, body: "maintenance window", contentType: "text/plain" }) })
