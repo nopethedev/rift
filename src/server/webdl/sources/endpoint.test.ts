@@ -237,6 +237,37 @@ describe("what a failed source call says", () => {
     expect(error.message).not.toContain("cleared, page empty");
   });
 
+  it("names the three ways a spinner wait can end, in the row's own words", async () => {
+    for (const summary of [
+      "still spinning when the budget ran out",
+      "the challenge passed, then a second check appeared and stayed up",
+      "the request was blocked by cloudflare (error 1020)",
+    ]) {
+      const stuck = result({
+        finalUrl: URL_L,
+        challenge: "unsolved",
+        challengeInfo: {
+          state: "unsolved",
+          how: "unsolved",
+          seconds: 90.0,
+          kind: "self",
+          note: "waiting for cloudflare to clear itself (no checkbox on the page)",
+          summary,
+        },
+        cookies: "",
+        json: [{ url: URL_L, status: 403, body: "Performing security verification", contentType: "text/html" }],
+      });
+      const error = (await fetchJsonFromPage(URL_L, {
+        capture: async () => stuck,
+        cache: false,
+        savedClick: async () => null,
+      }).catch((e: unknown) => e)) as Error;
+      expect(error.message).toContain("challenge: unsolved after 90.0 s");
+      expect(error.message).toContain(summary);
+      expect(error.message).toContain("waiting for cloudflare to clear itself (no checkbox on the page)");
+    }
+  });
+
   it("says a non-JSON answer is not JSON, with the same facts", async () => {
     const error = (await primesrcProvider
       .link("abc", { page: async () => ({ status: 200, body: "maintenance window", contentType: "text/plain" }) })

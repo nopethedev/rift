@@ -524,6 +524,13 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
 
   type Winner = { index: number; adapter: HostAdapter; stream: ResolvedStream; pageUrl: string; linkHit: { ageMs: number } | null };
   const winners: Winner[] = [];
+  // The first row's source link call runs alone, and the rows that started beside it wait for it. A source challenge
+  // that stays up then stops every waiting row with that one reason instead of launching more browsers on the same
+  // stuck page; after a real answer the rows ask for their own key, with the cookies of the first call already kept.
+  type SourceProbe = Promise<
+    { ok: true; value: Awaited<ReturnType<typeof link>> } | { ok: false; error: unknown }
+  >;
+  let sourceProbe: SourceProbe | null = null;
 
   // One browser per row. The pool only caps how many rows are in flight; no two rows share a Camoufox process.
   const settled = await runWithConcurrency(queue, limit, async (row, index) => {
@@ -556,7 +563,39 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
     let stage = "source";
     try {
       stage = "source";
-      const sourceLink = override ? null : await link(row.key, row.gosUrl);
+      let sourceLink: Awaited<ReturnType<typeof link>> | null = null;
+      if (!override) {
+        let probe = sourceProbe;
+        let owner = false;
+        if (!probe) {
+          owner = true;
+          probe = Promise.resolve()
+            .then(() => link(row.key, row.gosUrl))
+            .then(
+              (value) => ({ ok: true as const, value }),
+              (error: unknown) => ({ ok: false as const, error }),
+            );
+          sourceProbe = probe;
+        }
+        const outcome = await probe;
+        if (outcome.ok) {
+          sourceLink = owner ? outcome.value : await link(row.key, row.gosUrl);
+        } else {
+          const message = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+          const sentence = unsolvedSentence(message);
+          if (sentence && !owner) {
+            state.servers[index] = {
+              ...state.servers[index],
+              outcome: "pending",
+              reason: stoppedByChallengeReason("the source", sentence),
+            };
+            return null;
+          }
+          if (owner) throw outcome.error;
+          // Not a source challenge: this row asks for its own key.
+          sourceLink = await link(row.key, row.gosUrl);
+        }
+      }
       noteChallenge(state, sourceLink?.challenge);
       const pageUrl = override || sourceLink!.link;
       // The page is known before the browser opens: a failed row can then offer a calibration on this page.

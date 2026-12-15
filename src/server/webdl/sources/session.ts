@@ -442,7 +442,13 @@ export async function fetchJsonFromPage(
   };
 
   const caps: CaptureResult[] = [];
+  // Keep any cookies the browser got even when the endpoint gave no JSON: the next call for this origin starts
+  // with them, so a managed challenge's own cookies are reused too, not only a finished clearance.
+  const rememberCookies = (c: CaptureResult) => {
+    if ((c.cookies ?? "").trim()) remember(origin, c);
+  };
   let cap = await run(preset);
+  rememberCookies(cap);
   caps.push(cap);
   let used = !!preset;
   let answer = read(cap, used);
@@ -455,6 +461,7 @@ export async function fetchJsonFromPage(
       await dropClearance(deps, status, url);
       used = false;
       cap = await run(null);
+      rememberCookies(cap);
       caps.push(cap);
       answer = read(cap, used);
       if (answer) return await accept(answer, cap);
@@ -465,6 +472,7 @@ export async function fetchJsonFromPage(
   const sessionCookies = cap.cookies.trim();
   if (sessionCookies && budgetMs - (Date.now() - started) > 3_000) {
     cap = await run(null, { cookies: sessionCookies, userAgent: cap.userAgent });
+    rememberCookies(cap);
     caps.push(cap);
     answer = read(cap, used);
     if (answer) return await accept(answer, cap);

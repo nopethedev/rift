@@ -132,7 +132,8 @@ MAX_HTML = 1_500_000
 MAX_BODY = 300_000
 MAX_ATTEMPTS = 4
 TURNSTILE_POLL_S = 8.0
-# A managed challenge usually passes by itself once its own JavaScript has run: wait that long before clicking anything.
+# A managed challenge usually passes by itself once its own JavaScript has run: watch that long before a token or a
+# click is tried. A spinner-only page then keeps waiting inside `solve_challenge` up to the whole deadline.
 SELF_CLEAR_WAIT_S = 8.0
 # After a real click the page often clears a second or two later: watch for that instead of sleeping blindly.
 CLICK_SETTLE_S = 6.0
@@ -1794,8 +1795,121 @@ async def inject_turnstile_token(page, token: str) -> dict:
     return result if isinstance(result, dict) else {"fields": 0, "callbacks": [], "submitted": False}
 
 
+# ---------------------------------------------------------------- The spinner-only interstitial's own wait
+# How often the spinner wait looks at the page, in seconds. Each look is one page evaluate, so the tab is driven and
+# the check stays cheap on a busy challenge page.
+SPINNER_POLL_S = 0.5
+# How often the container log says the spinner is still turning while the wait runs.
+SPINNER_LOG_EVERY_S = 10.0
+# The plain sentences a row shows when the spinner wait ends without a pass: still spinning at the budget, a second
+# check after the first passed, or a block page instead of a challenge.
+SPINNER_STILL = "still spinning when the budget ran out"
+SPINNER_SECOND = "the challenge passed, then a second check appeared and stayed up"
+SPINNER_BLOCKED = "the request was blocked by cloudflare"
+# The words only a block page carries. A spinner page says none of them.
+BLOCKED_PAGE_MARKS = (
+    "sorry, you have been blocked",
+    "you are unable to access",
+    "error 1020",
+    "error 1006",
+    "the owner of this website has banned your access",
+)
+# One evaluate per look: the page's title, its visible words, where it is, and whether any challenge markup is still
+# there. `tick` only counts a visible widget, so a hidden Turnstile iframe never turns a spinner page into a click page.
+PAGE_STATE_JS = """
+() => {
+  const title = document.title || '';
+  const body = document.body ? (document.body.innerText || '') : '';
+  const shown = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const s = window.getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+  };
+  const anyShown = (sel) => [...document.querySelectorAll(sel)].some(shown);
+  const stage = !!document.querySelector('#challenge-stage, #cf-challenge-running, .cf-spinner-please-wait, #challenge-body-text');
+  const tick = anyShown("iframe[src*='challenges.cloudflare.com'], iframe[src*='hcaptcha.com'], iframe[title*='challenge' i], [id^='cf-chl-widget-'], input[name='cf-turnstile-response'], input[type='checkbox'], [role='checkbox'], .h-captcha");
+  const challengeDom = !!document.querySelector("#challenge-stage, #cf-challenge-running, iframe[src*='challenges.cloudflare.com'], iframe[title*='challenge' i], .h-captcha, iframe[src*='hcaptcha.com'], [id^='cf-chl-widget-'], input[name='cf-turnstile-response'], [class*='ddos-guard' i]");
+  return { title, text: body.slice(0, 60000), url: location.href, ready: document.readyState || '', stage, tick, challengeDom };
+}
+"""
+
+
+def blocked_page_mark(state: dict) -> str:
+    """The words a Cloudflare block page shows, or '' for a spinner or a real page."""
+    text = f"{state.get('title') or ''}\n{state.get('text') or ''}".lower()
+    for mark in BLOCKED_PAGE_MARKS:
+        if mark in text:
+            return mark
+    return ""
+
+
+def challenge_words(state: dict) -> bool:
+    """True while the page still carries a challenge's own words or markup."""
+    title = str(state.get("title") or "").lower()
+    text = str(state.get("text") or "").lower()
+    if any(mark in title for mark in CHALLENGE_TITLE_MARKS):
+        return True
+    if any(word in text for word in CHALLENGE_TEXT):
+        return True
+    return bool(state.get("challengeDom") or state.get("stage"))
+
+
+async def page_state(page) -> dict | None:
+    """What the page shows now, or None while it navigates and has no document to read."""
+    try:
+        state = await page.evaluate(PAGE_STATE_JS)
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no document to read
+        return None
+    return state if isinstance(state, dict) else None
+
+
+async def watch_spinner_clear(
+    page, rng: random.Random, deadline: float, started: float, allow_widget: bool = True
+) -> tuple[str, str]:
+    """Watch a spinner-only managed challenge in place until it clears itself, or the budget runs out.
+
+    No reload happens here: Cloudflare says a reload restarts the challenge and can make it take longer. The pointer
+    keeps moving and every look is one small page evaluate, so the tab stays driven while the challenge script runs.
+    Returns (outcome, detail) with outcome one of `cleared` (the real page or its JSON answer is up), `widget` (a
+    visible tick box mounted), `blocked` (a block page) or `spinning` (still the same spinner at the deadline). The
+    caller knows when a challenge had already passed once, so a second check is named there.
+    """
+    last_log = time.monotonic() + SPINNER_LOG_EVERY_S
+    while True:
+        if not page_alive(page):
+            raise PageClosed(page_gone_reason())
+        state = await page_state(page)
+        now = time.monotonic()
+        if state is not None:
+            mark = blocked_page_mark(state)
+            if mark:
+                log(f"spinner wait: the page is a cloudflare block page ({mark})")
+                return "blocked", mark
+            text = str(state.get("text") or "")
+            if looks_like_json(text):
+                log(f"spinner wait: the endpoint answered JSON after {round(now - started, 1)} s")
+                return "cleared", "json"
+            if not challenge_words(state) and text.strip():
+                # Real content is on the page and no challenge words or markup are left.
+                log(f"spinner wait: the page cleared after {round(now - started, 1)} s")
+                return "cleared", "content"
+            if challenge_words(state) and allow_widget and state.get("tick"):
+                log("spinner wait: a tick box appeared on the page; the token path takes it")
+                return "widget", "tick box appeared"
+        if now >= deadline:
+            break
+        if now >= last_log:
+            last_log = now + SPINNER_LOG_EVERY_S
+            left = max(0.0, deadline - now)
+            log(f"spinner wait: still spinning after {round(now - started, 1)} s ({int(left)} s left)")
+        await drift(page, rng)
+        await asyncio.sleep(min(SPINNER_POLL_S, max(0.0, deadline - time.monotonic())))
+    return "spinning", ""
+
+
 async def solve_challenge(
-    page, rng: random.Random, deadline: float, click_ms: float | None = None
+    page, rng: random.Random, deadline: float, click_ms: float | None = None, _second_check: bool = False, _widget_retry: bool = False, _started_at: float | None = None
 ) -> tuple[str, str, str, float]:
     """Clear the challenge page with a Turnstile token from the solver service.
 
@@ -1804,7 +1918,7 @@ async def solve_challenge(
     or `unsolved` when nothing did. `click_ms` is still accepted for the callers' sake and no longer caps a click path:
     nothing here clicks on a timer any more.
     """
-    started = time.monotonic()
+    started = _started_at if _started_at is not None else time.monotonic()
     state, how, reason, summary = "none", "none", "", ""
     kind = "self"
     note = ""
@@ -1849,6 +1963,17 @@ async def solve_challenge(
     reason = note
     log(f"challenge page: {note}")
     emit({"type": "challenge", "state": "unsolved", "kind": kind, "note": note, "seconds": 0.0})
+
+    # A block page is not a spinner that will clear itself: it says so at once, in its own words.
+    first_state = await page_state(page)
+    if first_state is not None:
+        blocked = blocked_page_mark(first_state)
+        if blocked:
+            state = "unsolved"
+            reason = f"{SPINNER_BLOCKED} ({blocked})"
+            summary = reason
+            log(f"challenge: {reason}")
+            return finish("unsolved")
 
     # 2. A saved click for this host goes first, exactly as before: the owner already proved where the box is. A source
     #    call waits until its automatic attempt has failed, and a live session never replays it (that point is what the
@@ -1910,9 +2035,15 @@ async def solve_challenge(
         sitekey, key_from = await turnstile_sitekey(page)
         SOLVER_LAST.update({"state": "", "detail": "", "sitekey": sitekey[:12], "seconds": 0.0})
         if not sitekey:
-            reason = f"{note}: no Turnstile sitekey could be read on this page, so no token was asked for"
-            log(f"solver: {reason}")
-            SOLVER_LAST.update({"state": "no-sitekey", "detail": reason})
+            if kind == "self":
+                # A managed interstitial usually has no Turnstile sitekey at all. That is not the end of the wait:
+                # the spinner wait below watches for its own script to finish.
+                log(f"{note}: no Turnstile sitekey on the spinner page; the wait for it to clear itself continues")
+                SOLVER_LAST.update({"state": "no-sitekey", "detail": f"{note}: no Turnstile sitekey on the spinner page"})
+            else:
+                reason = f"{note}: no Turnstile sitekey could be read on this page, so no token was asked for"
+                log(f"solver: {reason}")
+                SOLVER_LAST.update({"state": "no-sitekey", "detail": reason})
         elif ezsolver is None:
             reason = f"{note}: the solver client could not be imported ({SOLVER_IMPORT_ERROR})"
             log(f"solver: {reason}")
@@ -1980,6 +2111,37 @@ async def solve_challenge(
         reason = "the browser already had a clearance for this page"
         summary = reason
         return finish("itself")
+
+    # 4b. A spinner-only interstitial has no tick box and often no sitekey, so the only way through is to let its own
+    #     challenge script finish. Wait in place for the real page (or the endpoint's JSON answer) up to the whole
+    #     deadline: never reload, because a reload restarts the challenge, and never stop at the first look.
+    if kind == "self" and time.monotonic() < deadline and page_alive(page) and await challenge_present(page):
+        left = max(0.0, deadline - time.monotonic())
+        log(f"challenge: waiting for the spinner page to clear itself, up to {int(left)} s")
+        outcome, detail = await watch_spinner_clear(page, rng, deadline, started, allow_widget=not _widget_retry)
+        if outcome == "cleared":
+            state = "solved"
+            summary = (
+                "the challenge cleared itself and the endpoint answered JSON"
+                if detail == "json"
+                else f"the challenge cleared itself after {seconds():.1f} s"
+            )
+            reason = summary
+            log(f"challenge passed: {summary}")
+            return finish("itself")
+        if outcome == "widget" and not _widget_retry and page_alive(page) and time.monotonic() < deadline:
+            log("challenge: a tick box appeared while the spinner waited; the token path takes it")
+            return await solve_challenge(page, rng, deadline, click_ms, _second_check=_second_check, _widget_retry=True, _started_at=started)
+        if outcome == "blocked":
+            reason = f"{SPINNER_BLOCKED} ({detail})"
+        elif _second_check:
+            reason = SPINNER_SECOND
+        else:
+            reason = SPINNER_STILL
+        summary = reason
+        state = "unsolved"
+        log(f"challenge: {reason} after {seconds():.1f} s")
+        return finish("unsolved")
 
     # A page that closed while the token was in flight is named as closed: a closed page has no title and no widget, which
     # would otherwise read as a pass.
@@ -3359,24 +3521,34 @@ async def watch_self_clear(page, rng: random.Random, seconds: float) -> tuple[bo
     """Wait for a managed challenge to clear itself, with the hand moving and the spinner watched.
 
     A managed challenge usually passes once its own JavaScript has run, but a spinner page can grow a tick box at any
-    moment. The pointer keeps drifting, the spinner's motion is sampled, and the wait ends as soon as the page is clear
-    or a real tick box is measurable, so the click path takes the box at once instead of after a fixed sleep.
+    moment. The pointer keeps drifting, the spinner's motion is sampled, and the wait ends as soon as real content (or
+    the endpoint's JSON) is on the page, or a real tick box is measurable. A page that merely lost its title or is
+    mid-navigation is never called clear here: the page's own words decide.
     Returns (cleared, last motion reading).
     """
     end = time.monotonic() + max(0.0, seconds)
     motion = "unknown"
     next_sample = time.monotonic()
     while time.monotonic() < end:
-        if await challenge_gone(page):
-            return True, motion
-        if await widget_point(page) is not None:
-            return False, motion
+        state = await page_state(page)
+        if state is not None:
+            text = str(state.get("text") or "")
+            if looks_like_json(text):
+                return True, motion
+            if state.get("tick"):
+                return False, motion
+            if not challenge_words(state) and text.strip():
+                return True, motion
         if time.monotonic() >= next_sample:
             motion = (await spinner_motion(page))["state"]
             next_sample = time.monotonic() + SPINNER_SAMPLE_EVERY_S
         await drift(page, rng)
         await asyncio.sleep(rng.uniform(0.2, 0.6))
-    return await challenge_gone(page), motion
+    state = await page_state(page)
+    if state is None:
+        return False, motion
+    text = str(state.get("text") or "")
+    return looks_like_json(text) or (not challenge_words(state) and bool(text.strip())), motion
 
 
 def looks_like_json(text: str) -> bool:
@@ -3441,8 +3613,9 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
         cleared, motion = await watch_self_clear(
             page, rng, min(SELF_CLEAR_WAIT_S, max(0.0, deadline - time.monotonic()))
         )
+        state = "solved" if cleared else "none"
         if cleared:
-            log(f"{short}: the challenge cleared itself; asking the endpoint again (spinner {motion})")
+            log(f"{short}: the challenge cleared itself; reading the endpoint (spinner {motion})")
             # The row and /admin/test get the case and the seconds, even when no click was ever needed.
             emit(
                 {
@@ -3455,13 +3628,11 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
                 }
             )
         else:
-            state, reason = "unsolved", ""
-            # The browser's humanizer tries first: a saved click if the owner left one, then several clicks of its own
-            # with human gaps, a move around, a watch, and a second round while budget is left. The owner's click in the
-            # live frame is the fallback, not the first thing a job asks for. A spinner-only page gets no card at all:
-            # there is nothing to click, so the wait runs to the whole budget.
-            log(f"{short} answered with a challenge (HTTP {status}): the browser's humanizer takes it")
-            state, reason, _how, _secs = await solve_challenge(page, rng, deadline, click_ms)
+            # The browser tries its own path first: a Turnstile token when the page carries a sitekey, and for a
+            # spinner-only page the wait for it to clear itself up to the whole deadline. A spinner-only page gets no
+            # click card at all: there is nothing to click. The owner's click in the live frame is the fallback.
+            log(f"{short} answered with a challenge (HTTP {status}): the browser takes it")
+            state, reason, _how, _secs = await solve_challenge(page, rng, deadline, click_ms, _started_at=challenge_started)
             log(f"{short}: challenge {state} ({reason or 'no click needed'})")
             if state == "unsolved" and kind == "widget" and JOB.get("handoffMs") and not JOB.get("calibrate"):
                 log(f"{short}: the browser could not clear it; asking the owner for one click")
@@ -3470,6 +3641,36 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
         # A page that closed during the challenge is named here: its next request would only fail with a protocol error.
         if not page_alive(page):
             raise PageClosed(page_gone_reason())
+        if state != "solved":
+            # Still challenged (spinning, a second check or a blocked page). Asking the endpoint again now would reload
+            # the challenge and restart it, so the page itself is kept as the evidence and the row names why.
+            evidence_text = ""
+            try:
+                evidence_text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
+            except Exception:  # noqa: BLE001 - a page mid-navigation has no text
+                pass
+            snippet = (evidence_text or "").strip()[:MAX_BODY]
+            if not snippet:
+                try:
+                    snippet = str(await page.title() or "").strip()
+                except Exception:  # noqa: BLE001
+                    snippet = ""
+            return {
+                "url": target,
+                "status": status if status else 403,
+                "body": snippet or f"HTTP {status} challenge page ({content_type or 'no type'})",
+                "type": content_type or "text/html",
+                "cleared": False,
+            }
+        # The challenge really passed. The interstitial often returns to the endpoint by itself: read that document
+        # first, and only ask the endpoint once more when the page is somewhere else or empty.
+        cleared = True
+        try:
+            text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
+        except Exception:  # noqa: BLE001
+            text = ""
+        if looks_like_json(text):
+            return {"url": target, "status": 200, "body": text[:MAX_BODY], "type": "application/json", "cleared": cleared}
         # The endpoint is asked again, never the root the challenge bounced us to.
         if page.url.rstrip("/") != target.rstrip("/"):
             log(f"{short}: back to the endpoint, not {mask_url(page.url)}")
@@ -3477,7 +3678,6 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
         status = response.status if response else 0
         content_type = (response.headers.get("content-type") if response else "") or ""
         text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
-        cleared = cleared or state == "solved"
         if looks_like_json(text) or (200 <= status < 300 and "json" in content_type.lower()):
             return {"url": target, "status": status, "body": text[:MAX_BODY], "type": content_type, "cleared": cleared}
         log(f"{short}: the endpoint answered HTTP {status} ({content_type or 'no type'}) after the challenge")
@@ -3488,7 +3688,8 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
     if not same_origin(page.url, target):
         reason = f"the page is on {mask_url(page.url)}, not the source origin {mask_url(target)}"
         log(f"{short}: {reason}")
-        return {"url": target, "status": 0, "body": reason, "type": "", "cleared": cleared}
+        # A page on another origin is a challenge hand-off, not a network failure: say it as a blocked challenge.
+        return {"url": target, "status": 403, "body": reason, "type": "text/html", "cleared": cleared}
     try:
         results = await page.evaluate(FETCH_SAME_ORIGIN_JS, [[target], page.url])
         item = results[0]
@@ -3503,7 +3704,7 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
     if answer_status in (403, 503) and time.monotonic() < deadline:
         log(f"{short}: the answer is HTTP {answer_status}: the challenge handler runs before it is read")
         state, reason, _how, _secs = await solve_challenge(
-            page, rng, deadline, int(JOB.get("challengeClickMs") or CHALLENGE_CLICK_MS_DEFAULT)
+            page, rng, deadline, int(JOB.get("challengeClickMs") or CHALLENGE_CLICK_MS_DEFAULT), _second_check=cleared
         )
         cleared = cleared or state == "solved"
         log(f"{short}: challenge {state} ({reason or 'no click needed'}) after HTTP {answer_status}")
@@ -3512,18 +3713,16 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
         if not same_origin(page.url, target):
             reason = f"the page is on {mask_url(page.url)}, not the source origin {mask_url(target)}"
             log(f"{short}: {reason}")
-            return {"url": target, "status": 0, "body": reason, "type": "", "cleared": cleared}
+            return {"url": target, "status": 403, "body": reason, "type": "text/html", "cleared": cleared}
         try:
             results = await page.evaluate(FETCH_SAME_ORIGIN_JS, [[target], page.url])
             item = results[0]
         except Exception as e:  # noqa: BLE001
             return {"url": target, "status": 0, "body": f"{type(e).__name__}: {e}", "type": "", "cleared": cleared}
     item["strategy"] = "same-context"
-    # The document itself says whether the interstitial is gone: that is the clearance evidence the caller reports.
-    try:
-        item["cleared"] = cleared or not await challenge_present(page)
-    except Exception:  # noqa: BLE001 - a page mid-navigation has no DOM
-        item["cleared"] = cleared
+    # `cleared` is only a pass that a solved challenge really gave this call: a page that lost its DOM or was blocked
+    # is never read as cleared here.
+    item["cleared"] = cleared
     return item
 
 
@@ -3610,6 +3809,9 @@ async def run_api_main(
                 )
                 log("nopecha: not used on the source endpoint (the humanizer passes the cloudflare challenge)")
                 page = await context.new_page()
+                # Keep the challenge tab in the foreground: a hidden tab can have its timers and animation frames
+                # throttled, and the interstitial clears itself from its own script.
+                await page.bring_to_front()
                 PAGE_CLOSED[0] = ""
                 watch_page_close(page)
                 emit_browser_started()
@@ -4311,6 +4513,10 @@ async def main() -> int:
         "media.memory_cache_max_size": 16_384,
         "browser.sessionhistory.max_total_viewers": 0,
         "browser.tabs.unloadOnLowMemory": True,
+        # A spinner-only Cloudflare challenge clears itself from page timers: do not let Firefox throttle them.
+        "dom.min_background_timeout_value": 10,
+        "dom.min_background_timeout_value_without_budget_throttling": 10,
+        "dom.timeout.enable_budget_timer_throttling": False,
     }
     if not headless:
         # A real desktop window, not a fixed viewport: Camoufox then leaves the page at the window size it draws.

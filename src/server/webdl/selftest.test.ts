@@ -347,6 +347,41 @@ describe("test mode", () => {
     expect(final.servers[0].reason).toContain("the page never answered");
     expect(final.servers[0].reason).toContain("request: https://primesrc.me/api/v1/l?key=k1");
   });
+
+  it("stops every waiting server row on one stuck source challenge and asks the link endpoint once", async () => {
+    vi.stubEnv("WEB_DL_TEST_CONCURRENCY", "3");
+    const stuck = new Error(
+      "challenge: unsolved after 90.0 s — cloudflare challenge on the source endpoint — waiting for cloudflare to clear itself (no checkbox on the page) · still spinning when the budget ran out · https://primesrc.me/api/v1/l?key=*** · HTTP 403 · text/html · Performing security verification",
+    );
+    const link = vi.fn(async () => {
+      throw stuck;
+    });
+    startSelfTest(
+      { id: "tt0241527", type: "movie" },
+      deps({
+        link,
+        lookup: async () => [
+          { name: "PrimeVid B", key: "aK5a0" },
+          { name: "PrimeVid B", key: "k2" },
+          { name: "PrimeVid B", key: "k3" },
+        ],
+      }),
+    );
+    await selfTestSettled();
+    const final = selfTestView(0).run!;
+    // One browser asks the source link endpoint; the rows that started beside it wait for it and stop.
+    expect(link).toHaveBeenCalledTimes(1);
+    expect(final.servers[0].outcome).toBe("failed");
+    expect(final.servers[0].reason).toContain("still spinning when the budget ran out");
+    expect(final.servers[0].reason).toContain("request: https://primesrc.me/api/v1/l?key=aK5a0");
+    expect(final.servers[1].outcome).toBe("pending");
+    expect(final.servers[1].reason).toBe(
+      "not reached: the source could not pass the challenge (challenge: unsolved after 90.0 s), so this row was not tried",
+    );
+    expect(final.servers[2].outcome).toBe("pending");
+    expect(final.error).toContain("None of the 3 servers resolved");
+    expect(final.error).toContain("PrimeVid B: no clearance · challenge: unsolved after 90.0 s");
+  });
 });
 
 describe("the challenge sentence on the page", () => {

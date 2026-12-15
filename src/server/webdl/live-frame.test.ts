@@ -203,4 +203,28 @@ describe("the sidecar draws and reports", () => {
     // Four places start a browser: the host page, the source call, the catalogue page, and the gos follow page.
     expect(py.match(/emit_browser_started\(\)/g)?.length).toBe(5);
   });
+
+  it("waits on a spinner-only challenge up to the full deadline and never reloads it", () => {
+    expect(py).toContain('SPINNER_STILL = "still spinning when the budget ran out"');
+    expect(py).toContain('SPINNER_SECOND = "the challenge passed, then a second check appeared and stayed up"');
+    expect(py).toContain('SPINNER_BLOCKED = "the request was blocked by cloudflare"');
+    expect(py).toContain("async def watch_spinner_clear");
+    const solve = py.slice(py.indexOf("async def solve_challenge("));
+    expect(solve).toContain("watch_spinner_clear(page, rng, deadline, started");
+    expect(solve).toContain('if kind == "self" and time.monotonic() < deadline');
+    // Still challenged: the endpoint is not asked again, because a reload restarts the challenge.
+    const nav = py.slice(py.indexOf("async def navigate_endpoint("), py.indexOf("def judge_api_answer("));
+    const unsolved = nav.indexOf('if state != "solved":');
+    const solved = nav.indexOf("if looks_like_json(text):", unsolved);
+    const goto = nav.indexOf("page.goto(target", solved);
+    expect(unsolved).toBeGreaterThan(-1);
+    expect(solved).toBeGreaterThan(unsolved);
+    expect(goto).toBeGreaterThan(solved);
+  });
+
+  it("keeps the challenge tab in front and stops Firefox from throttling its timers", () => {
+    expect(py).toContain("await page.bring_to_front()");
+    expect(py).toContain('"dom.min_background_timeout_value": 10');
+    expect(py).toContain('"dom.timeout.enable_budget_timer_throttling": False');
+  });
 });
