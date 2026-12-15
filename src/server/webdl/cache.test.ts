@@ -77,6 +77,64 @@ describe("an episode's list", () => {
   });
 });
 
+describe("an entry from an older build", () => {
+  const base = "https://primesrc.me/api/v1";
+  const body = JSON.stringify({ servers: [{ name: "Voe", key: "v1" }] });
+
+  it("has no route, so it is dropped and the source is asked again instead of failing on route.label", async () => {
+    const store = memoryStore();
+    const key = keys.sourceLookup(query, base);
+    // The shape the lookup cached before the route field existed: servers and a page, no route.
+    await store.put({
+      key,
+      value: JSON.stringify({ servers: [{ name: "Voe", key: "old" }], pageUrl: "https://primewire.channel/movie/1-x" }),
+      storedAt: Date.now(),
+      expiresAt: Date.now() + 3600_000,
+    });
+    const fetchJson = vi.fn(jsonFetch(body));
+    const found = await primesrcProvider.lookupResult!(query, { fetchJson, store });
+    expect(fetchJson).toHaveBeenCalledTimes(1);
+    expect(found.route.label).toBe("via the primesrc api");
+    expect(JSON.parse((await store.get(key))!.value).route.label).toBe("via the primesrc api");
+  });
+
+  it("keeps the plain list and the lookup under their own keys, so one shape is never read as the other", async () => {
+    const store = memoryStore();
+    const fetchJson = vi.fn(jsonFetch(body));
+    await primesrcProvider.lookup(query, { fetchJson, store });
+    const found = await primesrcProvider.lookupResult!(query, { fetchJson, store });
+    expect(found.servers).toHaveLength(1);
+    expect(fetchJson).toHaveBeenCalledTimes(2);
+    expect((await store.list()).map((r) => r.key).sort()).toEqual([keys.source(query, base), keys.sourceLookup(query, base)].sort());
+  });
+
+  it("drops a bad entry under the lookup key and asks the source again, never trusting it", async () => {
+    for (const bad of [
+      { servers: "nope", route: { id: "api", label: "via the primesrc api" } },
+      { servers: [], route: { id: "api", label: "via the primesrc api" } },
+      { servers: [{ name: "Voe", key: "old" }], route: { id: "api", label: "   " } },
+    ]) {
+      const store = memoryStore();
+      const key = keys.sourceLookup(query, base);
+      await store.put({
+        key,
+        value: JSON.stringify(bad),
+        storedAt: Date.now(),
+        expiresAt: Date.now() + 3600_000,
+      });
+      const fetchJson = vi.fn(jsonFetch(body));
+      const found = await primesrcProvider.lookupResult!(query, { fetchJson, store });
+      expect(fetchJson).toHaveBeenCalledTimes(1);
+      expect(found.servers).toHaveLength(1);
+      expect(found.route.label).toBe("via the primesrc api");
+      expect(JSON.parse((await store.get(key))!.value)).toMatchObject({
+        servers: [{ name: "Voe", key: "v1" }],
+        route: { label: "via the primesrc api" },
+      });
+    }
+  });
+});
+
 describe("source cache", () => {
   it("a hit does not call the source at all", async () => {
     const store = memoryStore();

@@ -93,6 +93,23 @@ export interface SourceLookup {
   chosenTitle?: string;
 }
 
+/** What a row says when a lookup carries no route: plain words, never an uncaught TypeError. */
+export const NO_ROUTE_LABEL = "no route recorded for this lookup";
+
+/** The servers of a lookup: [] when it carries none. A wrong-shaped answer never throws here. */
+export function lookupServers(found: unknown): SourceServer[] {
+  if (Array.isArray(found)) return found as SourceServer[];
+  const servers = (found as { servers?: unknown } | null | undefined)?.servers;
+  return Array.isArray(servers) ? (servers as SourceServer[]) : [];
+}
+
+/** The route label of a lookup, or a plain sentence when the lookup carries no route. */
+export function lookupRouteLabel(found: unknown): string {
+  const route = (found as { route?: { label?: unknown } } | null | undefined)?.route;
+  const label = route?.label;
+  return typeof label === "string" && label.trim() ? label.trim() : NO_ROUTE_LABEL;
+}
+
 /** The answer of a source API call made from inside the browser page. */
 export interface PageJson {
   status: number;

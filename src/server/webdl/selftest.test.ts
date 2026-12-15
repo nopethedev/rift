@@ -16,6 +16,8 @@ import { memoryStore } from "./cache";
 import { streamtapeFixture } from "./fixtures";
 import type { CaptureResult } from "./engine";
 import { challengeSentence, type HostAdapter } from "./types";
+import { primesrcProvider } from "./sources/primesrc";
+import { NO_ROUTE_LABEL, SOURCE_ROUTES, type SourceLookup } from "./sources/types";
 
 const fixture = streamtapeFixture();
 
@@ -61,6 +63,7 @@ const run = () => startSelfTest({ id: "tt0241527", type: "movie" }, deps());
 afterEach(() => {
   stopSelfTest("test cleanup");
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
 });
 
 describe("test mode", () => {
@@ -85,6 +88,36 @@ describe("test mode", () => {
     expect(final.steps[3].detail).toContain("41 41 41 41");
     expect(final.steps[4].detail).toContain("Cookie: [redacted]");
     expect(isSelfTestRunning()).toBe(false);
+  });
+
+  it("reads a lookup with no route or a plain server list in plain words, never reading 'label'", async () => {
+    vi.spyOn(primesrcProvider, "lookupResult")
+      .mockResolvedValueOnce(servers as unknown as SourceLookup)
+      .mockResolvedValueOnce({ servers: [{ name: "Streamtape", key: "k1" }] } as unknown as SourceLookup);
+    const d = deps();
+    delete d.lookup;
+    for (let i = 0; i < 2; i++) {
+      startSelfTest({ id: "tt0241527", type: "movie" }, d);
+      await selfTestSettled();
+      const final = selfTestView(0).run!;
+      expect(final.steps[0].state).toBe("pass");
+      expect(final.steps[0].detail).toContain(NO_ROUTE_LABEL);
+      expect(final.steps[0].detail).not.toContain("reading 'label'");
+      expect(final.outcome).toBe("passed");
+    }
+  });
+
+  it("fails step 1 in plain words when a lookup has no server list", async () => {
+    vi.spyOn(primesrcProvider, "lookupResult").mockResolvedValue({ route: SOURCE_ROUTES.api } as unknown as SourceLookup);
+    const d = deps();
+    delete d.lookup;
+    startSelfTest({ id: "tt0241527", type: "movie" }, d);
+    await selfTestSettled();
+    const final = selfTestView(0).run!;
+    expect(final.steps[0].state).toBe("fail");
+    expect(final.steps[0].detail).toContain("returned no servers for this id");
+    expect(final.steps[0].detail).not.toContain("Cannot read properties");
+    expect(final.outcome).toBe("failed");
   });
 
   it("a second run serves the host link from the cache and starts no browser", async () => {

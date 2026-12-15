@@ -170,6 +170,11 @@ export interface CachedLookup<T> {
   name: string;
   /** Never store a value this returns false for (an empty list, a missing link). */
   keep?: (value: T) => boolean;
+  /**
+   * A stored entry that fails this is deleted and asked again. Used for an entry written by an older build with another
+   * shape: reading it as the current shape would fail on a missing field halfway through the row.
+   */
+  valid?: (value: T) => boolean;
   store?: CacheStore;
   produce: () => Promise<T>;
 }
@@ -181,9 +186,13 @@ export interface CachedLookup<T> {
 export async function cachedLookup<T>(o: CachedLookup<T>): Promise<T> {
   const store = o.store ?? defaultStore();
   const hit = await getEntry<T>(o.key, store);
-  if (hit) {
+  if (hit && (!o.valid || o.valid(hit.value))) {
     console.log(`[webdl] ${o.name} cache hit (${fmtAge(hit.ageMs)}): ${o.kind === "link" ? "no browser started" : "no network call"}`);
     return hit.value;
+  }
+  if (hit) {
+    await store.del(o.key);
+    console.log(`[webdl] ${o.name} cache drop: the stored entry is not the shape this code reads`);
   }
   console.log(`[webdl] ${o.name} cache miss: ${o.kind === "link" ? "resolving" : "fetching"}`);
   const value = await o.produce();
@@ -200,6 +209,12 @@ export const keys = {
     const ep = q.type === "tv" ? `:s${q.season ?? ""}:e${q.episode ?? ""}` : "";
     return `source:${base}:${q.type}:${id}${ep}`;
   },
+  /**
+   * The full lookup (servers plus the route it took), under its own row. The plain list and the lookup have different
+   * shapes, so one must never be read as the other.
+   */
+  sourceLookup: (q: { type: "movie" | "tv"; imdbId?: string; tmdbId?: number; season?: number; episode?: number }, base: string): string =>
+    `lookup:${keys.source(q, base)}`,
   link: (pageUrl: string): string => `link:${pageUrl}`,
   tmdb: (type: "movie" | "tv", id: number): string => `tmdb:${type}:${id}`,
 };

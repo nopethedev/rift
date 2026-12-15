@@ -599,7 +599,7 @@ function IdStep({ title, onBack }: { title: Hit; onBack: () => void }) {
     setBusy("lookup"); setErr(""); setServers(null);
     try {
       const j = await post(payload());
-      setServers((j.servers ?? []) as SourceServerRow[]);
+      setServers((Array.isArray(j.servers) ? j.servers : []) as SourceServerRow[]);
       setSourceRoute(typeof j.route === "string" ? j.route : null);
     } catch (e) { setErr((e as Error).message); }
     setBusy("");

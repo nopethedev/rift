@@ -36,7 +36,7 @@ import { loadWebdlConfig } from "./config";
 import { hasJobFiles, removeJobTemp } from "./cleanup";
 import { primesrcProvider } from "./sources";
 import { primesrcLinkUrl } from "./sources/primesrc";
-import type { SourceLink } from "./sources/types";
+import { lookupRouteLabel, lookupServers, type SourceLink } from "./sources/types";
 import type { SourceQuery } from "./sources/types";
 import { WebdlError, type ResolvedStream } from "./types";
 
@@ -375,14 +375,17 @@ const normalise = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "
 export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> {
   await refreshWebdlSettings();
   const found = await primesrcProvider.lookupResult!(input);
-  const views = mapSourceServers(found.servers);
+  // A lookup with no route or no server list must not throw here: the row says it in plain words.
+  const views = mapSourceServers(lookupServers(found));
   // The provider already dropped what no adapter handles and named it; a page-route answer may still carry some.
-  const skipped = found.skipped?.length ? found.skipped : views.filter((v) => !v.adapter).map((v) => ({ name: v.name, key: v.key }));
+  const skipped = Array.isArray(found?.skipped) && found.skipped.length
+    ? found.skipped
+    : views.filter((v) => !v.adapter).map((v) => ({ name: v.name, key: v.key }));
   const result: FromIdResult = {
     source: primesrcProvider.id,
-    route: found.route.label,
-    ...(found.pageUrl ? { pageUrl: found.pageUrl } : {}),
-    ...(found.pageTitle ? { pageTitle: found.pageTitle } : {}),
+    route: lookupRouteLabel(found),
+    ...(found?.pageUrl ? { pageUrl: found.pageUrl } : {}),
+    ...(found?.pageTitle ? { pageTitle: found.pageTitle } : {}),
     servers: views,
     skipped,
   };

@@ -25,7 +25,7 @@ import {
 } from "./concurrency";
 import { primesrcLinkUrl, primesrcProvider, primesrcSearchUrl } from "./sources/primesrc";
 import { describeRequestFailure } from "./sources/errors";
-import { SOURCE_ROUTES, type SourceServer } from "./sources/types";
+import { lookupRouteLabel, lookupServers, SOURCE_ROUTES, type SourceServer } from "./sources/types";
 import {
   WebdlError,
   challengeSentence,
@@ -442,8 +442,12 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
 
   // 1 — the real source call.
   setStep(state, "source", { state: "running" });
-  const sourceKey = keys.source(query, primesrcProvider.baseUrl());
-  const sourceHit = await getEntry<SourceServer[]>(sourceKey, store);
+  // The cache row this run will really use: the full lookup on the api route, the plain list when a caller injected
+  // its own `lookup`. The two have different shapes and different keys.
+  const sourceKey = deps.lookup
+    ? keys.source(query, primesrcProvider.baseUrl())
+    : keys.sourceLookup(query, primesrcProvider.baseUrl());
+  const sourceHit = await getEntry<unknown>(sourceKey, store);
   setStep(state, "source", { cache: cacheLabel(sourceHit), detail: cacheDetail(sourceHit) });
   let servers: SourceServer[];
   // Which route really ran, in the owner's words: the api, or the item page (`WEB_DL_SOURCE_ROUTE=page`).
@@ -456,9 +460,10 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
       sourceRoute = SOURCE_ROUTES.api.label;
     } else {
       const found = await primesrcProvider.lookupResult!(query, { store, frames: sink });
-      servers = found.servers;
-      sourceRoute = found.route.label;
-      pageTitle = found.pageTitle ?? "";
+      // A lookup with no route or no server list is read in plain words here, never through a thrown TypeError.
+      servers = lookupServers(found);
+      sourceRoute = lookupRouteLabel(found);
+      pageTitle = typeof found?.pageTitle === "string" ? found.pageTitle : "";
     }
   } catch (e) {
     // Name the request and its real cause: the URL, the answer or the socket error, and the next step.

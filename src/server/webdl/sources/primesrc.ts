@@ -392,7 +392,8 @@ export const primesrcProvider: SourceProvider = {
       name: "source",
       store: opts.store ?? defaultStore(),
       // An empty server list is never kept: a source that was down must be asked again.
-      keep: (servers) => servers.length > 0,
+      keep: (servers) => Array.isArray(servers) && servers.length > 0,
+      valid: (servers) => Array.isArray(servers) && servers.length > 0,
       produce: () => apiServers(fetchJson, query),
     });
   },
@@ -484,11 +485,18 @@ export const primesrcProvider: SourceProvider = {
 
     return cachedLookup<SourceLookup>({
       kind: "source",
-      key: keys.source(query, base),
+      key: keys.sourceLookup(query, base),
       name: "source",
       store,
       // Only a real list is kept; a challenge, a mismatch and an error are asked again.
-      keep: (found) => found.servers.length > 0,
+      keep: (found) => Array.isArray(found?.servers) && found.servers.length > 0,
+      // A stored entry with no route, a non-list or an empty list is dropped and asked again, never trusted.
+      valid: (found) =>
+        !!found &&
+        Array.isArray(found.servers) &&
+        found.servers.length > 0 &&
+        typeof found.route?.label === "string" &&
+        found.route.label.trim().length > 0,
       produce: async () => {
         if (mode === "page") return pageRoute();
         try {
