@@ -8,6 +8,12 @@
 # (scripts/ezsolver/, MIT), which drives a real Chrome to get a token; Rift puts that token into the page. It listens on
 # 127.0.0.1:8191 inside this container and is deliberately NOT published: it has no auth.
 #
+# The source API's protected `/l` challenge is tried first with cfsolve (https://github.com/chris124567/cfsolve, MIT): the
+# Rust `challenge` CLI is built in a throwaway builder stage from a pinned commit, installed as `/usr/local/bin/cfsolve`,
+# and gets its Safari profile at `/opt/cfsolve/profiles/`. Its licence and commit ship in `/opt/cfsolve/`. A failure logs
+# `cfsolve: failed (...)` and the existing browser + EzSolver path takes over. The catalogue embed path is off by default
+# (`WEB_DL_SOURCE_EMBED=on` re-enables it).
+#
 #   docker build -f docker/webdl/Dockerfile --build-arg BASE_VERSION=3 -t rift-webdl .
 #   docker run -p 3000:3000 -p 4100:4100 -v rift-data:/app/data -v rift-media:/media rift-webdl
 #
@@ -31,6 +37,48 @@
 # See docs/DOWNLOADER.md.
 # syntax=docker/dockerfile:1
 ARG BASE_VERSION=3
+# cfsolve (https://github.com/chris124567/cfsolve, MIT) is pinned here. The bin is `challenge`; root's `cfsolve` is
+# only the JS deobfuscator. Bump this sha on purpose and update CREDITS.md / docs/DOWNLOADER.md with it.
+ARG CFSOLVE_COMMIT=044267b64ebf52c35fd0e8d1779e701b4d8a45cc
+
+# The Rust builder is heavy (Rust, CMake, LLVM/libclang, BoringSSL) and never reaches the runtime image: only the
+# compiled binary, its Safari profile and its licence are copied into the thin top layer below.
+FROM rust:1.98.0-bookworm AS cfsolve-build
+ARG CFSOLVE_COMMIT
+ENV CFSOLVE_COMMIT=$CFSOLVE_COMMIT
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends cmake clang libclang-dev git ca-certificates curl golang-go; \
+    rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    if [ -z "$CFSOLVE_COMMIT" ] || ! printf '%s' "$CFSOLVE_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then \
+      echo "ERROR: CFSOLVE_COMMIT is not a full 40-character lowercase commit sha: $CFSOLVE_COMMIT" >&2; \
+      exit 1; \
+    fi; \
+    rm -rf /src/cfsolve /out /tmp/cfsolve.tar.gz; \
+    mkdir -p /src/cfsolve /out/profiles; \
+    if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 300 "https://codeload.github.com/chris124567/cfsolve/tar.gz/$CFSOLVE_COMMIT" -o /tmp/cfsolve.tar.gz; then \
+      echo "ERROR: could not download cfsolve commit $CFSOLVE_COMMIT (offline build or GitHub is not reachable)" >&2; \
+      exit 1; \
+    fi; \
+    tar -xzf /tmp/cfsolve.tar.gz --strip-components=1 -C /src/cfsolve; \
+    if [ ! -f /src/cfsolve/Cargo.toml ] || [ ! -f /src/cfsolve/profiles/safari-26-ios.json ] \
+      || [ ! -f /src/cfsolve/profiles/safari-26-ios/answers.json ] \
+      || [ ! -f /src/cfsolve/profiles/safari-26-ios/challenge-page-answers.json ]; then \
+      echo "ERROR: cfsolve archive at $CFSOLVE_COMMIT is missing Cargo.toml or the Safari profile files; the repository moved" >&2; \
+      exit 1; \
+    fi; \
+    cd /src/cfsolve; \
+    cargo build --release --locked --bin challenge; \
+    install -m 755 target/release/challenge /out/cfsolve; \
+    install -m 644 profiles/safari-26-ios.json /out/profiles/safari-26-ios.json; \
+    cp -R profiles/safari-26-ios /out/profiles/safari-26-ios; \
+    install -m 644 LICENSE /out/LICENSE; \
+    printf '%s\n' "$CFSOLVE_COMMIT" > /out/COMMIT; \
+    /out/cfsolve --help >/dev/null; \
+    chmod -R a+rX /out/profiles; \
+    rm -rf /tmp/cfsolve.tar.gz
+
 FROM ghcr.io/nopethedev/rift-webdl-base:${BASE_VERSION} AS deps
 COPY package.json package-lock.json ./
 # The optional speech-to-text dependency ships binaries for every platform plus GPU libraries: keep only what this image
@@ -48,9 +96,12 @@ ENV DATABASE_URL=$DATABASE_URL
 RUN node scripts/db.mjs generate && npm run build
 
 FROM build AS runtime
+ARG CFSOLVE_COMMIT
 LABEL org.opencontainers.image.source="https://github.com/nopethedev/rift" \
       org.opencontainers.image.description="Rift with the Camoufox video-host downloader" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="MIT" \
+      org.rift.cfsolve.commit="$CFSOLVE_COMMIT" \
+      org.rift.cfsolve.source="https://github.com/chris124567/cfsolve"
 ENV NODE_ENV=production \
     DATA_DIR=/app/data \
     MEDIA_DIR=/media \
@@ -72,6 +123,14 @@ ENV NODE_ENV=production \
     EZ_SOLVER_HEALTH_S=2 \
     EZ_SOLVER_MAX_RESTARTS=3 \
     EZ_SOLVER_READY_S=90 \
+    # cfsolve (the Rust Cloudflare solver): the challenge binary, its Safari fingerprint profile and the commit it was
+    # built from. The source `/l` call tries it first; `WEB_DL_CFSOLVE=off` (or `WEB_DL_SOLVER=off`) skips it.
+    CFSOLVE_BIN=/usr/local/bin/cfsolve \
+    CFSOLVE_PROFILE=/opt/cfsolve/profiles/safari-26-ios.json \
+    CFSOLVE_COMMIT=$CFSOLVE_COMMIT \
+    CFSOLVE_TIMEOUT_S=60 \
+    # The catalogue embed page is off: `/l` runs first, with cfsolve and the browser fallback. `on` re-enables the embed.
+    WEB_DL_SOURCE_EMBED=off \
     # Chrome runs as the non-root app user inside a container, and its sandbox needs user namespaces that many VPS hosts
     # restrict. The vendored scripts/ezsolver/solver.py carries one local switch for that: EZ_SOLVER_NO_SANDBOX=1 starts
     # Chrome without the sandbox. If that switch is not in the vendored copy the variable is simply ignored and Chrome
@@ -80,6 +139,15 @@ ENV NODE_ENV=production \
 ENV WHISPER_MODEL_DIR=/opt/whisper-models \
     WHISPER_CACHE_DIR=/whisper-models
 COPY docker/webdl/entrypoint.sh /usr/local/bin/rift-webdl-entrypoint
+
+# cfsolve (MIT): the compiled Rust `challenge` CLI as `/usr/local/bin/cfsolve`, its Safari profile (with the sibling
+# answers directory) at `/opt/cfsolve/profiles/`, and the licence + commit that built it. Copied from the builder stage
+# only; no Rust toolchain or CMake reaches this image.
+COPY --from=cfsolve-build /out/cfsolve /usr/local/bin/cfsolve
+COPY --from=cfsolve-build /out/profiles /opt/cfsolve/profiles
+COPY --from=cfsolve-build /out/LICENSE /opt/cfsolve/LICENSE
+COPY --from=cfsolve-build /out/COMMIT /opt/cfsolve/COMMIT
+RUN chmod 0755 /usr/local/bin/cfsolve && chmod -R a+rX /opt/cfsolve
 
 # Screen sharing for the headed browser. x11vnc shows the Xvfb display and websockify serves it with noVNC, so the owner
 # can open the real browser in his own browser and press a challenge box himself with a real click. The entrypoint starts

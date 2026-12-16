@@ -89,6 +89,26 @@ describe("test mode without a clearance cookie", () => {
     expect(run.servers[0].reason).toMatch(/^no clearance · /);
   });
 
+  it("shows cfsolve in the clearance step and the row when it cleared the source link", async () => {
+    startSelfTest(
+      { id: "tt0241527", type: "movie" },
+      deps({
+        link: async () => ({
+          link: "https://streamtape.com/e/abc123",
+          challenge: { state: "solved", how: "cfsolve", seconds: 1.2, summary: "cfsolve: clearance ok" },
+        }),
+      }),
+    );
+    await selfTestSettled();
+    const run = selfTestView(0).run!;
+    const clearance = run.steps.find((s) => s.id === "clearance")!;
+    expect(clearance.detail).toContain("challenge cleared by cfsolve in 1.2 s");
+    expect(clearance.detail).toContain("cfsolve: clearance ok");
+    expect(run.servers[0].outcome).toBe("resolved");
+    expect(run.servers[0].reason).toContain("cfsolve: clearance ok");
+    expect(run.outcome).toBe("passed");
+  });
+
   it("hands the browser no cookie: the capture gets frames, a frame-error line and a signal only", async () => {
     const capture = vi.fn(async (_pageUrl: string, _adapter: HostAdapter, _opts: { onFrame: (f: { data: string; url: string }) => void; signal: AbortSignal }) => captureOf());
     startSelfTest({ id: "tt0241527", type: "movie" }, deps({ capture }));

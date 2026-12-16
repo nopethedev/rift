@@ -189,7 +189,28 @@ start_solver() {
   echo "solver: not ready after ${i} s (the token path is off; a row will ask for your click)"
 }
 
+# Name the Rust Cloudflare solver (`cfsolve`) in every container log. Even a missing binary prints a `cfsolve:` line:
+# the owner can tell at once which image is running and whether the source `/l` call will try it first.
+log_cfsolve() {
+  cfsolve_bin="${CFSOLVE_BIN:-/usr/local/bin/cfsolve}"
+  if [ ! -x "$cfsolve_bin" ]; then
+    echo "cfsolve: not installed ($cfsolve_bin is missing)"
+    return 0
+  fi
+  cfsolve_commit="${CFSOLVE_COMMIT:-}"
+  if [ -z "$cfsolve_commit" ] && [ -r /opt/cfsolve/COMMIT ]; then
+    cfsolve_commit=$(cat /opt/cfsolve/COMMIT 2>/dev/null || true)
+  fi
+  cfsolve_profile="${CFSOLVE_PROFILE:-/opt/cfsolve/profiles/safari-26-ios.json}"
+  if [ -r "$cfsolve_profile" ]; then
+    echo "cfsolve: installed ($cfsolve_bin, commit ${cfsolve_commit:-unknown}, profile safari-26-ios.json)"
+  else
+    echo "cfsolve: installed ($cfsolve_bin, commit ${cfsolve_commit:-unknown}; profile $cfsolve_profile is missing)"
+  fi
+}
+
 start_solver
+log_cfsolve
 
 # Keep this script as the parent so nothing outlives the app, and pass a stop signal on to every child.
 # Stop Xvfb and never wait on it for more than about 5 s (a stuck server must not hold the container open).

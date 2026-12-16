@@ -60,6 +60,45 @@ admin wizard  ──POST (start)──►  ffmpeg -c copy  ──►  <downloadD
 Cookies never go to the browser. `resolve` stores the stream and its headers in a server-side map for 15 minutes under a
 UUID; the wizard gets only the header names.
 
+## The source `/l` challenge uses cfsolve first (2026-12-16)
+
+The catalogue embed page (`WEB_DL_SOURCE_EMBED`) is **off by default**: it runs on the catalogue host, carries
+popup ads, and its inner iframe must not be tried ahead of the protected `/l` call. `WEB_DL_SOURCE_EMBED=on` re-enables
+the old embed path (the code stays behind that flag).
+
+The source API's protected `/l` call is tried first with [cfsolve](https://github.com/chris124567/cfsolve) (MIT), the
+Rust Cloudflare solver. `docker/webdl/Dockerfile` builds its `challenge` CLI in a throwaway
+`rust:1.98.0-bookworm` stage from pinned commit `044267b64ebf52c35fd0e8d1779e701b4d8a45cc` and copies the binary to
+`/usr/local/bin/cfsolve`, its Safari profile and answers to `/opt/cfsolve/profiles/`, and its licence to
+`/opt/cfsolve/LICENSE`. The Rust toolchain, CMake, LLVM and BoringSSL stay in that builder stage and never reach the
+runtime image.
+
+How one `/l` call runs:
+
+1. A direct request (with any cleared session cookie, else none) checks whether the endpoint answers JSON or a
+   Cloudflare 403 challenge (or a widget page).
+2. On a challenge, Rift runs `cfsolve --page <url> <empty-dir> --solve --fingerprint /opt/cfsolve/profiles/safari-26-ios.json`
+   (plus `--proxy <proxy>` when a source proxy is set), with the profile's Safari User-Agent. cfsolve fetches the
+   challenge page, clears it and prints `cf_clearance=<value>` (a Turnstile widget page prints the token instead).
+3. Rift fetches the real `/l` URL again with that cookie (or `&token=<token>` for a widget) and the **same** User-Agent
+   and IP: through the same proxy via `curl` when a proxy is configured, else with the plain fetch. The JSON is read
+   exactly as before and cached for the link TTL.
+4. If cfsolve is missing, off, or fails, the row and log say `cfsolve: failed (...)` and the existing browser +
+   EzSolver path runs unchanged; a later success keeps the cfsolve failure note in the row.
+
+Log and row lines to look for:
+
+- Container log at startup and at the top of `/admin/test`: `cfsolve: installed (/usr/local/bin/cfsolve, commit 044267b,
+  profile safari-26-ios.json)` (or `cfsolve: not installed (...)`).
+- Per call: `[webdl] source: solver: cfsolve: clearance ok`, `cfsolve: token ok`, or `cfsolve: failed (...)`.
+- The row's clearance step: `challenge cleared by cfsolve in N s · cfsolve: clearance ok`; a fallback row appends
+  `cfsolve: failed (...)`.
+
+Settings: `WEB_DL_CFSOLVE=off` (or `WEB_DL_SOLVER=off`) skips cfsolve; `CFSOLVE_BIN` and `CFSOLVE_PROFILE` override
+its paths; `CFSOLVE_TIMEOUT_S` (default 60, clamped 5–180) bounds one run. A source proxy (`WEB_DL_PROXY` or
+`WEB_DL_PROXY_<HOST>`) is passed to cfsolve and used by `curl` for the refetch, so the clearance cookie comes from the
+same address. `WEB_DL_SOURCE_EMBED=off` is set in the image; `on` restores the embed-first path.
+
 ## The Turnstile token comes from EzSolver (2026-12-14)
 
 Rift used to clear a Cloudflare challenge with its own clicker: a curved pointer path, a press ladder, a read-back of the

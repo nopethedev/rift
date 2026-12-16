@@ -143,6 +143,10 @@ describe("the challenge sentence a row shows", () => {
     ).toBe("challenge: unsolved after 90.0 s — waiting for cloudflare to clear itself (no checkbox on the page)");
     // A capture from before the classification keeps its old sentence.
     expect(challengeSentence({ state: "solved", how: "itself", seconds: 3.2 })).toBe("challenge cleared itself in 3.2 s");
+    // The Rust solver's clearance names itself in the row.
+    expect(
+      challengeSentence({ state: "solved", how: "cfsolve", seconds: 1.2, summary: "cfsolve: clearance ok" }),
+    ).toBe("challenge cleared by cfsolve in 1.2 s · cfsolve: clearance ok");
   });
 
   it("says whether NopeCHA is in the browser, in plain words", () => {

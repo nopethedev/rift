@@ -5,9 +5,11 @@
  *   GET {base}/s?tmdb=32726&season=1&episode=1&type=tv  → the same shape, for one episode
  *   GET {base}/l?key=_ot5l                             → { link: "https://voe.sx/e/…", host: "voe.sx", host_id: 48 }
  *
- * `{base}` is `WEB_DL_SOURCE_URL`, default `https://primesrc.me/api/v1`. Both calls go through the cleared browser session
- * (`sources/session.ts`): a 403 or a challenge page gets the same EzSolver / humanized-click path a video host gets. A
- * saved `cf_clearance` pair is only a seed for that browser, never the route itself.
+ * `{base}` is `WEB_DL_SOURCE_URL`, default `https://primesrc.me/api/v1`. The link call goes through the protected source
+ * session (`sources/session.ts`): cfsolve (the Rust Cloudflare solver) is tried first for a 403 challenge or widget; if
+ * it is missing or fails, the cleared browser session runs with EzSolver and the humanized-click path. The catalogue
+ * embed page is off by default (`WEB_DL_SOURCE_EMBED=on` re-enables it). A saved `cf_clearance` pair is only a seed,
+ * never the route itself.
  *
  * The page route is kept, and is off by default: open the item page the catalogue site renders, read its
  * `table.movie_version` rows, and follow the `/links/gos/<key>` link the page writes into each row. Two switches pick it:
@@ -69,6 +71,15 @@ export function sourceRouteMode(raw: string | undefined = process.env.WEB_DL_SOU
  * `true`, `yes`). Off by default: the api is the route, and a fallback nobody asked for is a second silent browser.
  */
 export function pageFallbackOn(raw: string | undefined = process.env.WEB_DL_SOURCE_PAGE_FALLBACK): boolean {
+  return ["1", "on", "true", "yes"].includes((raw ?? "").trim().toLowerCase());
+}
+
+/**
+ * The catalogue embed page is off by default: it lives on the catalogue host, carries popup ads, and its inner iframe link
+ * must never be tried ahead of the protected `/l` call. `WEB_DL_SOURCE_EMBED=on` (or `1`/`true`/`yes`) turns it back on;
+ * the code stays behind this flag.
+ */
+export function embedSourceOn(raw: string | undefined = process.env.WEB_DL_SOURCE_EMBED): boolean {
   return ["1", "on", "true", "yes"].includes((raw ?? "").trim().toLowerCase());
 }
 
@@ -616,10 +627,10 @@ export const primesrcProvider: SourceProvider = {
 
   async link(key, opts = {}) {
     const token = opts.token?.trim() || "";
-    // Preferred: open the source's own embed page (the page the player shows) and read the inner video-host iframe
-    // from it. The embed lives on the catalogue host and asks its own API from the same origin; only when it gives no
-    // host link does the protected `/l` call below run (with the solver when the challenge needs it).
-    if (opts.query && opts.serverName) {
+    // Off by default (`WEB_DL_SOURCE_EMBED=on` restores it): open the source's own embed page (the page the player
+    // shows) and read the inner video-host iframe from it. The embed has popup ads and must not run ahead of the
+    // protected `/l` call below, which now tries the Rust solver cfsolve first (with the browser + EzSolver fallback).
+    if (embedSourceOn() && opts.query && opts.serverName) {
       let embedUrl = "";
       try {
         embedUrl = primesrcEmbedUrl(opts.query, opts.serverName);

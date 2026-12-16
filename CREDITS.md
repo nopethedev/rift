@@ -8,6 +8,7 @@ licence. The same list is in the `## Credits` section of [README.md](README.md).
 | --- | --- | --- | --- |
 | [voE-dl](https://github.com/p4ul17/voe-dl) | p4ul17 | GPL-3.0 | The VoE extractor: the video-host image builds it from a pinned commit and Rift runs `python -m voe_dl` to resolve a VoE link and fetch the file. |
 | [EzSolver](https://github.com/ismoiloffS/EzSolver) | ismoiloff | MIT | The Cloudflare Turnstile solver: a real Chrome over `nodriver` answers a token for a sitekey. Vendored at `scripts/ezsolver/` from commit `5eefb00`, with its licence in `scripts/ezsolver/LICENSE`; see `scripts/ezsolver/VENDORED.md`. |
+| [cfsolve](https://github.com/chris124567/cfsolve) | Christopher Tarry (chris124567) | MIT | The Rust Cloudflare solver: the video-host image builds the `challenge` CLI from pinned commit `044267b` and installs it as `/usr/local/bin/cfsolve`. Rift runs it for a 403 challenge on the source `/l` call to get `cf_clearance` (or a Turnstile token), with the browser + EzSolver path as fallback. Its licence ships at `/opt/cfsolve/LICENSE`; the vendored crates under `vendor/` keep their own licences (MIT/Apache-2.0, BoringSSL's licence included). |
 | [Camoufox](https://camoufox.com/python) | daijro | MPL-2.0 | The patched Firefox that opens the video-host and source pages (fingerprint, humanized pointer, frames). |
 | [nodriver](https://github.com/UltrafunkAmsterdam/nodriver) | UltrafunkAmsterdam | AGPL-3.0 | The Chrome driver EzSolver drives to get a token. Pinned in `docker/webdl/base.Dockerfile`. |
 | [Next.js](https://github.com/vercel/next.js) | Vercel | MIT | The app: pages, routes and the API. |
@@ -35,6 +36,9 @@ licence. The same list is in the `## Credits` section of [README.md](README.md).
   notice that comes with voe-dl goes with it.
 - **EzSolver is MIT.** Its licence ships in `scripts/ezsolver/LICENSE` and goes
   with any copy of Rift.
+- **cfsolve is MIT.** The video-host image copies its licence to
+  `/opt/cfsolve/LICENSE` (with the commit in `/opt/cfsolve/COMMIT`); the source
+  is public at the link above.
 - **nodriver is AGPL-3.0** and runs as part of the EzSolver service in the
   video-host image. Its source is public at the link above.
 

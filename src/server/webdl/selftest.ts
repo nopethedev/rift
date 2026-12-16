@@ -25,6 +25,7 @@ import {
 } from "./concurrency";
 import { primesrcLinkUrl, primesrcProvider, primesrcSearchUrl } from "./sources/primesrc";
 import { describeRequestFailure } from "./sources/errors";
+import { cfsolveStatusLine } from "./sources/cfsolve";
 import { lookupRouteLabel, lookupServers, SOURCE_ROUTES, type SourceServer } from "./sources/types";
 import {
   WebdlError,
@@ -404,6 +405,8 @@ export function plainReason(message: string): string {
 }
 
 async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
+  // Name the Rust Cloudflare solver in the container log before any source call: the test image must be recognizable.
+  console.log(`[webdl] source: solver: ${cfsolveStatusLine()}`);
   const store = deps.store ?? defaultStore();
   // Frames go to the step that is running: the source step owns the source browser, the adapter step the host pages.
   const sink: FrameSink = {};
@@ -601,6 +604,13 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
         }
       }
       noteChallenge(state, sourceLink?.challenge);
+      // The row names the source solver that cleared `/l` (or failed before the browser fallback), in its own words.
+      const sourceSummary = sourceLink?.challenge?.summary?.trim() ?? "";
+      const sourceSolverNote = sourceSummary.startsWith("cfsolve:")
+        ? ` · ${sourceSummary}`
+        : sourceLink?.challenge?.how === "cfsolve" && sourceSummary
+          ? ` · cfsolve: ${sourceSummary}`
+          : "";
       const pageUrl = override || sourceLink!.link;
       // The page is known before the browser opens: a failed row can then offer a calibration on this page.
       state.servers[index] = { ...state.servers[index], pageUrl };
@@ -678,7 +688,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
         name: row.name,
         adapter: adapter.id,
         outcome: "resolved",
-        reason: `${clearanceTag} · ${picked.kind} · challenge ${capture.challenge}${capture.challengeClicked ? " · checkbox clicked" : ""}${calibrationNote}`,
+        reason: `${clearanceTag} · ${picked.kind} · challenge ${capture.challenge}${capture.challengeClicked ? " · checkbox clicked" : ""}${calibrationNote}${sourceSolverNote}`,
         mediaHost: new URL(picked.url).hostname,
         pageUrl,
         calibration: null,

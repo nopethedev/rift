@@ -26,6 +26,15 @@ import { defaultStore, getEntry, keys, putEntry, ttlFor, type CacheStore } from 
 import { WebdlError, isWebdlError, type FrameSink } from "../types";
 import { fetchWithClearance, persistSourceFailure } from "./http";
 import { describeRequestFailure, proxyForSource } from "./errors";
+import {
+  cfsolveAvailable,
+  cfsolveProfileUserAgent,
+  cfsolveTimeoutMs,
+  fetchWithCurlClearance,
+  runCfsolve,
+  sanitizeCfsolveText,
+  type CfsolveRun,
+} from "./cfsolve";
 import { fetchFailureCause, fetchFailureText, isChallengeBody, sourceFailureText, type JsonResponse, type PageJson } from "./types";
 import { CHALLENGE_IP_HINT, aimSentence, challengeKindNote, nopechaLine } from "../types";
 import { maskSourceUrl } from "../mask";
@@ -144,18 +153,20 @@ export function clearedEmptyError(
   url: string,
   facts: { status: number; contentType?: string; body: string },
   info: NonNullable<CaptureResult["challengeInfo"]>,
+  note = "",
 ): WebdlError {
+  const tail = note ? ` · ${note}` : "";
   // The challenge passed and then the browser's own request failed at network level: that is not an empty page.
   const cause = fetchFailureCause(facts);
   if (cause) {
     return new WebdlError(
-      `${fetchFailureText(url, cause)} · the challenge passed (${info.how} in ${info.seconds} s), then the request failed`,
+      `${fetchFailureText(url, cause)} · the challenge passed (${info.how} in ${info.seconds} s), then the request failed${tail}`,
       502,
       "source-fetch-failed",
     );
   }
   return new WebdlError(
-    `${sourceFailureText({ kind: "cleared-empty", url, ...facts })} · the challenge passed (${info.how} in ${info.seconds} s)`,
+    `${sourceFailureText({ kind: "cleared-empty", url, ...facts })} · the challenge passed (${info.how} in ${info.seconds} s)${tail}`,
     502,
     "source-cleared-empty",
   );
@@ -282,14 +293,19 @@ const captureFor = (deps: { capture?: SessionDeps["capture"]; session?: SessionD
     return live ? live.result : capturePage(options);
   });
 
-const remember = (origin: string, capture: CaptureResult): void => {
+const rememberPair = (origin: string, cookies: string, userAgent: string): void => {
+  if (!cookies.trim() && !userAgent.trim()) return;
   const previous = sessions.get(origin);
   sessions.set(origin, {
-    cookies: capture.cookies || previous?.cookies || "",
-    userAgent: capture.userAgent || previous?.userAgent || "",
+    cookies: cookies || previous?.cookies || "",
+    userAgent: userAgent || previous?.userAgent || "",
     plainHttp: previous?.plainHttp ?? false,
     at: Date.now(),
   });
+};
+
+const remember = (origin: string, capture: CaptureResult): void => {
+  rememberPair(origin, capture.cookies || "", capture.userAgent || "");
 };
 
 const readClearance = (deps: { clearance?: SessionDeps["clearance"] }) => (deps.clearance ?? (() => getClearance()))();
@@ -297,8 +313,11 @@ const dropClearance = (deps: { clear?: SessionDeps["clear"] }, status: number, u
   (deps.clear ?? ((s: number, u: string) => clearanceRejected(s, u)))(status, url);
 
 /**
- * A source API call that must happen inside a real page: open the URL itself (that is where Cloudflare asks for the
- * checkbox), clear the challenge, then read the answer from the document or ask for it again inside the page.
+ * A source API call that may happen inside a real page. cfsolve (the Rust solver) runs first when it is installed:
+ * a plain request finds a JSON answer or a challenge, cfsolve clears the challenge page, and the URL is fetched again
+ * with its clearance cookie and the matching UA/IP. When cfsolve is missing or fails, the browser path runs unchanged:
+ * open the URL itself (that is where Cloudflare asks for the checkbox), clear the challenge, then read the answer from
+ * the document or ask for it again inside the page (with EzSolver as the sidecar solver).
  * Cookies and UA come back so the caller can reuse them. A saved clearance pair is restored first; a 401/403 answer
  * deletes it and the normal challenge path runs once more without it.
  *
@@ -332,6 +351,10 @@ export async function fetchJsonFromPage(
     markUsed?: SessionDeps["markUsed"];
     /** The row's live browser: a stalled call pauses in it, so the owner's click reaches the same page. */
     session?: SessionDeps["session"];
+    /** Tests inject a fake cfsolve run, or false to skip the Rust solver. */
+    cfsolve?: CfsolveRun | false;
+    /** Tests inject the plain request cfsolve uses to find the challenge and refetch with the clearance. */
+    http?: (url: string, cookies: string, userAgent: string) => Promise<JsonResponse>;
   } = {},
 ): Promise<PageJson> {
   // A challenge page that will not clear must fail fast: the whole run waits on this call.
@@ -346,6 +369,8 @@ export async function fetchJsonFromPage(
   // Did the saved source click really run, and did the page then clear? The row says which, in plain words.
   let savedRan = false;
   let savedCleared = false;
+  // Why cfsolve did not answer, kept so the row and the log still name the solver that ran before the browser fallback.
+  let cfsolveNote = "";
 
   // A cleared answer kept a short while ago: no browser, no challenge. Only a JSON body is ever stored here.
   const kept = deps.cache === false ? null : await getEntry<CachedSourceAnswer>(cacheKey, store);
@@ -430,22 +455,34 @@ export async function fetchJsonFromPage(
   };
 
   /** A real answer: keep the host's cleared cookies, count the saved click, and store the JSON for the TTL. */
-  const accept = async (answer: PageJson, cap: CaptureResult): Promise<PageJson> => {
-    remember(origin, cap);
-    if (cap.calibrationUsed && saved) {
+  const accept = async (answer: PageJson, cap?: CaptureResult): Promise<PageJson> => {
+    if (cap) remember(origin, cap);
+    else rememberPair(origin, answer.cookies ?? "", answer.userAgent ?? "");
+    if (cap?.calibrationUsed && saved) {
       savedRan = true;
       savedCleared = cap.calibrationCleared !== false;
       await mark(saved.id).catch(() => {});
     }
-    if (deps.cache !== false && !isChallengeBody(answer.body, answer.status)) {
+    // cfsolve ran and did not answer: the browser fallback still carries that fact in its challenge summary.
+    const final: PageJson =
+      cfsolveNote && answer.challenge
+        ? {
+            ...answer,
+            challenge: {
+              ...answer.challenge,
+              summary: [cfsolveNote, answer.challenge.summary].filter((line): line is string => !!line).join(" · "),
+            },
+          }
+        : answer;
+    if (deps.cache !== false && !isChallengeBody(final.body, final.status)) {
       await putEntry<CachedSourceAnswer>(
         cacheKey,
-        { status: answer.status, body: answer.body, strategy: answer.strategy ?? "page", at: Date.now() },
+        { status: final.status, body: final.body, strategy: final.strategy ?? "page", at: Date.now() },
         ttlFor("link"),
         store,
       );
     }
-    return answer;
+    return final;
   };
 
   const caps: CaptureResult[] = [];
@@ -454,6 +491,105 @@ export async function fetchJsonFromPage(
   const rememberCookies = (c: CaptureResult) => {
     if ((c.cookies ?? "").trim()) remember(origin, c);
   };
+
+  // The Rust Cloudflare solver (cfsolve) runs first when it is installed: a direct request finds out whether the
+  // endpoint answers JSON or a challenge, cfsolve clears the challenge page and prints cf_clearance (or a token for
+  // a widget page), and the real URL is fetched again with that cookie/token and the profile's matching UA and IP.
+  // Any failure here falls through to the browser + EzSolver path unchanged; cfsolveNote makes the row say so.
+  const cfsolveSolver: CfsolveRun | undefined =
+    deps.cfsolve === false ? undefined : (deps.cfsolve ?? (cfsolveAvailable() ? runCfsolve : undefined));
+  if (cfsolveSolver) {
+    const proxy = proxyForSource(url);
+    const solverLog = (detail: string) => console.log(`[webdl] source: solver: cfsolve: ${detail}`);
+    const seedCookie = known?.cookies || preset?.cookie || "";
+    const seedUa = known?.userAgent || preset?.userAgent || cfsolveProfileUserAgent();
+    const cfsolveHttp: (u: string, c: string, ua: string) => Promise<JsonResponse> =
+      deps.http ??
+      (async (u, c, ua) => {
+        const timeout = Math.min(20_000, Math.max(2_000, left()));
+        return proxy
+          ? fetchWithCurlClearance(u, c, ua, proxy, { timeoutMs: timeout })
+          : fetchWithClearance(u, c, ua, { timeoutMs: timeout });
+      });
+    const isJsonAnswer = (hit: JsonResponse): boolean =>
+      hit.status >= 200 && hit.status < 300 && !isChallengeBody(hit.body, hit.status) && /^[[{]/.test(hit.body.trim());
+    const via = proxy ? " through the configured proxy" : "";
+    try {
+      solverLog(`trying ${maskSourceUrl(url)}${via}`);
+      const first = await cfsolveHttp(url, seedCookie, seedUa);
+      if (isJsonAnswer(first)) {
+        const reused = !!known?.cookies;
+        const presetOnly = !reused && !!preset?.cookie;
+        solverLog(reused ? "clearance reused (the source answered JSON)" : "no challenge needed (the source answered JSON)");
+        const answer: PageJson = {
+          status: first.status,
+          body: first.body,
+          cookies: seedCookie,
+          userAgent: seedUa,
+          strategy: reused ? "cfsolve-clearance" : presetOnly ? "clearance-http" : "cfsolve-direct",
+          clearance: presetOnly,
+          challenge: reused
+            ? { state: "solved", how: "cfsolve", seconds: 0, summary: "cfsolve: clearance reused" }
+            : { state: "none", how: "none", seconds: 0, summary: "no challenge (JSON directly)" },
+        };
+        return await accept(answer);
+      }
+      solverLog(`challenge page at ${maskSourceUrl(url)}${via}; starting cfsolve`);
+      const timeout = Math.max(2_000, Math.min(cfsolveTimeoutMs(), left() - 5_000));
+      const solved = await cfsolveSolver(url, { proxy, timeoutMs: timeout });
+      if (solved.ok && solved.kind === "clearance" && solved.cookie) {
+        const ua = solved.userAgent || seedUa;
+        const second = await cfsolveHttp(url, solved.cookie, ua);
+        if (isJsonAnswer(second)) {
+          solverLog("clearance ok");
+          const answer: PageJson = {
+            status: second.status,
+            body: second.body,
+            cookies: solved.cookie,
+            userAgent: ua,
+            strategy: "cfsolve",
+            challenge: { state: "solved", how: "cfsolve", seconds: solved.seconds, summary: "cfsolve: clearance ok" },
+          };
+          return await accept(answer);
+        }
+        const why = `clearance returned HTTP ${second.status}${isChallengeBody(second.body, second.status) ? " challenge" : " non-JSON"}`;
+        cfsolveNote = `cfsolve: failed (${why})`;
+        solverLog(`failed (${why})`);
+      } else if (solved.ok && solved.kind === "token" && solved.token) {
+        const ua = solved.userAgent || seedUa;
+        const tokenUrl = `${url}${url.includes("?") ? "&" : "?"}token=${encodeURIComponent(solved.token)}`;
+        const second = await cfsolveHttp(tokenUrl, "", ua);
+        if (isJsonAnswer(second)) {
+          solverLog("token ok");
+          const answer: PageJson = {
+            status: second.status,
+            body: second.body,
+            cookies: "",
+            userAgent: ua,
+            strategy: "cfsolve-token",
+            challenge: { state: "solved", how: "cfsolve", seconds: solved.seconds, summary: "cfsolve: token ok" },
+          };
+          return await accept(answer);
+        }
+        const why = `token returned, endpoint answered HTTP ${second.status}${isChallengeBody(second.body, second.status) ? " challenge" : " non-JSON"}`;
+        cfsolveNote = `cfsolve: failed (${why})`;
+        solverLog(`failed (${why})`);
+      } else if (solved.kind === "skipped") {
+        solverLog(`${solved.detail || "skipped"}; using the browser + EzSolver path`);
+      } else {
+        const detail = solved.ok
+          ? "failed (cfsolve returned no usable clearance or token)"
+          : solved.detail || "failed (no clearance or token)";
+        cfsolveNote = `cfsolve: ${detail.startsWith("failed") ? detail : `failed (${detail})`}`;
+        solverLog(cfsolveNote.slice("cfsolve: ".length));
+      }
+    } catch (error) {
+      const why = sanitizeCfsolveText(error instanceof Error ? error.message : String(error)) || "unknown error";
+      cfsolveNote = `cfsolve: failed (${why})`;
+      solverLog(`failed (${why})`);
+    }
+  }
+
   let cap = await run(preset);
   logSolver(cap);
   rememberCookies(cap);
@@ -526,8 +662,9 @@ export async function fetchJsonFromPage(
   // the browser's own cause in plain words.
   const cleared = clearedIn(caps);
   const fetchCause = fetchFailureCause(facts);
+  const solverLine = cfsolveNote ? ` · ${cfsolveNote}` : "";
   if (fetchCause) {
-    const sentence = `${fetchFailureText(url, fetchCause)}${cleared ? ` · the challenge passed (${cleared.how} in ${cleared.seconds} s), then the request failed` : ""}${savedLine}`;
+    const sentence = `${fetchFailureText(url, fetchCause)}${cleared ? ` · the challenge passed (${cleared.how} in ${cleared.seconds} s), then the request failed` : ""}${savedLine}${solverLine}`;
     console.log(`[webdl] source: ${sentence}`);
     throw new WebdlError(sentence, 502, "source-fetch-failed");
   }
@@ -537,12 +674,13 @@ export async function fetchJsonFromPage(
     console.log(
       `[webdl] source: cleared, page empty at ${maskSourceUrl(url)}: the challenge passed (${cleared.how} in ${cleared.seconds} s) and the page carried no answer`,
     );
-    throw clearedEmptyError(url, facts, cleared);
+    throw clearedEmptyError(url, facts, cleared, cfsolveNote);
   }
   const sentence =
     `challenge: unsolved after ${seconds} s — ` +
     sourceFailureText({ kind: "challenge", url, ...facts, cause: `${kindNote ?? click}${tried}${withPair}`, hint }) +
-    savedLine;
+    savedLine +
+    solverLine;
   console.log(`[webdl] source: ${sentence}`);
   throw new WebdlError(sentence, 502, "source-challenge");
 }

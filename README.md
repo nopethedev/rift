@@ -270,6 +270,7 @@ Rift is built on other people's work. One line per project; the licence texts an
 
 - [voE-dl](https://github.com/p4ul17/voe-dl) by p4ul17 (GPL-3.0): the VoE extractor that resolves and fetches a VoE link.
 - [EzSolver](https://github.com/ismoiloffS/EzSolver) by ismoiloff (MIT): the Cloudflare Turnstile solver, vendored at `scripts/ezsolver/` from commit `5eefb00`.
+- [cfsolve](https://github.com/chris124567/cfsolve) by Christopher Tarry (MIT): the Rust Cloudflare solver, built into the video-host image from commit `044267b` as `/usr/local/bin/cfsolve` for the source `/l` challenge.
 - [Camoufox](https://camoufox.com/python) by daijro (MPL-2.0): the patched Firefox that opens the host pages.
 - [nodriver](https://github.com/UltrafunkAmsterdam/nodriver) by UltrafunkAmsterdam (AGPL-3.0): the Chrome driver EzSolver uses for a token.
 - [Next.js](https://github.com/vercel/next.js) by Vercel (MIT): the app, its routes and its API.

@@ -24,6 +24,7 @@ import { webdlConfig } from "./config";
 import { camoufoxPython, capturePage, engineStatus, nopechaStatus } from "./engine";
 import { boxSummary, readBoxSize } from "./resources";
 import { solverHealth, solverLine } from "./solver";
+import { cfsolveStatusLine } from "./sources/cfsolve";
 import { resolveHostUrl } from "./resolve";
 import { downloadFile } from "./transfer";
 import { startHostDownload } from "./manager";
@@ -46,8 +47,9 @@ export interface SelfCheckEnv {
   /** Is the NopeCHA addon in the browser profile: "loaded from <path>" or "not loaded (<why>)". */
   nopecha: string;
   /**
-   * The Turnstile token path: `solver: healthy (0 solving, 0 queued) at http://127.0.0.1:8191`, or why it is not there
-   * (`solver: not answering at …`, `solver: turned off (WEB_DL_SOLVER=off)`). Read before a row needs a token.
+   * The token and Cloudflare-solver paths: `solver: healthy (0 solving, 0 queued) at http://127.0.0.1:8191 · cfsolve:
+   * installed (…)`, or why one is not there (`solver: not answering at …`, `cfsolve: not installed (…)`). Read before a
+   * row needs a token or clearance.
    */
   solver: string;
   /** The container's memory and /dev/shm, and the one sentence when it cannot hold a browser. */
@@ -175,9 +177,10 @@ export async function detectEnvironment(): Promise<SelfCheckEnv> {
       const st = nopechaStatus();
       return st.loaded ? `loaded · ${st.detail}` : `not loaded · ${st.detail}`;
     })(),
-    // The token the downloader needs when a page shows a Turnstile comes from the EzSolver service in this container.
-    // One line, so a row that failed on a token can be read against whether the service was there at all.
-    solver: solverLine(await solverHealth()),
+    // The token the downloader needs when a page shows a Turnstile comes from the EzSolver service in this container;
+    // the source `/l` challenge is tried first with the Rust solver cfsolve. One line, so a row that failed on a challenge
+    // can be read against whether each solver was there at all.
+    solver: `${solverLine(await solverHealth())} · ${cfsolveStatusLine()}`,
     // The same guard the browser start uses: a small box is named here, before a check wastes a browser on it.
     box: boxSummary(readBoxSize(), selfCheckPath() !== "headed"),
     commit,

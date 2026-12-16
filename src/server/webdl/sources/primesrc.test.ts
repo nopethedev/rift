@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { embedHostLink, primesrcEmbedUrl, primesrcProvider, primesrcLinkUrl, primesrcSearchUrl } from "./primesrc";
+import { embedHostLink, embedSourceOn, primesrcEmbedUrl, primesrcProvider, primesrcLinkUrl, primesrcSearchUrl } from "./primesrc";
 import { isChallengeBody } from "./types";
 import { CHALLENGE_HTML, MOVIE_LINK, MOVIE_SEARCH, SOURCE_BASE, TV_LINK, TV_SEARCH, fakeJsonFetch, ok } from "./fixtures";
 import { mapSourceServers, adapterForSourceName } from "../hosts";
@@ -12,16 +12,20 @@ const tvLinkUrl = `${SOURCE_BASE}/l?key=wKBWM`;
 describe("PrimeSrc provider", () => {
   const previous = process.env.WEB_DL_SOURCE_URL;
   const previousCatalogue = process.env.WEB_DL_CATALOGUE_URL;
+  const previousEmbed = process.env.WEB_DL_SOURCE_EMBED;
   beforeEach(() => {
     process.env.WEB_DL_SOURCE_URL = SOURCE_BASE;
     process.env.WEB_DL_CATALOGUE_URL = "https://primewire.channel";
     delete process.env.WEB_DL_SOURCE_ROUTE;
+    delete process.env.WEB_DL_SOURCE_EMBED;
   });
   afterEach(() => {
     if (previous === undefined) delete process.env.WEB_DL_SOURCE_URL;
     else process.env.WEB_DL_SOURCE_URL = previous;
     if (previousCatalogue === undefined) delete process.env.WEB_DL_CATALOGUE_URL;
     else process.env.WEB_DL_CATALOGUE_URL = previousCatalogue;
+    if (previousEmbed === undefined) delete process.env.WEB_DL_SOURCE_EMBED;
+    else process.env.WEB_DL_SOURCE_EMBED = previousEmbed;
   });
 
   it("looks a movie up by IMDb id and reads the servers", async () => {
@@ -183,7 +187,25 @@ describe("PrimeSrc provider", () => {
     expect(() => primesrcEmbedUrl({ type: "tv" })).toThrow(/TMDb or IMDb id/);
   });
 
-  it("prefers the host iframe from the embed page and skips the link endpoint", async () => {
+  it("leaves the embed off by default and asks the link endpoint first", async () => {
+    expect(embedSourceOn()).toBe(false);
+    expect(embedSourceOn("off")).toBe(false);
+    expect(embedSourceOn("on")).toBe(true);
+    const embedPage = vi.fn(async () => null);
+    const fetchJson = vi.fn(fakeJsonFetch({ [movieLinkUrl]: ok(MOVIE_LINK) }));
+    const link = await primesrcProvider.link("_ot5l", {
+      query: { type: "movie", imdbId: "tt0110357" },
+      serverName: "Voe",
+      embedPage,
+      fetchJson,
+    });
+    expect(embedPage).not.toHaveBeenCalled();
+    expect(fetchJson).toHaveBeenCalledWith(movieLinkUrl);
+    expect(link.link).toBe("https://voe.sx/e/t3isw0ddjm9v");
+  });
+
+  it("prefers the host iframe from the embed page when WEB_DL_SOURCE_EMBED=on", async () => {
+    process.env.WEB_DL_SOURCE_EMBED = "on";
     const embedUrls: string[] = [];
     const fetchJson = vi.fn(fakeJsonFetch({ [movieLinkUrl]: ok(MOVIE_LINK) }));
     const link = await primesrcProvider.link("_ot5l", {
@@ -211,6 +233,7 @@ describe("PrimeSrc provider", () => {
   });
 
   it("falls back to the link endpoint when the embed gives no host link", async () => {
+    process.env.WEB_DL_SOURCE_EMBED = "on";
     const fetchJson = vi.fn(fakeJsonFetch({ [movieLinkUrl]: ok(MOVIE_LINK) }));
     const link = await primesrcProvider.link("_ot5l", {
       query: { type: "movie", imdbId: "tt0110357" },

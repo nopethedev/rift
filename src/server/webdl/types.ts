@@ -123,8 +123,8 @@ export type ChallengeKind = "self" | "widget" | "image" | "unknown";
  */
 export interface ChallengeInfo {
   state: "none" | "solved" | "unsolved" | "unknown";
-  /** `none` = no challenge page, `itself` = it cleared on its own, `click` = it cleared after a click, `unsolved`. */
-  how: "none" | "itself" | "click" | "unsolved" | "unknown";
+  /** `none` = no challenge page, `itself` = it cleared on its own, `click` = it cleared after a click, `cfsolve` = the Rust solver cleared it, `unsolved`. */
+  how: "none" | "itself" | "click" | "cfsolve" | "unsolved" | "unknown";
   seconds: number;
   /** What the page showed: a clickable tick box, a self-resolving interstitial, or an image puzzle. */
   kind?: ChallengeKind;
@@ -290,6 +290,7 @@ function challengeOutcome(info: ChallengeInfo, took: string): string {
           : "the browser's humanizer clicked it, cleared after";
       return `challenge: ${info.note} — ${how} ${took}`;
     }
+    if (info.how === "cfsolve") return `challenge: ${info.note} — cleared by cfsolve after ${took}`;
     return `challenge: ${info.note} — cleared after ${took}`;
   }
   switch (info.how) {
@@ -297,6 +298,8 @@ function challengeOutcome(info: ChallengeInfo, took: string): string {
       return `challenge cleared itself in ${took}`;
     case "click":
       return `challenge cleared after the click in ${took}`;
+    case "cfsolve":
+      return `challenge cleared by cfsolve in ${took}`;
     case "none":
       return `no challenge page: the browser went straight through in ${took}`;
     case "unsolved":
