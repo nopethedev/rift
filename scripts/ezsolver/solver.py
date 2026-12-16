@@ -110,8 +110,18 @@ async def start_browser(profile_dir: Optional[str] = None) -> uc.Browser:
     )
 
 
-async def solve_on_page(page: uc.Tab, sitekey: str, siteurl: str, timeout: int = 45) -> str:
-    """Solve Cloudflare Turnstile on a given page/tab."""
+async def solve_on_page(page: uc.Tab, sitekey: str, siteurl: str, timeout: int = 45, action: str = "", cdata: str = "") -> str:
+    """Solve Cloudflare Turnstile on a given page/tab.
+
+    `action` and `cdata` are optional Turnstile render options passed by Rift's sidecar when the challenge page
+    carried them: Cloudflare's managed challenge checks the token against the widget's own action and cData.
+    """
+    opts_extra = ""
+    if action:
+        opts_extra += f",\n                    action: {json.dumps(action)}"
+    if cdata:
+        opts_extra += f",\n                    cData: {json.dumps(cdata)}"
+    safe_sitekey = json.dumps(sitekey)
     await page.get(siteurl)
 
     # 1. Clean HTML, halt background network activity, and intercept attachShadow
@@ -137,7 +147,7 @@ async def solve_on_page(page: uc.Tab, sitekey: str, siteurl: str, timeout: int =
 
             window._tsLoad = function () {{
                 turnstile.render('#_ts_box', {{
-                    sitekey: '{sitekey}',
+                    sitekey: {safe_sitekey}{opts_extra},
                     callback: function(token) {{ window._tsToken = token; }},
                     'error-callback': function(code) {{ window._tsError = code; }}
                 }});
@@ -267,20 +277,20 @@ async def solve_on_page(page: uc.Tab, sitekey: str, siteurl: str, timeout: int =
     raise TimeoutError(f"Turnstile token not obtained within {timeout}s")
 
 
-async def _solve(sitekey: str, siteurl: str, timeout: int) -> str:
+async def _solve(sitekey: str, siteurl: str, timeout: int, action: str = "", cdata: str = "") -> str:
     browser = await start_browser()
     try:
         page = await browser.get("about:blank")
-        return await solve_on_page(page, sitekey, siteurl, timeout)
+        return await solve_on_page(page, sitekey, siteurl, timeout, action, cdata)
     finally:
         browser.stop()
 
 
-def solve(sitekey: str, siteurl: str, timeout: int = 45) -> str:
+def solve(sitekey: str, siteurl: str, timeout: int = 45, action: str = "", cdata: str = "") -> str:
     import warnings
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return asyncio.run(_solve(sitekey, siteurl, timeout))
+        return asyncio.run(_solve(sitekey, siteurl, timeout, action, cdata))
 
 
 if __name__ == "__main__":

@@ -306,6 +306,13 @@ const dropClearance = (deps: { clear?: SessionDeps["clear"] }, status: number, u
  * automatic attempt, a stall can be handed to him, and the call is retried once with the cookies that run exported.
  * The cleared answer is kept for the link TTL; a challenge page is never kept.
  */
+/** Echo the sidecar's EzSolver lines to the container log, so `[webdl]` shows when the solver was asked and what it said. */
+function logSolver(cap: CaptureResult): void {
+  for (const line of cap.log ?? []) {
+    if (/^solver:/.test(String(line))) console.log(`[webdl] source: ${String(line)}`);
+  }
+}
+
 export async function fetchJsonFromPage(
   url: string,
   deps: {
@@ -448,6 +455,7 @@ export async function fetchJsonFromPage(
     if ((c.cookies ?? "").trim()) remember(origin, c);
   };
   let cap = await run(preset);
+  logSolver(cap);
   rememberCookies(cap);
   caps.push(cap);
   let used = !!preset;
@@ -461,6 +469,7 @@ export async function fetchJsonFromPage(
       await dropClearance(deps, status, url);
       used = false;
       cap = await run(null);
+      logSolver(cap);
       rememberCookies(cap);
       caps.push(cap);
       answer = read(cap, used);
@@ -472,6 +481,7 @@ export async function fetchJsonFromPage(
   const sessionCookies = cap.cookies.trim();
   if (sessionCookies && budgetMs - (Date.now() - started) > 3_000) {
     cap = await run(null, { cookies: sessionCookies, userAgent: cap.userAgent });
+    logSolver(cap);
     rememberCookies(cap);
     caps.push(cap);
     answer = read(cap, used);
@@ -529,13 +539,12 @@ export async function fetchJsonFromPage(
     );
     throw clearedEmptyError(url, facts, cleared);
   }
-  throw new WebdlError(
+  const sentence =
     `challenge: unsolved after ${seconds} s — ` +
-      sourceFailureText({ kind: "challenge", url, ...facts, cause: `${kindNote ?? click}${tried}${withPair}`, hint }) +
-      savedLine,
-    502,
-    "source-challenge",
-  );
+    sourceFailureText({ kind: "challenge", url, ...facts, cause: `${kindNote ?? click}${tried}${withPair}`, hint }) +
+    savedLine;
+  console.log(`[webdl] source: ${sentence}`);
+  throw new WebdlError(sentence, 502, "source-challenge");
 }
 
 export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = {}): Promise<SourceJson> {
@@ -588,6 +597,7 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   const savedLine = (...caps: Array<CaptureResult | null>): string =>
     caps.some((cap) => cap?.calibrationUsed) ? ` · ${SOURCE_CLICK_STILL_UP}` : "";
   const one = await d.capture({ url, origin, strategies: ["same-context"], cookies: seedCookie, userAgent: seedUa, timeoutMs: left(), ...sink, ...shared });
+  logSolver(one);
   log.push(...one.log.slice(-6));
   remember(origin, one);
   await keepCleared(one);
@@ -639,6 +649,7 @@ export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = 
   let three: CaptureResult | null = null;
   if (budget - (Date.now() - startedAt) >= 2_000) {
     three = await d.capture({ url, origin, strategies: ["navigate"], cookies: session.cookies, timeoutMs: left(), ...sink, ...shared });
+    if (three) logSolver(three);
   } else {
     log.push("strategy 3 (navigate) skipped: the challenge budget ran out");
   }

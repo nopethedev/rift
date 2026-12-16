@@ -5,6 +5,7 @@ Listens on http://0.0.0.0:8191 (or PORT env var).
 
 POST /solve
   Body (JSON): {"sitekey": "...", "siteurl": "https://example.com"}
+               optional: {"action": "...", "cdata": "...", "timeout": 45}
   Response:    {"token": "...", "elapsed": 4.23}
                {"error": "..."} on failure
 
@@ -60,16 +61,16 @@ class PersistentSolver:
         self._browser = await start_browser()
         self._page = await self._browser.get("about:blank")
 
-    def solve(self, sitekey: str, siteurl: str, timeout: int = 45) -> str:
+    def solve(self, sitekey: str, siteurl: str, timeout: int = 45, action: str = "", cdata: str = "") -> str:
         with self._lock:
             fut = asyncio.run_coroutine_threadsafe(
-                self._solve_async(sitekey, siteurl, timeout), self._loop
+                self._solve_async(sitekey, siteurl, timeout, action, cdata), self._loop
             )
             return fut.result(timeout=timeout + 10)
 
-    async def _solve_async(self, sitekey: str, siteurl: str, timeout: int) -> str:
+    async def _solve_async(self, sitekey: str, siteurl: str, timeout: int, action: str = "", cdata: str = "") -> str:
         try:
-            token = await solve_on_page(self._page, sitekey, siteurl, timeout)
+            token = await solve_on_page(self._page, sitekey, siteurl, timeout, action, cdata)
             await self._page.get("about:blank")
             return token
         except Exception:
@@ -147,6 +148,8 @@ class Handler(BaseHTTPRequestHandler):
 
         sitekey = payload.get("sitekey", "").strip()
         siteurl = payload.get("siteurl", "").strip()
+        action = str(payload.get("action") or "").strip()
+        cdata = str(payload.get("cdata") or "").strip()
         timeout = int(payload.get("timeout", 45))
 
         if not sitekey or not siteurl:
@@ -168,8 +171,11 @@ class Handler(BaseHTTPRequestHandler):
 
         t0 = time.time()
         try:
-            print(f"[service] solving sitekey={sitekey!r} url={siteurl!r} (active={_active_count})")
-            token = _solver.solve(sitekey, siteurl, timeout=timeout)
+            print(
+                f"[service] solving sitekey={sitekey!r} url={siteurl!r} "
+                f"action={action!r} cdata={'set' if cdata else 'none'} (active={_active_count})"
+            )
+            token = _solver.solve(sitekey, siteurl, timeout=timeout, action=action, cdata=cdata)
             elapsed = round(time.time() - t0, 2)
             print(f"[service] solved in {elapsed}s  token={token[:20]}...")
             self.send_json(200, {"token": token, "elapsed": elapsed})

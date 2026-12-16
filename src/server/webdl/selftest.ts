@@ -400,7 +400,7 @@ export function plainReason(message: string): string {
     .replace(/\s+/g, " ")
     .trim()
     .split(/(?<=\.)\s+/)[0];
-  return (first.length > 220 ? `${first.slice(0, 217)}…` : first).replace(/\.$/, "");
+  return (first.length > 300 ? `${first.slice(0, 297)}…` : first).replace(/\.$/, "");
 }
 
 async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {

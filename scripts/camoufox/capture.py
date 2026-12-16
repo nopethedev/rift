@@ -42,7 +42,7 @@ import shutil
 import sys
 import threading
 import time
-from urllib.parse import quote, urlparse, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlparse, urlsplit, urlunsplit
 
 # The solver client is the sibling folder `scripts/ezsolver`. A missing one is a sentence in the row, never an import
 # crash: without it a challenge waits for the owner's own click, and everything else still runs.
@@ -407,6 +407,75 @@ SHADOW_HOOK_JS = """
 })();
 """
 
+# Cloudflare's managed challenge submits the token through the callback passed to `window.turnstile.render()`; the hidden
+# `cf-turnstile-response` field is never read and there is no form or `data-callback` attribute. This hook runs before any
+# page script, catches the Turnstile SDK's `api.js?onload=<name>` callback, and wraps `turnstile.render` so every render
+# call (with its callback, sitekey, action and cData) is kept for the token injector and the sitekey reader.
+TURNSTILE_HOOK_JS = r"""
+(() => {
+  if (window.__riftTurnstileHook) return;
+  window.__riftTurnstileHook = true;
+  window.__riftTsRenders = window.__riftTsRenders || [];
+  const wrapRender = () => {
+    try {
+      const t = window.turnstile;
+      if (!t || typeof t.render !== 'function' || t.render.__riftWrapped) return false;
+      const orig = t.render;
+      t.render = function(target, opts) {
+        try { window.__riftTsRenders.push({ target: String(target), opts: opts || null }); } catch (e) {}
+        return orig.apply(this, arguments);
+      };
+      t.render.__riftWrapped = true;
+      return true;
+    } catch (e) { return false; }
+  };
+  const seen = new Set();
+  const hookScript = (el) => {
+    try {
+      if (!el || el.tagName !== 'SCRIPT') return;
+      const src = String(el.src || (el.getAttribute ? el.getAttribute('src') : '') || '');
+      if (!/challenges\.cloudflare\.com\/turnstile\/v0\//.test(src) || !/[?&]onload=/.test(src)) return;
+      if (seen.has(src)) return;
+      seen.add(src);
+      const m = /[?&]onload=([^&#]+)/.exec(src);
+      const name = m ? decodeURIComponent(m[1]) : '';
+      if (name && typeof window[name] === 'function' && !window[name].__riftWrapped) {
+        const orig = window[name];
+        const wrapped = function() {
+          wrapRender();
+          return orig.apply(this, arguments);
+        };
+        wrapped.__riftWrapped = true;
+        try { window[name] = wrapped; } catch (e) {}
+      }
+    } catch (e) {}
+  };
+  try {
+    const scan = (root) => {
+      try { if (root && root.querySelectorAll) root.querySelectorAll('script').forEach(hookScript); } catch (e) {}
+    };
+    scan(document);
+    const mo = new MutationObserver((muts) => {
+      for (const m of muts) {
+        for (const n of m.addedNodes || []) {
+          if (n && n.nodeType === 1) {
+            if (n.tagName === 'SCRIPT') hookScript(n);
+            scan(n);
+          }
+        }
+        if (m.type === 'attributes' && m.target && m.target.tagName === 'SCRIPT') hookScript(m.target);
+      }
+    });
+    mo.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+  } catch (e) {}
+  let tries = 0;
+  const timer = setInterval(() => {
+    tries += 1;
+    if (wrapRender() || tries > 240) clearInterval(timer);
+  }, 250);
+})();
+"""
+
 
 async def install_pointer(page) -> None:
     """Draw the ring the owner sees in every frame. Never raises: a page without a body just has no ring yet."""
@@ -418,12 +487,33 @@ async def install_pointer(page) -> None:
 
 
 async def install_shadow_hook(page) -> None:
-    """Keep every shadow root the page creates readable, so the challenge widget inside a closed one is not invisible."""
+    """Install the shadow-root and Turnstile hooks in the page context and every child frame.
+
+    A context-level init script runs in every document and iframe before the page's own scripts, including Cloudflare's
+    challenge frame. The immediate evaluate covers documents already open; a frame that is still navigating is retried by
+    the init scripts on its next document.
+    """
+    scripts = (SHADOW_HOOK_JS, TURNSTILE_HOOK_JS)
     try:
-        await page.add_init_script(SHADOW_HOOK_JS)
-        await page.evaluate(SHADOW_HOOK_JS)
-    except Exception:  # noqa: BLE001 - a page that refuses the hook still runs the light-DOM path
+        context = page.context
+        for script in scripts:
+            try:
+                await context.add_init_script(script)
+            except Exception:  # noqa: BLE001 - a context that refuses one hook still gets the page hook
+                pass
+    except Exception:  # noqa: BLE001
         pass
+    for script in scripts:
+        try:
+            await page.add_init_script(script)
+        except Exception:  # noqa: BLE001 - a page that refuses the hook still runs the light-DOM path
+            pass
+    for place in [page] + _child_frames(page):
+        for script in scripts:
+            try:
+                await place.evaluate(script)
+            except Exception:  # noqa: BLE001 - a frame mid-navigation has no document yet
+                pass
 
 
 # Where the ring last sat, as a fraction of the frame. It is only ever written from a position the browser itself
@@ -1805,18 +1895,40 @@ TURNSTILE_SITEKEY_JS = r"""
     const path = /\/(0x4[A-Za-z0-9_-]{10,})(?:[/?#]|$)/.exec(text);
     return path ? path[1] : '';
   };
+  const renders = [];
+  try {
+    for (const item of (window.__riftTsRenders || [])) {
+      if (item && item.opts) renders.push(item.opts);
+    }
+  } catch (e) {}
+  const withExtra = (key, from) => {
+    let opts = null;
+    for (const o of renders) {
+      if (clean(o.sitekey) === key) { opts = o; break; }
+    }
+    return {
+      sitekey: key,
+      from: from,
+      action: clean(opts && opts.action),
+      cdata: clean(opts && (opts.cData || opts.cdata)),
+    };
+  };
   for (const el of deep('[data-sitekey]')) {
     const key = clean(el.getAttribute ? el.getAttribute('data-sitekey') : '');
-    if (key) return { sitekey: key, from: 'a data-sitekey on the page' };
+    if (key) return withExtra(key, 'a data-sitekey on the page');
   }
   for (const frame of deep('iframe')) {
     const key = keyFromUrl(frame.src || (frame.getAttribute ? frame.getAttribute('src') : ''));
-    if (key) return { sitekey: key, from: 'the challenge frame URL' };
+    if (key) return withExtra(key, 'the challenge frame URL');
+  }
+  for (const o of renders) {
+    const key = clean(o.sitekey);
+    if (key) return withExtra(key, "the Turnstile widget's own render options");
   }
   const options = window._cf_chl_opt || {};
   for (const name of ['sitekey', 'turnstileSitekey', 'chlApiWidgetId']) {
     const key = clean(options[name]);
-    if (key) return { sitekey: key, from: '_cf_chl_opt' };
+    if (key) return withExtra(key, '_cf_chl_opt');
   }
   return {};
 }
@@ -1827,7 +1939,7 @@ TURNSTILE_SITEKEY_JS = r"""
 INJECT_TOKEN_JS = """
 () => {
   const token = __TOKEN__;
-  const out = { fields: 0, callbacks: [], submitted: false };
+  const out = { fields: 0, callbacks: [], submitted: false, widgets: 0 };
   const deep = (selector) => {
     try {
       if (typeof window.__riftDeepAll === 'function') return window.__riftDeepAll(selector);
@@ -1855,6 +1967,23 @@ INJECT_TOKEN_JS = """
       }
     }
   }
+  const seenOpts = new Set();
+  try {
+    for (const item of (window.__riftTsRenders || [])) {
+      const opts = item && item.opts;
+      if (!opts || seenOpts.has(opts)) continue;
+      seenOpts.add(opts);
+      out.widgets += 1;
+      if (typeof opts.callback === 'function') {
+        try {
+          opts.callback(token);
+          out.callbacks.push('the Turnstile widget callback');
+        } catch (error) {
+          out.callbackError = String((error && error.message) || error).split('\n')[0].slice(0, 160);
+        }
+      }
+    }
+  } catch (e) {}
   if (out.fields) {
     let form = null;
     for (const field of fields) {
@@ -1878,28 +2007,91 @@ INJECT_TOKEN_JS = """
 """
 
 
-async def turnstile_sitekey(page) -> tuple[str, str]:
-    """The page's own Turnstile sitekey, and where it was read. `("", "")` when the page carries none."""
+SITEKEY_URL_RE = re.compile(r"/(0x4[A-Za-z0-9_-]{10,})(?:[/?#]|$)")
+
+
+def sitekey_from_url(url: str) -> str:
+    """The Turnstile sitekey carried by a challenge frame URL, or "" when it has none."""
+    text = str(url or "")
+    match = re.search(r"[?&]sitekey=([^&#]+)", text)
+    if match:
+        try:
+            return unquote(match.group(1))
+        except Exception:  # noqa: BLE001
+            return match.group(1)
+    match = SITEKEY_URL_RE.search(text)
+    return match.group(1) if match else ""
+
+
+async def turnstile_sitekey(page) -> tuple[str, str, str, str]:
+    """The page's Turnstile sitekey, where it was read, and the widget's action/cdata for EzSolver.
+
+    Reads the main frame (deep through closed shadow roots), then every child frame and its URL: Cloudflare's managed
+    challenge keeps the widget in a cross-origin `challenges.cloudflare.com` iframe whose URL carries the sitekey.
+    `("", "", "", "")` when the page carries none.
+    """
+    def unpack(found: object) -> tuple[str, str, str, str] | None:
+        if not isinstance(found, dict):
+            return None
+        key = str(found.get("sitekey") or "").strip()
+        if not key:
+            return None
+        return (
+            key,
+            str(found.get("from") or "the page"),
+            str(found.get("action") or "").strip(),
+            str(found.get("cdata") or "").strip(),
+        )
+
     try:
-        found = await page.evaluate(TURNSTILE_SITEKEY_JS)
+        found = unpack(await page.evaluate(TURNSTILE_SITEKEY_JS))
+        if found:
+            return found
     except Exception:  # noqa: BLE001 - a page that refuses the script simply has no sitekey to offer
-        return "", ""
-    if not isinstance(found, dict):
-        return "", ""
-    key = str(found.get("sitekey") or "").strip()
-    if not key:
-        return "", ""
-    return key, str(found.get("from") or "the page")
+        pass
+    for frame in _child_frames(page):
+        try:
+            found = unpack(await frame.evaluate(TURNSTILE_SITEKEY_JS))
+            if found:
+                return found
+        except Exception:  # noqa: BLE001 - a frame that is navigating or closed has no document to read
+            continue
+    for frame in _child_frames(page):
+        try:
+            key = sitekey_from_url(frame.url or "")
+        except Exception:  # noqa: BLE001
+            key = ""
+        if key:
+            return key, "the challenge frame URL", "", ""
+    return "", "", "", ""
 
 
 async def inject_turnstile_token(page, token: str) -> dict:
-    """Put the token in the page where its own script reads it. Returns what really happened."""
+    """Put the token where the page reads it (fields, data-callbacks, Turnstile render callbacks) in every frame."""
     script = INJECT_TOKEN_JS.replace("__TOKEN__", json.dumps(token))
-    try:
-        result = await page.evaluate(script)
-    except Exception as error:  # noqa: BLE001 - a refusal is a sentence for the row
-        return {"fields": 0, "callbacks": [], "submitted": False, "error": str(error).splitlines()[0][:160]}
-    return result if isinstance(result, dict) else {"fields": 0, "callbacks": [], "submitted": False}
+    out: dict = {"fields": 0, "callbacks": [], "submitted": False, "widgets": 0, "errors": []}
+    for place in [page] + _child_frames(page):
+        try:
+            result = await place.evaluate(script)
+        except Exception as error:  # noqa: BLE001 - a frame that refuses a script is named, not a crash
+            text = str(error).splitlines()[0][:160]
+            if text and text not in out["errors"]:
+                out["errors"].append(text)
+            continue
+        if not isinstance(result, dict):
+            continue
+        out["fields"] += int(result.get("fields") or 0)
+        out["widgets"] += int(result.get("widgets") or 0)
+        out["submitted"] = out["submitted"] or bool(result.get("submitted"))
+        for name in result.get("callbacks") or []:
+            name = str(name)
+            if name and name not in out["callbacks"]:
+                out["callbacks"].append(name)
+        if result.get("callbackError"):
+            err = str(result["callbackError"])
+            if err not in out["errors"]:
+                out["errors"].append(err)
+    return out
 
 
 # ---------------------------------------------------------------- The spinner-only interstitial's own wait
@@ -2146,28 +2338,30 @@ async def solve_challenge(
     #    that does not clear the page are four different sentences, and each one is the row's reason. A cookie in the jar
     #    does not skip this: a stale `cf_clearance` can sit beside a live challenge, and the page still needs a token.
     if await challenge_present(page):
-        sitekey, key_from = await turnstile_sitekey(page)
+        sitekey, key_from, action, cdata = await turnstile_sitekey(page)
         SOLVER_LAST.update({"state": "", "detail": "", "sitekey": sitekey[:12], "seconds": 0.0})
         if solver_off():
-            reason = f"{note}: the solver is turned off (WEB_DL_SOLVER=off)"
-            log(f"solver: {reason}")
-            SOLVER_LAST.update({"state": "off", "detail": "WEB_DL_SOLVER=off"})
-            emit({"type": "solver", "state": "off", "detail": "WEB_DL_SOLVER=off"})
+            reason = "EzSolver is turned off (WEB_DL_SOLVER=off)"
+            log(f"solver: off ({reason})")
+            SOLVER_LAST.update({"state": "off", "detail": reason})
+            emit({"type": "solver", "state": "off", "detail": reason})
         elif not sitekey:
             if kind == "self":
                 # A managed interstitial usually has no Turnstile sitekey at all. That is not the end of the wait:
                 # the spinner wait below watches for its own script to finish.
-                log(f"{note}: no Turnstile sitekey on the spinner page; the wait for it to clear itself continues")
-                SOLVER_LAST.update({"state": "no-sitekey", "detail": "no Turnstile sitekey on the spinner page, so EzSolver was not asked"})
-                emit({"type": "solver", "state": "no-sitekey", "detail": "no Turnstile sitekey on the spinner page"})
+                detail = "EzSolver was not asked: no Turnstile sitekey was found on the spinner page"
+                reason = f"{note} ({detail})"
+                log(f"solver: no-sitekey ({detail})")
+                SOLVER_LAST.update({"state": "no-sitekey", "detail": detail})
+                emit({"type": "solver", "state": "no-sitekey", "detail": detail})
             else:
-                reason = f"{note}: no Turnstile sitekey could be read on this page, so no token was asked for"
-                log(f"solver: {reason}")
-                SOLVER_LAST.update({"state": "no-sitekey", "detail": "no Turnstile sitekey could be read, so EzSolver was not asked"})
-                emit({"type": "solver", "state": "no-sitekey", "detail": "no Turnstile sitekey could be read"})
+                reason = "EzSolver was not asked: no Turnstile sitekey was found on this page"
+                log(f"solver: no-sitekey ({reason})")
+                SOLVER_LAST.update({"state": "no-sitekey", "detail": reason})
+                emit({"type": "solver", "state": "no-sitekey", "detail": reason})
         elif ezsolver is None:
-            reason = f"{note}: the solver client could not be imported ({SOLVER_IMPORT_ERROR})"
-            log(f"solver: {reason}")
+            reason = f"EzSolver client could not be loaded ({SOLVER_IMPORT_ERROR})"
+            log(f"solver: no-client ({reason})")
             SOLVER_LAST.update({"state": "no-client", "detail": reason})
             emit({"type": "solver", "state": "no-client", "detail": SOLVER_IMPORT_ERROR})
         else:
@@ -2175,34 +2369,44 @@ async def solve_challenge(
             if not ok:
                 # The service is a separate process with its own supervisor: a dead one costs this row a sentence, never
                 # the whole worker. The row goes on to the owner's click card.
-                reason = f"{note}: the solver service is not answering ({why})"
-                log(f"solver: {reason}")
-                SOLVER_LAST.update({"state": "down", "detail": why})
+                reason = f"EzSolver is not answering ({why})"
+                log(f"solver: down ({reason})")
+                SOLVER_LAST.update({"state": "down", "detail": reason})
                 emit({"type": "solver", "state": "down", "detail": why})
             else:
                 remaining = deadline - time.monotonic()
                 budget = max(1.0, min(ezsolver.solve_timeout_s(), remaining))
-                log(f"solver: asking for a token, sitekey from {key_from}, up to {budget:.0f} s")
+                extra = (f", action {action}" if action else "") + (f", cdata {cdata[:8]}…" if cdata else "")
+                log(f"solver: asking EzSolver for a token (sitekey from {key_from}{extra}, up to {budget:.0f} s)")
                 emit({"type": "solver", "state": "asking", "detail": f"sitekey from {key_from}"})
                 try:
-                    answer = await asyncio.to_thread(ezsolver.solve, sitekey, page.url, timeout_s=budget)
+                    answer = await asyncio.to_thread(ezsolver.solve, sitekey, page.url, timeout_s=budget, action=action, cdata=cdata)
                 except (ezsolver.SolverError, ezsolver.SolverDown) as error:
                     # A 500 is a normal failure: the service's own words go into the row, and the host is marked failed
                     # for the calibration list. Nothing is retried here.
-                    reason = f"{note}: the solver service failed: {error}"
-                    log(f"solver: {reason}")
-                    SOLVER_LAST.update({"state": "failed", "detail": str(error)})
+                    reason = f"EzSolver failed: {error}"
+                    log(f"solver: failed ({reason})")
+                    SOLVER_LAST.update({"state": "failed", "detail": reason})
                     emit({"type": "solver", "state": "failed", "detail": str(error)})
                 else:
                     token = str(answer["token"])
                     spent = float(answer.get("elapsed") or 0.0)
                     wrote = await inject_turnstile_token(page, token)
-                    SOLVER_LAST.update({"state": "token", "detail": f"token from {key_from}", "seconds": spent})
+                    wrote_fields = int(wrote.get("fields") or 0)
+                    wrote_callbacks = list(wrote.get("callbacks") or [])
+                    wrote_widgets = int(wrote.get("widgets") or 0)
+                    SOLVER_LAST.update({
+                        "state": "token",
+                        "detail": f"token from {key_from}",
+                        "seconds": spent,
+                    })
                     log(
-                        f"solver: a token of {len(token)} characters in {spent} s was written into "
-                        f"{int(wrote.get('fields') or 0)} field(s)"
-                        + (f", callbacks {', '.join(wrote.get('callbacks') or [])}" if wrote.get("callbacks") else "")
-                        + (", the page's form was sent" if wrote.get("submitted") else "")
+                        f"solver: token (EzSolver returned a token of {len(token)} characters in {spent} s; "
+                        f"sitekey from {key_from}; {wrote_widgets} Turnstile widget(s) seen; "
+                        f"{wrote_fields} field(s) written"
+                        + (f"; callbacks {', '.join(wrote_callbacks)} fired" if wrote_callbacks else "; no callback fired")
+                        + ("; the page's form was sent" if wrote.get("submitted") else "")
+                        + ")"
                     )
                     emit(
                         {
@@ -2221,14 +2425,17 @@ async def solve_challenge(
                         cleared = True
                     if cleared:
                         state = "solved"
-                        reason = f"the solver's token cleared the challenge (sitekey from {key_from}, {spent} s)"
+                        reason = f"EzSolver's token cleared the challenge (sitekey from {key_from}, {spent} s)"
                         summary = reason
+                        log(f"solver: cleared ({reason})")
                         return finish("token")
                     reason = (
-                        f"{note}: the solver's token was put in the page but the challenge stayed up "
-                        f"({int(wrote.get('fields') or 0)} field(s) written after {spent} s)"
+                        f"EzSolver returned a token in {spent} s, but the challenge stayed up "
+                        f"({wrote_fields} field(s) written, {len(wrote_callbacks)} callback(s) fired)"
                     )
-                    log(f"solver: {reason}")
+                    SOLVER_LAST.update({"state": "token-stayed", "detail": reason, "seconds": spent})
+                    log(f"solver: token-stayed ({reason})")
+                    emit({"type": "solver", "state": "token-stayed", "detail": reason, "seconds": spent})
     elif await has_clearance(page):
         state = "solved"
         reason = "the browser already had a clearance for this page"
@@ -2263,7 +2470,7 @@ async def solve_challenge(
             reason = SPINNER_STILL
         solver_state = str(SOLVER_LAST.get("state") or "")
         solver_detail = str(SOLVER_LAST.get("detail") or "")
-        if solver_state in ("no-sitekey", "off", "down", "failed", "no-client") and solver_detail:
+        if solver_state and solver_detail and solver_detail not in reason:
             reason = f"{reason} ({solver_detail})"
         summary = reason
         state = "unsolved"
@@ -3068,6 +3275,7 @@ class Session:
         watch_page_close(self.page)
         emit_browser_started()
         await install_pointer(self.page)
+        await install_shadow_hook(self.page)
         if self.on_response is not None:
             self.page.on("response", lambda r: asyncio.create_task(self.on_response(r)))
             if JOB.get("generic"):

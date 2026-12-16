@@ -5,7 +5,7 @@
  * origin root and the path and query were lost. These tests keep the exact endpoint in the browser, keep it through a
  * redirect to the root, and make every failure name the masked endpoint, the status, the content type and the body.
  */
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fetchJsonFromPage, forgetSourceSessions, sourceCaptureOptions, type SourceCaptureOptions } from "./session";
 import { primesrcProvider } from "./primesrc";
 import { maskSourceUrl } from "../mask";
@@ -277,6 +277,45 @@ describe("what a failed source call says", () => {
     expect(error.message).toContain("HTTP 200");
     expect(error.message).toContain("text/plain");
     expect(error.message).toContain("maintenance window");
+  });
+
+  it("names EzSolver in both the row and the [webdl] log when its token does not clear the challenge", async () => {
+    const failed = result({
+      finalUrl: URL_L,
+      challenge: "unsolved",
+      challengeInfo: {
+        state: "unsolved",
+        how: "unsolved",
+        seconds: 53.0,
+        kind: "widget",
+        note: "a tick box is on the page",
+        summary: "EzSolver returned a token in 23.4 s, but the challenge stayed up (1 field(s) written, 1 callback(s) fired)",
+      },
+      log: [
+        "solver: asking EzSolver for a token (sitekey from the challenge frame URL, action managed, up to 60 s)",
+        "solver: token-stayed (EzSolver returned a token in 23.4 s, but the challenge stayed up (1 field(s) written, 1 callback(s) fired))",
+      ],
+      cookies: "",
+      json: [{ url: URL_L, status: 403, body: "Performing security verification", contentType: "text/html" }],
+    });
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      logs.push(args.map((a) => String(a)).join(" "));
+    });
+    try {
+      const error = (await fetchJsonFromPage(URL_L, {
+        capture: async () => failed,
+        cache: false,
+        savedClick: async () => null,
+      }).catch((e: unknown) => e)) as Error;
+      expect(error.message).toContain("EzSolver returned a token in 23.4 s, but the challenge stayed up");
+      expect(error.message).toContain("a tick box is on the page");
+      expect(logs.some((line) => line.includes("[webdl] source: solver: asking EzSolver"))).toBe(true);
+      expect(logs.some((line) => line.includes("[webdl] source: solver: token-stayed"))).toBe(true);
+      expect(logs.some((line) => line.includes("[webdl] source: challenge: unsolved after 53.0 s"))).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("never shows the key, in a URL or in a body", async () => {

@@ -130,16 +130,25 @@ def healthy(timeout_s: float | None = None) -> tuple[bool, str]:
     return True, "healthy" + (f" ({', '.join(parts)})" if parts else "")
 
 
-def solve(sitekey: str, siteurl: str, timeout_s: float | None = None) -> dict:
-    """`POST /solve` for one token. Returns `{token, elapsed}`, or raises SolverError/SolverDown with the reason."""
+def solve(sitekey: str, siteurl: str, timeout_s: float | None = None, action: str = "", cdata: str = "") -> dict:
+    """`POST /solve` for one token. Returns `{token, elapsed}`, or raises SolverError/SolverDown with the reason.
+
+    `action` and `cdata` are optional Turnstile render options: Cloudflare's managed challenge verifies the token
+    against them, so the sidecar passes the widget's own values when it read them. Old callers keep working.
+    """
     key = (sitekey or "").strip()
     url = (siteurl or "").strip()
     if not key or not url:
         raise SolverError("no sitekey or page URL to solve for")
     limit = solve_timeout_s() if timeout_s is None else min(180.0, max(1.0, float(timeout_s)))
+    payload: dict = {"sitekey": key, "siteurl": url, "timeout": int(limit)}
+    if (action or "").strip():
+        payload["action"] = action.strip()
+    if (cdata or "").strip():
+        payload["cdata"] = cdata.strip()
     answer = _json(
         f"{solver_url()}/solve",
-        {"sitekey": key, "siteurl": url, "timeout": int(limit)},
+        payload,
         # The service waits `timeout` for the token and then answers; the socket gets that plus a short grace.
         limit + grace_s(),
     )

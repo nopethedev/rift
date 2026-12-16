@@ -283,4 +283,100 @@ describe("the sidecar draws and reports", () => {
     expect(py).toContain('"dom.min_background_timeout_value": 10');
     expect(py).toContain('"dom.timeout.enable_budget_timer_throttling": False');
   });
+
+  it("hooks turnstile.render and delivers the solver token through the widget callback", () => {
+    const constant = (name: string): string => {
+      const start = py.indexOf(`${name} = `);
+      expect(start).toBeGreaterThan(-1);
+      const bodyStart = py.indexOf('"""', start) + 3;
+      const end = py.indexOf('"""', bodyStart);
+      return py.slice(bodyStart, end);
+    };
+    const hook = constant("TURNSTILE_HOOK_JS");
+    const inject = constant("INJECT_TOKEN_JS").replace("__TOKEN__", JSON.stringify("TOKEN-123"));
+    const doc = { querySelectorAll: () => [] };
+    class FakeObserver {
+      observe() {}
+      disconnect() {}
+    }
+    let tick: (() => void) | null = null;
+    const win: Record<string, unknown> = {
+      turnstile: { render: () => "widget" },
+    };
+    // eslint-disable-next-line @typescript-eslint/no-implied-eval -- the sidecar's own script, run as it is written there
+    new Function("window", "document", "MutationObserver", "setInterval", "clearInterval", hook)(
+      win,
+      doc,
+      FakeObserver,
+      (fn: () => void) => {
+        tick = fn;
+        return 1;
+      },
+      () => {},
+    );
+    expect(tick).toBeTypeOf("function");
+    tick!();
+    const fired: string[] = [];
+    const opts = {
+      sitekey: "0x4AAAAAAADnPIDROrmt1Wwj",
+      action: "managed",
+      cData: "ray-123",
+      callback: (token: string) => fired.push(token),
+    };
+    (win.turnstile as { render: (target: string, options: unknown) => void }).render("#_ts_box", opts);
+    expect((win.__riftTsRenders as Array<{ opts: unknown }>)).toHaveLength(1);
+    // eslint-disable-next-line @typescript-eslint/no-implied-eval -- the sidecar's own script, run as it is written there
+    const wrote = new Function("window", "document", `return (${inject})()`)(win, doc) as {
+      fields: number;
+      callbacks: string[];
+      submitted: boolean;
+      widgets: number;
+    };
+    expect(wrote.widgets).toBe(1);
+    expect(wrote.fields).toBe(0);
+    expect(wrote.submitted).toBe(false);
+    expect(wrote.callbacks).toContain("the Turnstile widget callback");
+    expect(fired).toEqual(["TOKEN-123"]);
+  });
+
+  it("reads the sitekey, action and cData from the render options and from a child frame URL", () => {
+    const constant = (name: string): string => {
+      const start = py.indexOf(`${name} = `);
+      expect(start).toBeGreaterThan(-1);
+      const bodyStart = py.indexOf('"""', start) + 3;
+      const end = py.indexOf('"""', bodyStart);
+      return py.slice(bodyStart, end);
+    };
+    const sitekeyScript = constant("TURNSTILE_SITEKEY_JS");
+    const win = {
+      __riftTsRenders: [
+        { opts: { sitekey: "0x4AAAAAAADnPIDROrmt1Wwj", action: "managed", cData: "ray-123" } },
+      ],
+    };
+    const doc = { querySelectorAll: () => [] };
+    // eslint-disable-next-line @typescript-eslint/no-implied-eval -- the sidecar's own script, run as it is written there
+    const found = new Function("window", "document", `return (${sitekeyScript})()`)(win, doc) as {
+      sitekey?: string;
+      from?: string;
+      action?: string;
+      cdata?: string;
+    };
+    expect(found.sitekey).toBe("0x4AAAAAAADnPIDROrmt1Wwj");
+    expect(found.from).toBe("the Turnstile widget's own render options");
+    expect(found.action).toBe("managed");
+    expect(found.cdata).toBe("ray-123");
+    // The hooks are installed on the context (every document/frame), the page, and every open child frame.
+    expect(py).toContain("async def install_shadow_hook(page)");
+    expect(py).toContain("await context.add_init_script(script)");
+    expect(py).toContain("for place in [page] + _child_frames(page):");
+    expect(py).toContain("async def turnstile_sitekey(page) -> tuple[str, str, str, str]");
+    expect(py).toContain("for frame in _child_frames(page):");
+    expect(py).toContain("sitekey_from_url(frame.url or \"\")");
+    expect(py).toContain("await install_shadow_hook(self.page)");
+    // The solver gets the widget's own action and cData, and its failures are named EzSolver in the row.
+    expect(py).toContain("action=action, cdata=cdata");
+    expect(py).toContain("EzSolver returned a token in {spent} s, but the challenge stayed up");
+    expect(py).toContain("EzSolver is not answering");
+    expect(py).toContain("EzSolver was not asked: no Turnstile sitekey was found");
+  });
 });
