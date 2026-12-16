@@ -125,7 +125,7 @@ export interface SelfTestDeps {
     q: { type: "movie" | "tv"; imdbId?: string; tmdbId?: number; season?: number; episode?: number },
     o: { store: CacheStore; frames?: FrameSink },
   ) => Promise<SourceServer[]>;
-  link?: (key: string, gosUrl?: string | null, serverName?: string | null) => Promise<{ link: string; challenge?: ChallengeInfo }>;
+  link?: (key: string, gosUrl?: string | null, serverName?: string | null) => Promise<{ link: string; challenge?: ChallengeInfo; solver?: string }>;
   capture?: (
     pageUrl: string,
     adapter: HostAdapter,
@@ -387,6 +387,12 @@ export function unsolvedSentence(message: string): string | null {
 const keepsChallengeStop = (reason: string | null | undefined): boolean =>
   !!reason && reason.includes("could not pass the challenge");
 
+/** The source solver's result a failed source call carries (`cfsolve: failed (...)`), or "" when it did not run. */
+function solverFromError(e: unknown): string {
+  const value = (e as { solver?: unknown } | null | undefined)?.solver;
+  return typeof value === "string" ? value.trim() : "";
+}
+
 /** Keep the challenge result of the browser that saw one: the page then says what happened and how long it took. */
 function noteChallenge(state: RunState, info: ChallengeInfo | null | undefined): void {
   if (!info) return;
@@ -523,9 +529,9 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   // The first `challenge: unsolved after N s` on a host stops every later row of that host in this run, with one reason.
   const blocked = new Map<string, { where: string; sentence: string }>();
   const stopFor = (key: string) => blocked.get(key);
-  const noteUnsolved = (key: string, where: string, message: string) => {
+  const noteUnsolved = (key: string, where: string, message: string, solver = "") => {
     const sentence = unsolvedSentence(message);
-    if (sentence && !blocked.has(key)) blocked.set(key, { where, sentence });
+    if (sentence && !blocked.has(key)) blocked.set(key, { where, sentence: solver ? `${sentence} · ${solver}` : sentence });
     return sentence;
   };
 
@@ -591,10 +597,11 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
           const message = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
           const sentence = unsolvedSentence(message);
           if (sentence && !owner) {
+            const solver = solverFromError(outcome.error);
             state.servers[index] = {
               ...state.servers[index],
               outcome: "pending",
-              reason: stoppedByChallengeReason("the source", sentence),
+              reason: stoppedByChallengeReason("the source", solver ? `${sentence} · ${solver}` : sentence),
             };
             return null;
           }
@@ -606,11 +613,14 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
       noteChallenge(state, sourceLink?.challenge);
       // The row names the source solver that cleared `/l` (or failed before the browser fallback), in its own words.
       const sourceSummary = sourceLink?.challenge?.summary?.trim() ?? "";
-      const sourceSolverNote = sourceSummary.startsWith("cfsolve:")
-        ? ` · ${sourceSummary}`
-        : sourceLink?.challenge?.how === "cfsolve" && sourceSummary
-          ? ` · cfsolve: ${sourceSummary}`
-          : "";
+      const sourceSolver =
+        sourceLink?.solver?.trim() ||
+        (sourceSummary.startsWith("cfsolve:")
+          ? sourceSummary
+          : sourceLink?.challenge?.how === "cfsolve" && sourceSummary
+            ? `cfsolve: ${sourceSummary}`
+            : "");
+      const sourceSolverNote = sourceSolver ? ` · ${sourceSolver}` : "";
       const pageUrl = override || sourceLink!.link;
       // The page is known before the browser opens: a failed row can then offer a calibration on this page.
       state.servers[index] = { ...state.servers[index], pageUrl };
@@ -700,13 +710,21 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
       const request = override ? `the host page ${override}` : primesrcLinkUrl(row.key);
       // A failure the owner can fix with a click offers `calibrate` on the page: the challenge stayed up, or no link came.
       const suggest = (e as { calibration?: "challenge" | "extract" }).calibration ?? null;
+      const solver = solverFromError(e);
+      // A source challenge that failed after cfsolve: the clearance step shows the solver's own result too.
+      if (solver && stage === "source") {
+        const secs = Number(/challenge: unsolved after ([\d.]+) s/i.exec(message)?.[1] ?? 0);
+        noteChallenge(state, { state: "unsolved", how: "unsolved", seconds: secs, summary: solver });
+      }
       // One unsolved challenge on this host stops the rest of its rows in this run.
-      noteUnsolved(stage, stage === "source" ? "the source" : adapter.label, message);
+      noteUnsolved(stage, stage === "source" ? "the source" : adapter.label, message, solver);
+      const reasonText = plainReason(message);
+      const solverBit = solver && !reasonText.includes(solver) ? `${solver} · ` : "";
       state.servers[index] = {
         name: row.name,
         adapter: adapter.id,
         outcome: "failed",
-        reason: `${clearanceTag} · ${plainReason(message)} (request: ${request})`,
+        reason: `${clearanceTag} · ${solverBit}${reasonText} (request: ${request})`,
         mediaHost: null,
         pageUrl: state.servers[index]?.pageUrl ?? null,
         calibration: suggest,

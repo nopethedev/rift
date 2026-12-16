@@ -155,18 +155,19 @@ export function clearedEmptyError(
   info: NonNullable<CaptureResult["challengeInfo"]>,
   note = "",
 ): WebdlError {
-  const tail = note ? ` · ${note}` : "";
+  // The solver note goes first, so a row cut at 300 characters still names cfsolve and its result.
+  const lead = note ? `${note} — ` : "";
   // The challenge passed and then the browser's own request failed at network level: that is not an empty page.
   const cause = fetchFailureCause(facts);
   if (cause) {
     return new WebdlError(
-      `${fetchFailureText(url, cause)} · the challenge passed (${info.how} in ${info.seconds} s), then the request failed${tail}`,
+      `${lead}${fetchFailureText(url, cause)} · the challenge passed (${info.how} in ${info.seconds} s), then the request failed`,
       502,
       "source-fetch-failed",
     );
   }
   return new WebdlError(
-    `${sourceFailureText({ kind: "cleared-empty", url, ...facts })} · the challenge passed (${info.how} in ${info.seconds} s)${tail}`,
+    `${lead}${sourceFailureText({ kind: "cleared-empty", url, ...facts })} · the challenge passed (${info.how} in ${info.seconds} s)`,
     502,
     "source-cleared-empty",
   );
@@ -463,17 +464,20 @@ export async function fetchJsonFromPage(
       savedCleared = cap.calibrationCleared !== false;
       await mark(saved.id).catch(() => {});
     }
-    // cfsolve ran and did not answer: the browser fallback still carries that fact in its challenge summary.
-    const final: PageJson =
-      cfsolveNote && answer.challenge
-        ? {
-            ...answer,
-            challenge: {
-              ...answer.challenge,
-              summary: [cfsolveNote, answer.challenge.summary].filter((line): line is string => !!line).join(" · "),
-            },
-          }
-        : answer;
+    // cfsolve ran and did not answer: the row still names the solver and why it fell back, with or without a
+    // browser challenge summary, and the challenge summary carries it too when there is one.
+    const final: PageJson = cfsolveNote
+      ? {
+          ...answer,
+          solver: cfsolveNote,
+          challenge: answer.challenge
+            ? {
+                ...answer.challenge,
+                summary: [cfsolveNote, answer.challenge.summary].filter((line): line is string => !!line).join(" · "),
+              }
+            : answer.challenge,
+        }
+      : answer;
     if (deps.cache !== false && !isChallengeBody(final.body, final.status)) {
       await putEntry<CachedSourceAnswer>(
         cacheKey,
@@ -528,6 +532,7 @@ export async function fetchJsonFromPage(
           userAgent: seedUa,
           strategy: reused ? "cfsolve-clearance" : presetOnly ? "clearance-http" : "cfsolve-direct",
           clearance: presetOnly,
+          solver: reused ? "cfsolve: clearance reused" : "cfsolve: no challenge needed",
           challenge: reused
             ? { state: "solved", how: "cfsolve", seconds: 0, summary: "cfsolve: clearance reused" }
             : { state: "none", how: "none", seconds: 0, summary: "no challenge (JSON directly)" },
@@ -539,6 +544,22 @@ export async function fetchJsonFromPage(
       const solved = await cfsolveSolver(url, { proxy, timeoutMs: timeout });
       if (solved.ok && solved.kind === "clearance" && solved.cookie) {
         const ua = solved.userAgent || seedUa;
+        const clearedHtml = (solved.html ?? "").trim();
+        if (clearedHtml && isJsonAnswer({ status: 200, body: clearedHtml })) {
+          // cfsolve's own clear already fetched the protected page: use its JSON body and skip a second request
+          // that Cloudflare can challenge again when the TLS fingerprint differs from the Safari profile.
+          solverLog("clearance ok");
+          const answer: PageJson = {
+            status: 200,
+            body: clearedHtml,
+            cookies: solved.cookie,
+            userAgent: ua,
+            strategy: "cfsolve",
+            solver: "cfsolve: clearance ok",
+            challenge: { state: "solved", how: "cfsolve", seconds: solved.seconds, summary: "cfsolve: clearance ok" },
+          };
+          return await accept(answer);
+        }
         const second = await cfsolveHttp(url, solved.cookie, ua);
         if (isJsonAnswer(second)) {
           solverLog("clearance ok");
@@ -548,6 +569,7 @@ export async function fetchJsonFromPage(
             cookies: solved.cookie,
             userAgent: ua,
             strategy: "cfsolve",
+            solver: "cfsolve: clearance ok",
             challenge: { state: "solved", how: "cfsolve", seconds: solved.seconds, summary: "cfsolve: clearance ok" },
           };
           return await accept(answer);
@@ -567,6 +589,7 @@ export async function fetchJsonFromPage(
             cookies: "",
             userAgent: ua,
             strategy: "cfsolve-token",
+            solver: "cfsolve: token ok",
             challenge: { state: "solved", how: "cfsolve", seconds: solved.seconds, summary: "cfsolve: token ok" },
           };
           return await accept(answer);
@@ -575,7 +598,9 @@ export async function fetchJsonFromPage(
         cfsolveNote = `cfsolve: failed (${why})`;
         solverLog(`failed (${why})`);
       } else if (solved.kind === "skipped") {
-        solverLog(`${solved.detail || "skipped"}; using the browser + EzSolver path`);
+        const detail = solved.detail || "skipped (unknown reason)";
+        cfsolveNote = `cfsolve: ${detail.startsWith("skipped") ? detail : `skipped (${detail})`}`;
+        solverLog(`${detail}; using the browser + EzSolver path`);
       } else {
         const detail = solved.ok
           ? "failed (cfsolve returned no usable clearance or token)"
@@ -662,11 +687,18 @@ export async function fetchJsonFromPage(
   // the browser's own cause in plain words.
   const cleared = clearedIn(caps);
   const fetchCause = fetchFailureCause(facts);
-  const solverLine = cfsolveNote ? ` · ${cfsolveNote}` : "";
+  // cfsolve's result goes first, so a row cut at 300 characters still names the solver and its result.
+  const solverLead = cfsolveNote ? `${cfsolveNote} — ` : "";
+  const withSolver = (error: WebdlError): WebdlError => {
+    if (cfsolveNote) (error as WebdlError & { solver?: string }).solver = cfsolveNote;
+    return error;
+  };
   if (fetchCause) {
-    const sentence = `${fetchFailureText(url, fetchCause)}${cleared ? ` · the challenge passed (${cleared.how} in ${cleared.seconds} s), then the request failed` : ""}${savedLine}${solverLine}`;
+    const sentence =
+      (cfsolveNote ? `${cfsolveNote} · ` : "") +
+      `${fetchFailureText(url, fetchCause)}${cleared ? ` · the challenge passed (${cleared.how} in ${cleared.seconds} s), then the request failed` : ""}${savedLine}`;
     console.log(`[webdl] source: ${sentence}`);
-    throw new WebdlError(sentence, 502, "source-fetch-failed");
+    throw withSolver(new WebdlError(sentence, 502, "source-fetch-failed"));
   }
   // The challenge really cleared and the endpoint still had nothing to give. That is a cleared page with no answer, not a
   // solver failure: the row says so, and names what the page really was (status, content type, first bytes).
@@ -674,15 +706,15 @@ export async function fetchJsonFromPage(
     console.log(
       `[webdl] source: cleared, page empty at ${maskSourceUrl(url)}: the challenge passed (${cleared.how} in ${cleared.seconds} s) and the page carried no answer`,
     );
-    throw clearedEmptyError(url, facts, cleared, cfsolveNote);
+    throw withSolver(clearedEmptyError(url, facts, cleared, cfsolveNote));
   }
   const sentence =
     `challenge: unsolved after ${seconds} s — ` +
+    solverLead +
     sourceFailureText({ kind: "challenge", url, ...facts, cause: `${kindNote ?? click}${tried}${withPair}`, hint }) +
-    savedLine +
-    solverLine;
+    savedLine;
   console.log(`[webdl] source: ${sentence}`);
-  throw new WebdlError(sentence, 502, "source-challenge");
+  throw withSolver(new WebdlError(sentence, 502, "source-challenge"));
 }
 
 export async function fetchSourceJson(url: string, deps: Partial<SessionDeps> = {}): Promise<SourceJson> {

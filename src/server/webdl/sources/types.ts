@@ -127,6 +127,8 @@ export interface PageJson {
   calibrationCleared?: boolean;
   /** How the browser got past (or did not get past) the challenge page. */
   challenge?: ChallengeInfo;
+  /** The source solver's own result (`cfsolve: clearance ok`, `cfsolve: failed (...)`), in the row and log. */
+  solver?: string;
   /** Was the NopeCHA addon in the browser, and did it take the key? The row says so in plain words. */
   nopecha?: { loaded: boolean; keySet?: string; detail?: string; skipped?: boolean };
 }
@@ -150,6 +152,8 @@ export interface SourceLink {
   calibrationUsed?: boolean;
   /** How the browser got past (or did not get past) the challenge page. */
   challenge?: ChallengeInfo;
+  /** The source solver's own result (`cfsolve: clearance ok`, `cfsolve: failed (...)`), in the row and log. */
+  solver?: string;
   /** Was the NopeCHA addon in the browser? A missing addon is said in the row, never silent. */
   nopecha?: { loaded: boolean; keySet?: string; detail?: string; skipped?: boolean };
 }

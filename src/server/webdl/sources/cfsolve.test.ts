@@ -128,6 +128,18 @@ describe("runCfsolve", () => {
     expect(result).toMatchObject({ ok: true, kind: "token", token: "0.abc.def", detail: "token ok" });
   });
 
+  it("keeps the protected page cfsolve saved as cleared.html with a clearance", async () => {
+    const dir = tempDir();
+    process.env.CFSOLVE_BIN = fakeBinary(
+      dir,
+      "printf 'cf_clearance=abc123\\n'; printf '%s' '{\"link\":\"https://voe.sx/e/x\"}' > \"$3/cleared.html\"",
+    );
+    process.env.CFSOLVE_PROFILE = fakeProfile(dir);
+    const result = await runCfsolve(URL_L, { timeoutMs: 5_000 });
+    expect(result).toMatchObject({ ok: true, kind: "clearance", cookie: "cf_clearance=abc123" });
+    expect(result.html).toBe('{"link":"https://voe.sx/e/x"}');
+  });
+
   it("reports a failed run with the exit code, masking URLs and secrets", async () => {
     const dir = tempDir();
     process.env.CFSOLVE_BIN = fakeBinary(
@@ -312,6 +324,47 @@ describe("the source /l call with cfsolve", () => {
         savedClick: async () => null,
       }),
     ).rejects.toThrow(/cfsolve: failed \(exit 1: boom\)/);
+  });
+
+  it("uses the JSON answer cfsolve already fetched, with no second request", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const http = vi.fn(async () => ({ status: 403, body: CHALLENGE_HTML, contentType: "text/html" }));
+    const solver = vi.fn(async (): Promise<CfsolveAttempt> => ({ ...clearance, html: MOVIE_LINK }));
+    const out = await fetchJsonFromPage(URL_L, {
+      cache: false,
+      cfsolve: solver,
+      http,
+      capture: async () => {
+        throw new Error("the browser must not start when cfsolve's cleared page carries the JSON");
+      },
+      clearance: async () => null,
+      savedClick: async () => null,
+    });
+    expect(out.body).toBe(MOVIE_LINK);
+    expect(out.strategy).toBe("cfsolve");
+    expect(out.solver).toBe("cfsolve: clearance ok");
+    expect(out.challenge).toMatchObject({ state: "solved", how: "cfsolve", summary: "cfsolve: clearance ok" });
+    expect(http).toHaveBeenCalledTimes(1); // only the preflight; no refetch
+    expect(log.mock.calls.map((call) => String(call[0])).join("\n")).toContain(
+      "[webdl] source: solver: cfsolve: clearance ok",
+    );
+  });
+
+  it("keeps cfsolve's failure note when the browser fallback answers without a challenge result", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const failed: CfsolveAttempt = { ok: false, kind: "failed", seconds: 0.4, detail: "failed (exit 1: boom)" };
+    const http = vi.fn(async () => ({ status: 403, body: CHALLENGE_HTML, contentType: "text/html" }));
+    const out = await fetchJsonFromPage(URL_L, {
+      cache: false,
+      cfsolve: vi.fn(async (): Promise<CfsolveAttempt> => failed),
+      http,
+      capture: async () => pageOf({ bodyText: MOVIE_LINK, challengeInfo: undefined }),
+      clearance: async () => null,
+      savedClick: async () => null,
+    });
+    expect(out.body).toBe(MOVIE_LINK);
+    expect(out.strategy).toBe("page");
+    expect(out.solver).toBe("cfsolve: failed (exit 1: boom)");
   });
 
   it("honours cfsolve: false so tests and callers can skip the Rust solver", async () => {

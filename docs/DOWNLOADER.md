@@ -80,19 +80,21 @@ How one `/l` call runs:
 2. On a challenge, Rift runs `cfsolve --page <url> <empty-dir> --solve --fingerprint /opt/cfsolve/profiles/safari-26-ios.json`
    (plus `--proxy <proxy>` when a source proxy is set), with the profile's Safari User-Agent. cfsolve fetches the
    challenge page, clears it and prints `cf_clearance=<value>` (a Turnstile widget page prints the token instead).
-3. Rift fetches the real `/l` URL again with that cookie (or `&token=<token>` for a widget) and the **same** User-Agent
-   and IP: through the same proxy via `curl` when a proxy is configured, else with the plain fetch. The JSON is read
-   exactly as before and cached for the link TTL.
-4. If cfsolve is missing, off, or fails, the row and log say `cfsolve: failed (...)` and the existing browser +
-   EzSolver path runs unchanged; a later success keeps the cfsolve failure note in the row.
+3. cfsolve saves the protected page it reached after the clearance form as `cleared.html`; when that body is the JSON
+   answer, Rift uses it directly and sends no second request. Otherwise Rift fetches the real `/l` URL again with that
+   cookie (or `&token=<token>` for a widget) and the **same** User-Agent and IP: through the same proxy via `curl` when
+   a proxy is configured, else with the plain fetch. The JSON is read exactly as before and cached for the link TTL.
+4. If cfsolve is missing, off, or fails, the row and log say `cfsolve: failed (...)` (or `cfsolve: skipped (...)`) and
+   the existing browser + EzSolver path runs unchanged; a later success keeps the cfsolve result in the row. The
+   cfsolve result comes first in a failed row and in the clearance step, so the 300-character row cut never hides it.
 
 Log and row lines to look for:
 
 - Container log at startup and at the top of `/admin/test`: `cfsolve: installed (/usr/local/bin/cfsolve, commit 044267b,
   profile safari-26-ios.json)` (or `cfsolve: not installed (...)`).
 - Per call: `[webdl] source: solver: cfsolve: clearance ok`, `cfsolve: token ok`, or `cfsolve: failed (...)`.
-- The row's clearance step: `challenge cleared by cfsolve in N s · cfsolve: clearance ok`; a fallback row appends
-  `cfsolve: failed (...)`.
+- The row's clearance step: `challenge cleared by cfsolve in N s · cfsolve: clearance ok`; a fallback row shows
+  `cfsolve: failed (...)` in the row, the clearance step and the stopped rows.
 
 Settings: `WEB_DL_CFSOLVE=off` (or `WEB_DL_SOLVER=off`) skips cfsolve; `CFSOLVE_BIN` and `CFSOLVE_PROFILE` override
 its paths; `CFSOLVE_TIMEOUT_S` (default 60, clamped 5–180) bounds one run. A source proxy (`WEB_DL_PROXY` or

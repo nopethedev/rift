@@ -38,6 +38,8 @@ export interface CfsolveAttempt {
   cookie?: string;
   /** Turnstile token when kind is token. */
   token?: string;
+  /** `cleared.html` from the run directory: the protected page the clearance form led to (JSON on the `/l` call). */
+  html?: string;
   userAgent?: string;
   seconds: number;
   /** `clearance ok`, `token ok`, or `failed (<why>)` / `skipped (<why>)` for logs and the row. */
@@ -238,7 +240,9 @@ export const runCfsolve: CfsolveRun = async (url, opts) => {
     if (opts.proxy) args.push("--proxy", opts.proxy);
     const result = await runCommand(binary, args, { timeoutMs, env });
     if (result.error) {
-      if (result.error.code === "ENOENT") {
+      // ENOENT after the existence check means the binary cannot start (for example a missing loader), not that
+      // it is absent: report that as a failure so the row and the log name the real reason.
+      if (result.error.code === "ENOENT" && !existsSync(binary)) {
         return { ok: false, kind: "skipped", seconds: elapsed(), detail: `skipped (${binary} is not installed)` };
       }
       const why = sanitizeCfsolveText(result.error.message) || "could not start";
@@ -266,10 +270,15 @@ export const runCfsolve: CfsolveRun = async (url, opts) => {
     const line = lines.length ? lines[lines.length - 1] : "";
     const clearance = line.match(/^cf_clearance=([^\s;"']+)$/i);
     if (clearance) {
+      // The CLI saves the protected page the clearance form led to as `cleared.html`. On the `/l` call that body is
+      // the JSON answer itself: keep it, so the caller can use it without a second request that Cloudflare may
+      // challenge again for a different TLS fingerprint.
+      const cleared = await readFile(path.join(dir, "cleared.html"), "utf8").catch(() => "");
       return {
         ok: true,
         kind: "clearance",
         cookie: `cf_clearance=${clearance[1]}`,
+        html: cleared.trim() ? cleared.slice(0, 2_000_000) : undefined,
         userAgent: cfsolveProfileUserAgent(profile),
         seconds: elapsed(),
         detail: "clearance ok",
@@ -285,11 +294,12 @@ export const runCfsolve: CfsolveRun = async (url, opts) => {
         detail: "token ok",
       };
     }
+    const tail = lastLine(result.stderr);
     return {
       ok: false,
       kind: "failed",
       seconds: elapsed(),
-      detail: "failed (cfsolve printed no cf_clearance or Turnstile token)",
+      detail: `failed (cfsolve printed no cf_clearance or Turnstile token${tail ? `: ${sanitizeCfsolveText(tail)}` : ""})`,
     };
   } catch (error) {
     const why = sanitizeCfsolveText(error instanceof Error ? error.message : String(error)) || "unknown error";

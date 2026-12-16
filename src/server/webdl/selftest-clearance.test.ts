@@ -9,7 +9,7 @@ import { selfTestSettled, selfTestView, startSelfTest, stopSelfTest, type SelfTe
 import { memoryStore } from "./cache";
 import { streamtapeFixture } from "./fixtures";
 import type { CaptureResult } from "./engine";
-import type { HostAdapter } from "./types";
+import { WebdlError, type HostAdapter } from "./types";
 
 const fixture = streamtapeFixture();
 
@@ -107,6 +107,42 @@ describe("test mode without a clearance cookie", () => {
     expect(run.servers[0].outcome).toBe("resolved");
     expect(run.servers[0].reason).toContain("cfsolve: clearance ok");
     expect(run.outcome).toBe("passed");
+  });
+
+  it("keeps cfsolve's failure in the row, the clearance step, and the stopped rows", async () => {
+    const note = "cfsolve: failed (exit 1: boom)";
+    const error = Object.assign(
+      new WebdlError(
+        "challenge: unsolved after 51.2 s — cfsolve: failed (exit 1: boom) — cloudflare challenge on the source endpoint — " +
+          "waiting for cloudflare to clear itself (no checkbox on the page) · still spinning when the budget ran out " +
+          "(EzSolver was not asked: no Turnstile sitekey was found on the spinner page) · https://primesrc.me/api/v1/l?key=*** · " +
+          "HTTP 403 · text/html · Performing security verification",
+        502,
+        "source-challenge",
+      ),
+      { solver: note },
+    );
+    startSelfTest(
+      { id: "tt0241527", type: "movie" },
+      deps({
+        concurrency: 2,
+        lookup: async () => [
+          { name: "PrimeVid B", key: "aK5a0" },
+          { name: "PrimeVid B", key: "k2" },
+        ],
+        link: async () => {
+          throw error;
+        },
+      }),
+    );
+    await selfTestSettled();
+    const run = selfTestView(0).run!;
+    const clearance = run.steps.find((s) => s.id === "clearance")!;
+    expect(run.servers[0].outcome).toBe("failed");
+    expect(run.servers[0].reason).toContain(note);
+    expect(run.servers[0].reason).toContain("request: https://primesrc.me/api/v1/l?key=aK5a0");
+    expect(run.servers[1].reason).toContain(note);
+    expect(clearance.detail).toContain(note);
   });
 
   it("hands the browser no cookie: the capture gets frames, a frame-error line and a signal only", async () => {

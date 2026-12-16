@@ -691,6 +691,7 @@ export const primesrcProvider: SourceProvider = {
       clearance?: boolean;
       calibrationUsed?: boolean;
       challenge?: import("../types").ChallengeInfo;
+      solver?: string;
       nopecha?: { loaded: boolean; keySet?: string; detail?: string; skipped?: boolean };
     } = opts.page
       ? await opts.page(url)
@@ -718,6 +719,7 @@ export const primesrcProvider: SourceProvider = {
       clearance: res.clearance,
       calibrationUsed: res.calibrationUsed,
       challenge: res.challenge,
+      solver: res.solver,
       nopecha: res.nopecha,
     } satisfies SourceLink;
   },
