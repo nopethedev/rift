@@ -367,12 +367,62 @@ POINTER_JS = """
 """.replace("__R__", str(POINTER_RADIUS)).replace("__S__", str(POINTER_STROKE))
 
 
+# Cloudflare's managed challenge draws its Turnstile widget inside a closed shadow root: the page's light DOM then has no
+# iframe, no `data-sitekey` and no `cf-turnstile-response` field, so the sitekey reader saw nothing and EzSolver was never
+# asked. This hook runs before any page script and keeps a reference to every shadow root the page creates (closed ones
+# included), plus a deep query helper the other scripts use. It does not change the mode the page asked for.
+SHADOW_HOOK_JS = """
+(() => {
+  if (window.__riftShadowHook) return;
+  window.__riftShadowHook = true;
+  const roots = [];
+  window.__riftShadowRoots = roots;
+  const orig = Element.prototype.attachShadow;
+  if (typeof orig === 'function') {
+    Element.prototype.attachShadow = function(init) {
+      const root = orig.call(this, init);
+      try { if (root && roots.indexOf(root) < 0) roots.push(root); } catch (e) {}
+      return root;
+    };
+  }
+  window.__riftDeepAll = (selector, start) => {
+    const out = [];
+    const seen = new Set();
+    const visit = (root) => {
+      if (!root || seen.has(root)) return;
+      seen.add(root);
+      try {
+        for (const el of root.querySelectorAll(selector)) out.push(el);
+      } catch (e) {}
+      let all = [];
+      try { all = root.querySelectorAll('*'); } catch (e) {}
+      for (const el of all) {
+        if (el && el.shadowRoot) visit(el.shadowRoot);
+      }
+    };
+    visit(start || document);
+    for (const root of roots) visit(root);
+    return out;
+  };
+})();
+"""
+
+
 async def install_pointer(page) -> None:
     """Draw the ring the owner sees in every frame. Never raises: a page without a body just has no ring yet."""
     try:
         await page.add_init_script(POINTER_JS)
         await page.evaluate(POINTER_JS)
     except Exception:  # noqa: BLE001 - a missing ring must never stop a capture
+        pass
+
+
+async def install_shadow_hook(page) -> None:
+    """Keep every shadow root the page creates readable, so the challenge widget inside a closed one is not invisible."""
+    try:
+        await page.add_init_script(SHADOW_HOOK_JS)
+        await page.evaluate(SHADOW_HOOK_JS)
+    except Exception:  # noqa: BLE001 - a page that refuses the hook still runs the light-DOM path
         pass
 
 
@@ -706,6 +756,13 @@ async def challenge_present(page) -> bool:
                 return True
         except Exception:
             continue
+    # A widget inside a closed shadow root is invisible to the light-DOM selectors above.
+    try:
+        state = await page_state(page)
+        if state and (state.get("challengeDom") or state.get("stage")):
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -848,6 +905,13 @@ async def challenge_kind(page) -> str:
         url = (frame.url or "").lower()
         if "challenges.cloudflare.com" in url or "turnstile" in url or "hcaptcha.com" in url:
             return "widget"
+    # A widget inside a closed shadow root is invisible to the light-DOM selectors above.
+    try:
+        state = await page_state(page)
+        if state and state.get("tick"):
+            return "widget"
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no DOM yet
+        pass
     return "self"
 
 
@@ -1589,9 +1653,15 @@ async def tick_present(page) -> bool:
 
 TURNSTILE_PENDING_JS = """
 () => {
-  const f = document.querySelector("input[name='cf-turnstile-response'], textarea[name='cf-turnstile-response']");
-  if (!f) return null;
-  return String(f.value || '').length > 8;
+  const deep = (selector) => {
+    try {
+      if (typeof window.__riftDeepAll === 'function') return window.__riftDeepAll(selector);
+    } catch (e) {}
+    try { return [...document.querySelectorAll(selector)]; } catch (e) { return []; }
+  };
+  const fields = deep("input[name='cf-turnstile-response'], textarea[name='cf-turnstile-response']");
+  if (!fields.length) return null;
+  return fields.some((f) => String(f.value || '').length > 8);
 }
 """
 
@@ -1707,18 +1777,41 @@ async def click_texts(page, labels: list[str]) -> None:
 
 SOLVER_LAST = {"state": "", "detail": "", "sitekey": "", "seconds": 0.0}
 
+
+def solver_off() -> bool:
+    """Is the token path turned off on purpose? Same rule as Node's `solverOff`: only the exact value `off`."""
+    return (os.environ.get("WEB_DL_SOLVER") or "").strip().lower() == "off"
+
+
 # Where the sitekey is, in the order a page really carries it: the widget's own attribute, the challenge iframe's URL,
-# then Cloudflare's own options object.
-TURNSTILE_SITEKEY_JS = """
+# then Cloudflare's own options object. The widget often lives inside a closed shadow root, so every lookup goes through
+# the deep query helper installed by `SHADOW_HOOK_JS`. Turnstile puts its sitekey in the iframe path (`/0x4…/`), not only
+# in a `sitekey=` query parameter.
+TURNSTILE_SITEKEY_JS = r"""
 () => {
   const clean = (value) => (typeof value === 'string' && value.trim() ? value.trim() : '');
-  for (const el of document.querySelectorAll('[data-sitekey]')) {
-    const key = clean(el.getAttribute('data-sitekey'));
+  const deep = (selector) => {
+    try {
+      if (typeof window.__riftDeepAll === 'function') return window.__riftDeepAll(selector);
+    } catch (e) {}
+    try { return [...document.querySelectorAll(selector)]; } catch (e) { return []; }
+  };
+  const keyFromUrl = (url) => {
+    const text = String(url || '');
+    const query = /[?&]sitekey=([^&#]+)/.exec(text);
+    if (query) {
+      try { return decodeURIComponent(query[1]); } catch (e) { return query[1]; }
+    }
+    const path = /\/(0x4[A-Za-z0-9_-]{10,})(?:[/?#]|$)/.exec(text);
+    return path ? path[1] : '';
+  };
+  for (const el of deep('[data-sitekey]')) {
+    const key = clean(el.getAttribute ? el.getAttribute('data-sitekey') : '');
     if (key) return { sitekey: key, from: 'a data-sitekey on the page' };
   }
-  for (const frame of document.querySelectorAll('iframe')) {
-    const found = /[?&]sitekey=([^&]+)/.exec(frame.src || '');
-    if (found) return { sitekey: decodeURIComponent(found[1]), from: 'the challenge frame URL' };
+  for (const frame of deep('iframe')) {
+    const key = keyFromUrl(frame.src || (frame.getAttribute ? frame.getAttribute('src') : ''));
+    if (key) return { sitekey: key, from: 'the challenge frame URL' };
   }
   const options = window._cf_chl_opt || {};
   for (const name of ['sitekey', 'turnstileSitekey', 'chlApiWidgetId']) {
@@ -1735,6 +1828,12 @@ INJECT_TOKEN_JS = """
 () => {
   const token = __TOKEN__;
   const out = { fields: 0, callbacks: [], submitted: false };
+  const deep = (selector) => {
+    try {
+      if (typeof window.__riftDeepAll === 'function') return window.__riftDeepAll(selector);
+    } catch (e) {}
+    try { return [...document.querySelectorAll(selector)]; } catch (e) { return []; }
+  };
   const write = (field, value) => {
     const proto = field.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
     try {
@@ -1747,9 +1846,9 @@ INJECT_TOKEN_JS = """
     field.dispatchEvent(new Event('input', { bubbles: true }));
     field.dispatchEvent(new Event('change', { bubbles: true }));
   };
-  const fields = document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]');
+  const fields = deep('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]');
   for (const field of fields) { write(field, token); out.fields += 1; }
-  for (const el of document.querySelectorAll('[data-callback], [data-success-callback]')) {
+  for (const el of deep('[data-callback], [data-success-callback]')) {
     for (const name of [el.getAttribute('data-callback'), el.getAttribute('data-success-callback')]) {
       if (name && typeof window[name] === 'function') {
         try { window[name](token); out.callbacks.push(name); } catch (error) {}
@@ -1757,7 +1856,15 @@ INJECT_TOKEN_JS = """
     }
   }
   if (out.fields) {
-    const form = document.querySelector('form');
+    let form = null;
+    for (const field of fields) {
+      try { form = field.form || (field.closest ? field.closest('form') : null); } catch (error) {}
+      if (form) break;
+    }
+    if (!form) {
+      const forms = deep('form');
+      form = forms.length ? forms[0] : null;
+    }
     if (form) {
       try {
         if (form.requestSubmit) form.requestSubmit();
@@ -1820,16 +1927,22 @@ PAGE_STATE_JS = """
 () => {
   const title = document.title || '';
   const body = document.body ? (document.body.innerText || '') : '';
+  const deep = (selector) => {
+    try {
+      if (typeof window.__riftDeepAll === 'function') return window.__riftDeepAll(selector);
+    } catch (e) {}
+    try { return [...document.querySelectorAll(selector)]; } catch (e) { return []; }
+  };
   const shown = (el) => {
     if (!el) return false;
     const r = el.getBoundingClientRect();
     const s = window.getComputedStyle(el);
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
   };
-  const anyShown = (sel) => [...document.querySelectorAll(sel)].some(shown);
-  const stage = !!document.querySelector('#challenge-stage, #cf-challenge-running, .cf-spinner-please-wait, #challenge-body-text');
+  const anyShown = (sel) => deep(sel).some(shown);
+  const stage = deep('#challenge-stage, #cf-challenge-running, .cf-spinner-please-wait, #challenge-body-text').length > 0;
   const tick = anyShown("iframe[src*='challenges.cloudflare.com'], iframe[src*='hcaptcha.com'], iframe[title*='challenge' i], [id^='cf-chl-widget-'], input[name='cf-turnstile-response'], input[type='checkbox'], [role='checkbox'], .h-captcha");
-  const challengeDom = !!document.querySelector("#challenge-stage, #cf-challenge-running, iframe[src*='challenges.cloudflare.com'], iframe[title*='challenge' i], .h-captcha, iframe[src*='hcaptcha.com'], [id^='cf-chl-widget-'], input[name='cf-turnstile-response'], [class*='ddos-guard' i]");
+  const challengeDom = deep("#challenge-stage, #cf-challenge-running, iframe[src*='challenges.cloudflare.com'], iframe[title*='challenge' i], .h-captcha, iframe[src*='hcaptcha.com'], [id^='cf-chl-widget-'], input[name='cf-turnstile-response'], [class*='ddos-guard' i]").length > 0;
   return { title, text: body.slice(0, 60000), url: location.href, ready: document.readyState || '', stage, tick, challengeDom };
 }
 """
@@ -2030,24 +2143,33 @@ async def solve_challenge(
             log("the admin's click did not clear the challenge: the solver service is asked for a token")
 
     # 4. The token path. A page with no sitekey, a service that is down, a service that answers with an error and a token
-    #    that does not clear the page are four different sentences, and each one is the row's reason.
-    if await challenge_present(page) and not await has_clearance(page):
+    #    that does not clear the page are four different sentences, and each one is the row's reason. A cookie in the jar
+    #    does not skip this: a stale `cf_clearance` can sit beside a live challenge, and the page still needs a token.
+    if await challenge_present(page):
         sitekey, key_from = await turnstile_sitekey(page)
         SOLVER_LAST.update({"state": "", "detail": "", "sitekey": sitekey[:12], "seconds": 0.0})
-        if not sitekey:
+        if solver_off():
+            reason = f"{note}: the solver is turned off (WEB_DL_SOLVER=off)"
+            log(f"solver: {reason}")
+            SOLVER_LAST.update({"state": "off", "detail": "WEB_DL_SOLVER=off"})
+            emit({"type": "solver", "state": "off", "detail": "WEB_DL_SOLVER=off"})
+        elif not sitekey:
             if kind == "self":
                 # A managed interstitial usually has no Turnstile sitekey at all. That is not the end of the wait:
                 # the spinner wait below watches for its own script to finish.
                 log(f"{note}: no Turnstile sitekey on the spinner page; the wait for it to clear itself continues")
-                SOLVER_LAST.update({"state": "no-sitekey", "detail": f"{note}: no Turnstile sitekey on the spinner page"})
+                SOLVER_LAST.update({"state": "no-sitekey", "detail": "no Turnstile sitekey on the spinner page, so EzSolver was not asked"})
+                emit({"type": "solver", "state": "no-sitekey", "detail": "no Turnstile sitekey on the spinner page"})
             else:
                 reason = f"{note}: no Turnstile sitekey could be read on this page, so no token was asked for"
                 log(f"solver: {reason}")
-                SOLVER_LAST.update({"state": "no-sitekey", "detail": reason})
+                SOLVER_LAST.update({"state": "no-sitekey", "detail": "no Turnstile sitekey could be read, so EzSolver was not asked"})
+                emit({"type": "solver", "state": "no-sitekey", "detail": "no Turnstile sitekey could be read"})
         elif ezsolver is None:
             reason = f"{note}: the solver client could not be imported ({SOLVER_IMPORT_ERROR})"
             log(f"solver: {reason}")
             SOLVER_LAST.update({"state": "no-client", "detail": reason})
+            emit({"type": "solver", "state": "no-client", "detail": SOLVER_IMPORT_ERROR})
         else:
             ok, why = ezsolver.healthy()
             if not ok:
@@ -2058,11 +2180,12 @@ async def solve_challenge(
                 SOLVER_LAST.update({"state": "down", "detail": why})
                 emit({"type": "solver", "state": "down", "detail": why})
             else:
-                budget = max(10.0, min(ezsolver.solve_timeout_s(), deadline - time.monotonic()))
+                remaining = deadline - time.monotonic()
+                budget = max(1.0, min(ezsolver.solve_timeout_s(), remaining))
                 log(f"solver: asking for a token, sitekey from {key_from}, up to {budget:.0f} s")
                 emit({"type": "solver", "state": "asking", "detail": f"sitekey from {key_from}"})
                 try:
-                    answer = ezsolver.solve(sitekey, page.url, timeout_s=budget)
+                    answer = await asyncio.to_thread(ezsolver.solve, sitekey, page.url, timeout_s=budget)
                 except (ezsolver.SolverError, ezsolver.SolverDown) as error:
                     # A 500 is a normal failure: the service's own words go into the row, and the host is marked failed
                     # for the calibration list. Nothing is retried here.
@@ -2138,6 +2261,10 @@ async def solve_challenge(
             reason = SPINNER_SECOND
         else:
             reason = SPINNER_STILL
+        solver_state = str(SOLVER_LAST.get("state") or "")
+        solver_detail = str(SOLVER_LAST.get("detail") or "")
+        if solver_state in ("no-sitekey", "off", "down", "failed", "no-client") and solver_detail:
+            reason = f"{reason} ({solver_detail})"
         summary = reason
         state = "unsolved"
         log(f"challenge: {reason} after {seconds():.1f} s")
@@ -3816,6 +3943,7 @@ async def run_api_main(
                 watch_page_close(page)
                 emit_browser_started()
                 await install_pointer(page)
+                await install_shadow_hook(page)
                 # The source step is watched too: the owner sees the page the API call really lands on. The pump stops
                 # by itself when this page closes, so a finished attempt leaves no frame task behind.
                 if frames:
@@ -4178,6 +4306,7 @@ async def run_catalogue_main(launch: dict, spec: dict, timeout_ms: int, frames: 
         watch_page_close(page)
         emit_browser_started()
         await install_pointer(page)
+        await install_shadow_hook(page)
         if frames:
             asyncio.create_task(pump_frames(page, asyncio.Event()))
         await place_pointer(page)
@@ -4353,6 +4482,7 @@ async def run_follow_main(launch: dict, url: str, timeout_ms: int, frames: bool 
         watch_page_close(page)
         emit_browser_started()
         await install_pointer(page)
+        await install_shadow_hook(page)
         if frames:
             asyncio.create_task(pump_frames(page, asyncio.Event()))
         await place_pointer(page)

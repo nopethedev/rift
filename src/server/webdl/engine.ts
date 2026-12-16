@@ -642,6 +642,9 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
             }
             break;
           }
+          case "solver":
+            log.push(`solver: ${String(ev.state ?? "unknown")}${ev.detail ? ` (${String(ev.detail)})` : ""}`);
+            break;
           case "request":
             requests.push({
               url: String(ev.url),

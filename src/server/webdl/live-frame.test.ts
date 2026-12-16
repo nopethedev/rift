@@ -222,6 +222,62 @@ describe("the sidecar draws and reports", () => {
     expect(goto).toBeGreaterThan(solved);
   });
 
+  it("reads the Turnstile sitekey inside Cloudflare's closed shadow root", () => {
+    const constant = (name: string): string => {
+      const start = py.indexOf(`${name} = `);
+      expect(start).toBeGreaterThan(-1);
+      const bodyStart = py.indexOf('"""', start) + 3;
+      const end = py.indexOf('"""', bodyStart);
+      expect(bodyStart).toBeGreaterThan(3);
+      expect(end).toBeGreaterThan(bodyStart);
+      return py.slice(bodyStart, end);
+    };
+    const hook = constant("SHADOW_HOOK_JS");
+    const sitekeyScript = constant("TURNSTILE_SITEKEY_JS");
+    const iframe = {
+      src: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/f/ov2/av0/rch/0x4AAAAAAABkMYinukE8n7X-/auto/fbE/new/normal?lang=auto",
+    };
+    const root = {
+      querySelectorAll: (selector: string) => (selector === "iframe" ? [iframe] : []),
+    };
+    const win: Record<string, unknown> = {};
+    const doc = { querySelectorAll: () => [] };
+    const Element = function () {} as unknown as {
+      new (): { attachShadow: (init: { mode: string }) => unknown };
+      prototype: { attachShadow: (init: { mode: string }) => unknown };
+    };
+    Element.prototype.attachShadow = () => root;
+    // eslint-disable-next-line @typescript-eslint/no-implied-eval -- the sidecar's own script, run as it is written there
+    new Function("window", "document", "Element", hook)(win, doc, Element);
+    const created = new Element().attachShadow({ mode: "closed" });
+    expect(created).toBe(root);
+    expect(win.__riftShadowRoots as unknown[]).toContain(root);
+    // eslint-disable-next-line @typescript-eslint/no-implied-eval -- the sidecar's own script, run as it is written there
+    const found = new Function("window", "document", `return (${sitekeyScript})()`)(win, doc) as {
+      sitekey?: string;
+      from?: string;
+    };
+    expect(found.sitekey).toBe("0x4AAAAAAABkMYinukE8n7X-");
+    expect(found.from).toBe("the challenge frame URL");
+  });
+
+  it("asks EzSolver on the source page and respects WEB_DL_SOLVER=off", () => {
+    expect(py).toContain("SHADOW_HOOK_JS");
+    expect(py).toContain("async def install_shadow_hook(page)");
+    expect(py).toContain("window.__riftDeepAll");
+    expect(py).toContain("def solver_off()");
+    expect(py).toContain('os.environ.get("WEB_DL_SOLVER")');
+    const api = py.slice(py.indexOf("async def run_api_main"));
+    expect(api).toContain("install_shadow_hook(page)");
+    const solve = py.slice(py.indexOf("async def solve_challenge("));
+    expect(solve).toContain("if await challenge_present(page):");
+    expect(solve).not.toContain("if await challenge_present(page) and not await has_clearance(page):");
+    expect(solve).toContain("await asyncio.to_thread(ezsolver.solve");
+    expect(solve).toContain("solver_off()");
+    // The sitekey reader reads the Turnstile frame path, where Cloudflare puts its sitekey.
+    expect(py).toContain("0x4[A-Za-z0-9_-]");
+  });
+
   it("keeps the challenge tab in front and stops Firefox from throttling its timers", () => {
     expect(py).toContain("await page.bring_to_front()");
     expect(py).toContain('"dom.min_background_timeout_value": 10');

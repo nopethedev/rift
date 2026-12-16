@@ -101,6 +101,40 @@ describe("a failed capture names the real ending", () => {
       else process.env.WEB_DL_FIXTURE = before.fixture;
     }
   }, 20_000);
+
+  it("keeps the solver's own events in the capture log", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "sidecar-solver-"));
+    const script = path.join(dir, "fake-sidecar.sh");
+    writeFileSync(
+      script,
+      [
+        "#!/bin/sh",
+        "head -n 1 >/dev/null",
+        `echo '{"type":"solver","state":"asking","detail":"sitekey from the challenge frame URL"}'`,
+        `echo '{"type":"solver","state":"token","detail":"512 characters in 4.2 s, sitekey from the challenge frame URL","seconds":4.2}'`,
+        `echo '{"type":"page","finalUrl":"${PAGE}","title":"ok","html":"<html></html>","challenge":"solved","userAgent":"","cookies":"","bodyText":"","json":[]}'`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(script, 0o755);
+    const before = { py: process.env.CAMOUFOX_PYTHON, engine: process.env.WEB_DL_ENGINE, fixture: process.env.WEB_DL_FIXTURE };
+    process.env.CAMOUFOX_PYTHON = script;
+    delete process.env.WEB_DL_ENGINE;
+    delete process.env.WEB_DL_FIXTURE;
+    try {
+      const cap = await capturePage({ pageUrl: PAGE, host: "lplaygo", timeoutMs: 5_000, attempts: 1 });
+      expect(cap.log).toContain("solver: asking (sitekey from the challenge frame URL)");
+      expect(cap.log).toContain("solver: token (512 characters in 4.2 s, sitekey from the challenge frame URL)");
+    } finally {
+      if (before.py === undefined) delete process.env.CAMOUFOX_PYTHON;
+      else process.env.CAMOUFOX_PYTHON = before.py;
+      if (before.engine === undefined) delete process.env.WEB_DL_ENGINE;
+      else process.env.WEB_DL_ENGINE = before.engine;
+      if (before.fixture === undefined) delete process.env.WEB_DL_FIXTURE;
+      else process.env.WEB_DL_FIXTURE = before.fixture;
+    }
+  }, 20_000);
 });
 
 describe("nopechaStatus", () => {
