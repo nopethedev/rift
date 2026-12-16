@@ -209,6 +209,12 @@ export interface SourceProvider {
       token?: string | null;
       /** Follow a `/links/gos/<key>` page; tests inject a saved follow. */
       followPage?: (url: string) => Promise<import("../engine").FollowResult>;
+      /** Title ids so the embed page can be built from them; when this and `serverName` are set, embed is tried first. */
+      query?: SourceQuery;
+      /** The server's display name, sent as the embed page's `serverOrder`. */
+      serverName?: string | null;
+      /** Embed capture override for tests; the default opens the embed page in Camoufox. */
+      embedPage?: (url: string) => Promise<import("../engine").EmbedResult | null>;
     } & ChallengeHandoff,
   ): Promise<SourceLink>;
 }

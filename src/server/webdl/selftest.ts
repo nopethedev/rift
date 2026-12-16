@@ -124,7 +124,7 @@ export interface SelfTestDeps {
     q: { type: "movie" | "tv"; imdbId?: string; tmdbId?: number; season?: number; episode?: number },
     o: { store: CacheStore; frames?: FrameSink },
   ) => Promise<SourceServer[]>;
-  link?: (key: string, gosUrl?: string | null) => Promise<{ link: string; challenge?: ChallengeInfo }>;
+  link?: (key: string, gosUrl?: string | null, serverName?: string | null) => Promise<{ link: string; challenge?: ChallengeInfo }>;
   capture?: (
     pageUrl: string,
     adapter: HostAdapter,
@@ -407,8 +407,19 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   const store = deps.store ?? defaultStore();
   // Frames go to the step that is running: the source step owns the source browser, the adapter step the host pages.
   const sink: FrameSink = {};
+  const query = {
+    type: state.input.type,
+    imdbId: /^tt\d+$/i.test(state.input.id) ? state.input.id : undefined,
+    tmdbId: /^tt\d+$/i.test(state.input.id) ? undefined : Number(state.input.id),
+    season: state.input.type === "tv" ? state.input.season : undefined,
+    episode: state.input.type === "tv" ? state.input.episode : undefined,
+  };
   // The normal lookup asks the site's own api by id; an injected lookup (a test) keeps the api route label too.
-  const link = deps.link ?? ((key: string, gosUrl?: string | null) => primesrcProvider.link(key, { frames: sink, gosUrl }));
+  // The link call also passes the title ids and the server name so the embed page can be tried before `/l`.
+  const link =
+    deps.link ??
+    ((key: string, gosUrl?: string | null, serverName?: string | null) =>
+      primesrcProvider.link(key, { frames: sink, gosUrl, query, serverName }));
   const doFetch = deps.fetchImpl ?? fetch;
   const onFrame = (f: { data: string; url: string }) => {
     state.seq += 1;
@@ -432,13 +443,6 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   const clearanceLine = await clearanceStatus();
   state.clearanceLine = clearanceLine;
   const clearanceTag = clearance ? "with clearance" : "no clearance";
-  const query = {
-    type: state.input.type,
-    imdbId: /^tt\d+$/i.test(state.input.id) ? state.input.id : undefined,
-    tmdbId: /^tt\d+$/i.test(state.input.id) ? undefined : Number(state.input.id),
-    season: state.input.type === "tv" ? state.input.season : undefined,
-    episode: state.input.type === "tv" ? state.input.episode : undefined,
-  };
 
   // 1 — the real source call.
   setStep(state, "source", { state: "running" });
@@ -570,7 +574,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
         if (!probe) {
           owner = true;
           probe = Promise.resolve()
-            .then(() => link(row.key, row.gosUrl))
+            .then(() => link(row.key, row.gosUrl, row.name))
             .then(
               (value) => ({ ok: true as const, value }),
               (error: unknown) => ({ ok: false as const, error }),
@@ -579,7 +583,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
         }
         const outcome = await probe;
         if (outcome.ok) {
-          sourceLink = owner ? outcome.value : await link(row.key, row.gosUrl);
+          sourceLink = owner ? outcome.value : await link(row.key, row.gosUrl, row.name);
         } else {
           const message = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
           const sentence = unsolvedSentence(message);
@@ -593,7 +597,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
           }
           if (owner) throw outcome.error;
           // Not a source challenge: this row asks for its own key.
-          sourceLink = await link(row.key, row.gosUrl);
+          sourceLink = await link(row.key, row.gosUrl, row.name);
         }
       }
       noteChallenge(state, sourceLink?.challenge);

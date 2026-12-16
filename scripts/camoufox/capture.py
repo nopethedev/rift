@@ -4755,6 +4755,209 @@ async def run_follow_main(launch: dict, url: str, timeout_ms: int, frames: bool 
         return 0
 
 
+# The source's own embed page: the tiny selector the player shows. It sits on the catalogue host (same origin as the item
+# page), lists the servers and mounts the chosen video host in a child iframe. Reading that iframe gives the host page
+# without the protected /api/v1/l call. The page waits for a click on its play splash before it asks for the link.
+EMBED_WAIT_S = 5.0
+EMBED_SPLASH_JS = """
+() => !!document.querySelector('.spla')
+"""
+EMBED_IFRAMES_JS = """
+() => {
+  const deep = (selector) => {
+    try { if (typeof window.__riftDeepAll === 'function') return window.__riftDeepAll(selector); } catch (e) {}
+    try { return [...document.querySelectorAll(selector)]; } catch (e) { return []; }
+  };
+  const out = [];
+  for (const el of deep('iframe')) {
+    const src = String((el && (el.src || (el.getAttribute ? el.getAttribute('src') : ''))) || '').trim();
+    if (src && out.indexOf(src) < 0) out.push(src);
+  }
+  return out;
+}
+"""
+
+
+async def run_embed_main(launch: dict, url: str, timeout_ms: int, settle_ms: int, frames: bool = False) -> int:
+    """Open the source's embed page, click its play splash, and report what its frames, iframes and requests carried.
+
+    The embed page is the tiny selector the player shows: it lists the servers and mounts the chosen video host in a
+    child iframe. The Node side reads that iframe's URL (or a host document request) as the host link and only asks the
+    protected link endpoint when nothing here gave a host page.
+    """
+    from camoufox.async_api import AsyncCamoufox
+
+    started = time.monotonic()
+    deadline = started + max(10.0, timeout_ms / 1000.0)
+    wait_s = max(1.0, min(15.0, (settle_ms or int(EMBED_WAIT_S * 1000)) / 1000.0))
+
+    async with AsyncCamoufox(**launch) as browser:
+        context = await browser.new_context(
+            viewport={"width": CHALLENGE_VIEWPORT[0], "height": CHALLENGE_VIEWPORT[1]}
+        )
+        page = await context.new_page()
+        PAGE_CLOSED[0] = ""
+        watch_page_close(page)
+        emit_browser_started()
+        await install_pointer(page)
+        await install_shadow_hook(page)
+        if frames:
+            asyncio.create_task(pump_frames(page, asyncio.Event()))
+        await place_pointer(page)
+
+        seen: dict[str, dict] = {}
+
+        def on_request(req) -> None:
+            try:
+                target = str(req.url or "")
+                if not target or target in seen or len(seen) >= 120:
+                    return
+                seen[target] = {
+                    "url": target,
+                    "method": str(req.method or "GET"),
+                    "resourceType": str(req.resource_type or ""),
+                    "status": 0,
+                }
+            except Exception:  # noqa: BLE001 - a request event must never stop the capture
+                pass
+
+        def on_response(resp) -> None:
+            try:
+                target = str(resp.url or "")
+                if not target:
+                    return
+                info = seen.get(target)
+                if info is None:
+                    if len(seen) >= 120:
+                        return
+                    info = {"url": target, "method": "GET", "resourceType": "", "status": 0}
+                    seen[target] = info
+                info["status"] = int(resp.status or 0)
+                headers = resp.headers or {}
+                content_type = headers.get("content-type") or headers.get("Content-Type") or ""
+                if content_type:
+                    info["contentType"] = content_type.split(";")[0].strip()
+            except Exception:  # noqa: BLE001
+                pass
+
+        page.on("request", on_request)
+        page.on("response", on_response)
+        try:
+            log(f"embed: opening {mask_url(url)}")
+            left_ms = max(5_000, min(45_000, int((deadline - time.monotonic()) * 1000)))
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=left_ms)
+            log(f"embed: loaded {mask_url(page.url)} (HTTP {response.status if response else 0})")
+            # Give the embed script a moment to mount its play splash, then click it: the splash is what makes the
+            # embed ask for its host link. Without the click the page only shows the title.
+            splash_end = min(deadline, time.monotonic() + min(5.0, max(1.0, wait_s)))
+            has_splash = False
+            while time.monotonic() < splash_end and page_alive(page):
+                try:
+                    has_splash = bool(await page.evaluate(EMBED_SPLASH_JS))
+                except Exception:  # noqa: BLE001 - a page mid-navigation has no DOM yet
+                    has_splash = False
+                if has_splash:
+                    break
+                await asyncio.sleep(0.25)
+            clicked = False
+            if has_splash:
+                try:
+                    await page.locator(".spla").first.click(timeout=3000)
+                    clicked = True
+                except Exception as error:  # noqa: BLE001 - fall back to the element's own click
+                    try:
+                        clicked = bool(
+                            await page.evaluate(
+                                "() => { const el = document.querySelector('.spla'); if (!el) return false; el.click(); return true; }"
+                            )
+                        )
+                    except Exception:
+                        clicked = False
+                    log(f"embed: splash click used the page's own click ({type(error).__name__})")
+            if clicked:
+                log("embed: clicked the play splash")
+            else:
+                log("embed: no play splash to click; reading what the page loaded")
+            # Wait about five seconds (the job's settleMs) while the embed asks for the link and mounts the host iframe.
+            end = min(deadline, time.monotonic() + wait_s)
+            while time.monotonic() < end:
+                if not page_alive(page):
+                    break
+                await asyncio.sleep(0.25)
+            frame_urls: list[str] = []
+            try:
+                for frame in page.frames:
+                    fu = str(frame.url or "")
+                    if fu and fu not in frame_urls:
+                        frame_urls.append(fu)
+            except Exception:  # noqa: BLE001 - a closed page has no frames
+                pass
+            iframe_srcs: list[str] = []
+            try:
+                found = await page.evaluate(EMBED_IFRAMES_JS)
+                if isinstance(found, list):
+                    iframe_srcs = [str(x) for x in found if str(x or "").strip()]
+            except Exception:  # noqa: BLE001
+                pass
+            request_list = list(seen.values())
+            try:
+                html = (await page.content())[:MAX_HTML]
+            except Exception:  # noqa: BLE001
+                html = ""
+            try:
+                title = await page.title()
+            except Exception:  # noqa: BLE001
+                title = ""
+            try:
+                cookies = "; ".join(f"{c['name']}={c['value']}" for c in await context.cookies())
+            except Exception:  # noqa: BLE001
+                cookies = ""
+            try:
+                user_agent = await page.evaluate("() => navigator.userAgent")
+            except Exception:  # noqa: BLE001
+                user_agent = ""
+            try:
+                body_text = (await page.evaluate("() => document.body ? document.body.innerText : ''"))[:MAX_BODY]
+            except Exception:  # noqa: BLE001
+                body_text = ""
+            emit(
+                {
+                    "type": "embed",
+                    "url": safe_url(page),
+                    "frames": frame_urls,
+                    "iframes": iframe_srcs,
+                    "requests": request_list,
+                }
+            )
+            emit({"type": "cookies", "value": cookies})
+            emit(
+                {
+                    "type": "page",
+                    "finalUrl": page.url,
+                    "title": title,
+                    "html": html,
+                    "challenge": "none",
+                    "userAgent": user_agent,
+                    "bodyText": body_text,
+                }
+            )
+            took = round(time.monotonic() - started, 1)
+            log(
+                f"embed: {len(frame_urls)} frame(s), {len(iframe_srcs)} iframe(s), "
+                f"{len(request_list)} request(s) in {took} s"
+            )
+            for fu in frame_urls[:8]:
+                log(f"embed: frame {mask_url(fu)[:180]}")
+            for src in iframe_srcs[:8]:
+                log(f"embed: iframe {mask_url(src)[:180]}")
+            return 0
+        except Exception as e:  # noqa: BLE001 - the embed is an attempt; the Node side falls back to the api path
+            reason = f"{type(e).__name__}: {str(e).splitlines()[0][:200]}"
+            log(f"embed: failed ({reason})")
+            emit({"type": "error", "message": f"embed page failed: {reason}"})
+            return 1
+
+
 def start_command_reader(loop) -> None:
     """Read click commands on stdin while the browser runs. The job line came first; this thread takes what follows."""
 
@@ -4814,7 +5017,7 @@ async def main() -> int:
     # so the addon stays out of that browser and the humanizer is forced on for it.
     json_urls = [str(u) for u in (job.get("jsonUrls") or []) if u]
     # Every page this sidecar must read past a Turnstile is the humanizer's job, never the addon's.
-    if json_urls or catalogue_spec or job.get("follow"):
+    if json_urls or catalogue_spec or job.get("follow") or job.get("embed"):
         humanize = True
 
     try:
@@ -4863,7 +5066,7 @@ async def main() -> int:
     log(f"camoufox humanizer: {'on' if humanize else 'off'}" + (" (the source cloudflare challenge is passed by it)" if json_urls else ""))
     # NopeCHA is for the other captchas (hCaptcha, reCAPTCHA, a Turnstile widget on a video host). The source endpoint's
     # Cloudflare challenge is the humanizer's job, so the addon is never loaded for that call.
-    addons = [] if (json_urls or catalogue_spec or job.get("follow")) else addon_dirs()
+    addons = [] if (json_urls or catalogue_spec or job.get("follow") or job.get("embed")) else addon_dirs()
     if addons:
         launch["addons"] = addons
         log(f"addons: {', '.join(addons)}")
@@ -4877,6 +5080,8 @@ async def main() -> int:
         return await run_catalogue_main(launch, catalogue_spec, timeout_ms, frames)
     if job.get("follow"):
         return await run_follow_main(launch, url, timeout_ms, frames)
+    if job.get("embed"):
+        return await run_embed_main(launch, url, timeout_ms, settlement, frames)
 
     if json_urls:
         strategies = [str(s) for s in (job.get("strategies") or ["same-context"]) if s]

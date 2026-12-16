@@ -116,6 +116,24 @@ describe("the sidecar draws and reports", () => {
     expect(api).toContain("install_pointer(page)");
   });
 
+  it("loads the source embed page, clicks its play splash and records frames, iframes and requests", () => {
+    const embed = py.slice(py.indexOf("async def run_embed_main"), py.indexOf("def start_command_reader"));
+    expect(py).toContain("EMBED_WAIT_S = 5.0");
+    expect(embed).toContain('page.locator(".spla")');
+    expect(embed).toContain("page.frames");
+    expect(embed).toContain("EMBED_IFRAMES_JS");
+    expect(embed).toContain('"type": "embed"');
+    expect(embed).toContain('page.on("request", on_request)');
+    expect(py).toContain('if job.get("embed"):');
+    // The engine reads the embed event, and the source provider sets the embed switch before the api fallback.
+    const engine = readFileSync(path.join(process.cwd(), "src", "server", "webdl", "engine.ts"), "utf8");
+    expect(engine).toContain('case "embed"');
+    expect(engine).toContain("embed?: boolean");
+    const primesrc = readFileSync(path.join(process.cwd(), "src", "server", "webdl", "sources", "primesrc.ts"), "utf8");
+    expect(primesrc).toContain("embed: true");
+    expect(primesrc).toContain("serverOrder");
+  });
+
   it("opens the endpoint before an in-page fetch, never fetches from about:blank", () => {
     // A fetch from about:blank has no origin: Firefox refuses it with "TypeError: Network error when attempting to
     // fetch resource." (status 0, no content type). The same-context strategy must open the endpoint first.
@@ -200,8 +218,8 @@ describe("the sidecar draws and reports", () => {
     expect(py).toContain('"type": "start"');
     expect(py).toContain('"type": "browser"');
     expect(py).toContain("emit_start(headless)");
-    // Four places start a browser: the host page, the source call, the catalogue page, and the gos follow page.
-    expect(py.match(/emit_browser_started\(\)/g)?.length).toBe(5);
+    // Five places start a browser: the host page, the source call, the catalogue page, the gos follow page, and the source embed page.
+    expect(py.match(/emit_browser_started\(\)/g)?.length).toBe(6);
   });
 
   it("waits on a spinner-only challenge up to the full deadline and never reloads it", () => {

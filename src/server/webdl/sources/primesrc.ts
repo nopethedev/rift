@@ -21,11 +21,12 @@
  * found through the site's own search, and the page's title and year are checked against the film that was asked for. A
  * mismatch never produces rows.
  */
-import { capturePage, type CaptureOptions, type CatalogueRead, type HandoffEvent } from "../engine";
+import { capturePage, type CaptureOptions, type CatalogueRead, type EmbedResult, type HandoffEvent } from "../engine";
 import { WebdlError } from "../types";
 import { fetchJsonFromPage, fetchSourceJson } from "./session";
 import { cachedLookup, defaultStore, keys } from "../cache";
-import { adapterForSourceName } from "../hosts";
+import { adapterForSourceName, findAdapter } from "../hosts";
+import { maskSourceUrl } from "../mask";
 import {
   SOURCE_ROUTES,
   parseProviderJson,
@@ -102,6 +103,72 @@ export function primesrcSearchUrl(query: SourceQuery, base = sourceBaseUrl()): s
 export function primesrcLinkUrl(key: string, base = sourceBaseUrl(), token?: string | null): string {
   const url = `${base}/l?key=${encodeURIComponent(key)}`;
   return token && token.trim() ? `${url}&token=${encodeURIComponent(token.trim())}` : url;
+}
+
+/**
+ * The source's own embed page, the tiny selector the player shows:
+ *   https://primewire.channel/embed/movie?type=movie&tmdb=122&serverOrder=Voe
+ *   https://primewire.channel/embed/tv?type=tv&tmdb=1396&season=1&episode=1&serverOrder=Voe
+ *
+ * It is served by the catalogue host (same origin as the item page) and selects the server by name via `serverOrder`.
+ * The server key is not a query parameter of the embed; the page asks `/api/v1/s` for the list itself. The ids the
+ * lookup already has (TMDb / IMDb, season, episode) and the server's display name are enough to build it.
+ */
+export function primesrcEmbedUrl(query: SourceQuery, serverName?: string | null, base = catalogueBaseUrl()): string {
+  const params = new URLSearchParams();
+  params.set("type", query.type);
+  if (query.type === "tv" && query.tmdbId) params.set("tmdb", String(query.tmdbId));
+  else if (query.imdbId) params.set("imdb", query.imdbId);
+  else if (query.tmdbId) params.set("tmdb", String(query.tmdbId));
+  else throw new WebdlError("An embed URL needs a TMDb or IMDb id.", 400, "source-no-id");
+  if (query.type === "tv") {
+    if (query.season !== undefined) params.set("season", String(query.season));
+    if (query.episode !== undefined) params.set("episode", String(query.episode));
+  }
+  const name = (serverName || "").trim();
+  if (name) params.set("serverOrder", name);
+  return `${base.replace(/\/+$/, "")}/embed/${query.type}?${params.toString()}`;
+}
+
+/**
+ * Read the host link out of the embed capture: the iframe the embed mounted (the actual video host page) or a host
+ * document request it made. Same-origin API calls, Cloudflare Turnstile frames and the embed's ad host are skipped; a
+ * URL an adapter handles wins over an unknown one.
+ */
+export function embedHostLink(embed: EmbedResult | null | undefined, embedUrl: string): string | null {
+  if (!embed) return null;
+  let embedOrigin = "";
+  try {
+    embedOrigin = new URL(embedUrl).origin;
+  } catch {
+    embedOrigin = "";
+  }
+  const skipHost = (host: string): boolean =>
+    /(^|\.)(challenges\.cloudflare\.com|cloudflare\.com|plump-plastic\.com|primesrc\.me)$/i.test(host);
+  const candidates: string[] = [
+    ...(embed.iframes ?? []),
+    ...(embed.frames ?? []),
+    ...(embed.requests ?? [])
+      .filter((r) => !r.resourceType || ["document", "subframe", "iframe"].includes(r.resourceType))
+      .map((r) => r.url),
+  ];
+  const valid: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidates) {
+    let u: URL;
+    try {
+      u = new URL(String(raw ?? ""));
+    } catch {
+      continue;
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+    if (embedOrigin && u.origin === embedOrigin) continue;
+    if (skipHost(u.hostname)) continue;
+    if (seen.has(u.href)) continue;
+    seen.add(u.href);
+    valid.push(u.href);
+  }
+  return valid.find((url) => findAdapter(url) !== null) ?? valid[0] ?? null;
 }
 
 interface RawServer {
@@ -330,6 +397,40 @@ async function defaultFollowPage(
   return result.followed ?? { url, finalUrl: url, redirected: false, challenge: "unknown", seconds: 0 };
 }
 
+/** Open the source's embed page in the browser, click its play splash, and keep what its frames and requests carried. */
+async function defaultEmbedPage(
+  url: string,
+  opts: {
+    frames?: import("../types").FrameSink;
+    handoffMs?: number;
+    onHandoff?: (event: HandoffEvent) => void;
+    onChallenge?: NonNullable<CaptureOptions["onChallenge"]>;
+    session?: (opts: CaptureOptions) => import("../engine").CaptureSession;
+  },
+): Promise<EmbedResult | null> {
+  const options: CaptureOptions = {
+    pageUrl: url,
+    host: "source",
+    embed: true,
+    // Short on purpose: the embed is the preferred path, and a page that gives nothing must not hold up the fallback.
+    timeoutMs: Math.min(Number(process.env.WEB_DL_EMBED_MS) || 20_000, 20_000),
+    attempts: 1,
+    settleMs: 5000,
+    frames: !!opts.frames,
+    onFrame: opts.frames?.onFrame,
+    onFrameError: opts.frames?.onFrameError,
+    handoffMs: opts.handoffMs ?? 0,
+    onHandoff: opts.onHandoff,
+    onChallenge: opts.onChallenge,
+  };
+  const live = opts.session?.(options);
+  const result = live ? await live.result : await capturePage(options);
+  for (const line of result.log ?? []) {
+    if (/^embed:/.test(String(line))) console.log(`[webdl] source: ${String(line)}`);
+  }
+  return result.embed ?? null;
+}
+
 /** Split the JSON answer into servers. Shared by the hidden API fallback and by the old `lookup` path. */
 function serversFromJson(data: unknown): SourceServer[] {
   const raw = Array.isArray(data) ? data : isRecord(data) && Array.isArray(data.servers) ? data.servers : [];
@@ -515,6 +616,37 @@ export const primesrcProvider: SourceProvider = {
 
   async link(key, opts = {}) {
     const token = opts.token?.trim() || "";
+    // Preferred: open the source's own embed page (the page the player shows) and read the inner video-host iframe
+    // from it. The embed lives on the catalogue host and asks its own API from the same origin; only when it gives no
+    // host link does the protected `/l` call below run (with the solver when the challenge needs it).
+    if (opts.query && opts.serverName) {
+      let embedUrl = "";
+      try {
+        embedUrl = primesrcEmbedUrl(opts.query, opts.serverName);
+      } catch {
+        embedUrl = "";
+      }
+      if (embedUrl) {
+        try {
+          const embedded = opts.embedPage ? await opts.embedPage(embedUrl) : await defaultEmbedPage(embedUrl, opts);
+          const linked = embedHostLink(embedded, embedUrl);
+          if (linked) {
+            console.log(`[webdl] source: embed ${maskSourceUrl(embedUrl)} gave the host link ${linked}`);
+            return { link: linked, host: safeHost(linked), hostId: null } satisfies SourceLink;
+          }
+          const seen = embedded
+            ? `${embedded.frames?.length ?? 0} frame(s), ${embedded.iframes?.length ?? 0} iframe(s), ${embedded.requests?.length ?? 0} request(s)`
+            : "no capture";
+          console.log(
+            `[webdl] source: embed ${maskSourceUrl(embedUrl)} gave no host link (${seen}); asking the link endpoint`,
+          );
+        } catch (e) {
+          const why = e instanceof Error ? e.message : String(e);
+          console.log(`[webdl] source: embed ${maskSourceUrl(embedUrl)} failed (${why}); asking the link endpoint`);
+        }
+      }
+    }
+
     // The page route only (`WEB_DL_SOURCE_ROUTE=page`): follow the `/links/gos/<key>` page the item page wrote. The api
     // route asks `/l` for the key and never opens the catalogue page.
     if (opts.gosUrl && sourceRouteMode() === "page") {

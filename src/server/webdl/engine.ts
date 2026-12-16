@@ -189,6 +189,11 @@ export interface CaptureOptions {
    */
   generic?: boolean;
   playMs?: number;
+  /**
+   * Embed mode: open the source's own embed page (the tiny selector the player shows), click its play splash, wait
+   * `settleMs` and report every frame, iframe src and request it saw. Used before the protected link endpoint.
+   */
+  embed?: boolean;
 }
 
 /** One step of a handoff: the owner must click, his click went in, it cleared the page, it did not, or time ran out. */
@@ -365,6 +370,25 @@ export interface CaptureResult {
   catalogue?: CatalogueRead;
   /** Follow mode: the page a `/links/gos/<key>` link reached. */
   followed?: FollowResult;
+  /** Embed mode: the source's embed page and what its frames, iframes and requests carried. */
+  embed?: EmbedResult;
+}
+
+/** One request the embed page made, kept for its host link and for the log. */
+export interface EmbedRequestInfo {
+  url: string;
+  method?: string;
+  resourceType?: string;
+  status?: number;
+  contentType?: string;
+}
+
+/** What the embed page showed: every frame URL, every iframe src and every request it made. */
+export interface EmbedResult {
+  url: string;
+  frames: string[];
+  iframes: string[];
+  requests: EmbedRequestInfo[];
 }
 
 const DEFAULT_TIMEOUT = 90_000;
@@ -475,6 +499,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     challengeOuterMs: opts.challengeOuterMs ?? challengeOuterMs(),
     generic: opts.generic ?? false,
     playMs: opts.playMs ?? 0,
+    embed: opts.embed ?? false,
     humanize: process.env.WEB_DL_HUMANIZE !== "false",
     locale: process.env.WEB_DL_LOCALE || "en-US",
   };
@@ -534,6 +559,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
   let recovery: string | null = null;
   let catalogueRead: CatalogueRead | undefined;
   let followResult: FollowResult | undefined;
+  let embedResult: EmbedResult | undefined;
   const json: CapturedJson[] = [];
 
   // One attempt can use the whole timeout; every retry needs its own time before this kill switch fires.
@@ -729,6 +755,27 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
                 : `the redirect page never left ${followResult.url} (challenge ${followResult.challenge})`,
             );
             break;
+          case "embed": {
+            const strings = (value: unknown): string[] =>
+              Array.isArray(value) ? value.map((v) => String(v ?? "")).filter((v) => v.trim().length > 0) : [];
+            embedResult = {
+              url: String(ev.url ?? opts.pageUrl),
+              frames: strings(ev.frames),
+              iframes: strings(ev.iframes),
+              requests: Array.isArray(ev.requests)
+                ? (ev.requests as Record<string, unknown>[])
+                    .map((r) => ({
+                      url: String(r.url ?? ""),
+                      ...(r.method ? { method: String(r.method) } : {}),
+                      ...(r.resourceType ? { resourceType: String(r.resourceType) } : {}),
+                      ...(r.status !== undefined ? { status: Number(r.status) } : {}),
+                      ...(r.contentType ? { contentType: String(r.contentType) } : {}),
+                    }))
+                    .filter((r) => r.url.trim().length > 0)
+                : [],
+            };
+            break;
+          }
           case "json":
             json.push({
               url: String(ev.url),
@@ -870,7 +917,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
       opts.signal?.removeEventListener("abort", onAbort);
       exitCode = code;
       exitBySignal = signal ?? null;
-      if ((code !== 0 || signal) && !requests.length && !html && !json.length && !catalogueRead && !followResult) {
+      if ((code !== 0 || signal) && !requests.length && !html && !json.length && !catalogueRead && !followResult && !embedResult) {
         const ending = endingOf();
         const reason = failure ?? stage?.reason ?? null;
         const error = new WebdlError(sidecarFailureText({ ending, url: opts.pageUrl, stageReason: reason }), 502, "engine-failed");
@@ -882,7 +929,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     });
   });
 
-  if (!html && !requests.length && !json.length && !catalogueRead && !followResult) {
+  if (!html && !requests.length && !json.length && !catalogueRead && !followResult && !embedResult) {
     const ending = endingOf();
     // The stage is written inside the event handler, so read it through a wider type here (TypeScript narrows it to null).
     const reached = stage as unknown as CaptureStage | null;
@@ -895,7 +942,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     throw error;
   }
 
-  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed, calibrationCleared, frameError, recovery, stage, ending: endingOf(), ...(catalogueRead ? { catalogue: catalogueRead } : {}), ...(followResult ? { followed: followResult } : {}) };
+  return { finalUrl, title, html, requests, userAgent, cookies, challenge, challengeClicked, challengeInfo, bodyText, log, json, nopecha, calibrationUsed, calibrationCleared, frameError, recovery, stage, ending: endingOf(), ...(catalogueRead ? { catalogue: catalogueRead } : {}), ...(followResult ? { followed: followResult } : {}), ...(embedResult ? { embed: embedResult } : {}) };
   })();
   return { result, send: (line) => send(line), stop: () => stop() };
 }
@@ -915,6 +962,7 @@ async function readFixture(file: string): Promise<CaptureResult> {
     bodyText: raw.bodyText,
     log: raw.log ?? [`fixture: ${file}`],
     json: raw.json ?? [],
+    ...(raw.embed ? { embed: raw.embed } : {}),
   };
 }
 

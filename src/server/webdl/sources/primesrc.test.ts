@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { primesrcProvider, primesrcLinkUrl, primesrcSearchUrl } from "./primesrc";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { embedHostLink, primesrcEmbedUrl, primesrcProvider, primesrcLinkUrl, primesrcSearchUrl } from "./primesrc";
 import { isChallengeBody } from "./types";
 import { CHALLENGE_HTML, MOVIE_LINK, MOVIE_SEARCH, SOURCE_BASE, TV_LINK, TV_SEARCH, fakeJsonFetch, ok } from "./fixtures";
 import { mapSourceServers, adapterForSourceName } from "../hosts";
@@ -11,13 +11,17 @@ const tvLinkUrl = `${SOURCE_BASE}/l?key=wKBWM`;
 
 describe("PrimeSrc provider", () => {
   const previous = process.env.WEB_DL_SOURCE_URL;
+  const previousCatalogue = process.env.WEB_DL_CATALOGUE_URL;
   beforeEach(() => {
     process.env.WEB_DL_SOURCE_URL = SOURCE_BASE;
+    process.env.WEB_DL_CATALOGUE_URL = "https://primewire.channel";
     delete process.env.WEB_DL_SOURCE_ROUTE;
   });
   afterEach(() => {
     if (previous === undefined) delete process.env.WEB_DL_SOURCE_URL;
     else process.env.WEB_DL_SOURCE_URL = previous;
+    if (previousCatalogue === undefined) delete process.env.WEB_DL_CATALOGUE_URL;
+    else process.env.WEB_DL_CATALOGUE_URL = previousCatalogue;
   });
 
   it("looks a movie up by IMDb id and reads the servers", async () => {
@@ -164,6 +168,92 @@ describe("PrimeSrc provider", () => {
     const servers = await primesrcProvider.lookup({ type: "movie", imdbId: "tt0110357" }, { fetchJson: fakeJsonFetch({ [movieSearchUrl]: ok(body) }) });
     expect(servers).toHaveLength(1);
     expect(servers[0]).toMatchObject({ name: "Voe", key: "k1", quality: "1080p" });
+  });
+
+  it("builds the embed page from the title ids and the server name", () => {
+    expect(primesrcEmbedUrl({ type: "movie", tmdbId: 122 }, "Voe", "https://primewire.channel")).toBe(
+      "https://primewire.channel/embed/movie?type=movie&tmdb=122&serverOrder=Voe",
+    );
+    expect(primesrcEmbedUrl({ type: "tv", tmdbId: 1399, season: 2, episode: 3 }, "Filemoon", "https://primewire.channel/")).toBe(
+      "https://primewire.channel/embed/tv?type=tv&tmdb=1399&season=2&episode=3&serverOrder=Filemoon",
+    );
+    expect(primesrcEmbedUrl({ type: "movie", imdbId: "tt0110357" }, undefined, "https://primewire.channel")).toBe(
+      "https://primewire.channel/embed/movie?type=movie&imdb=tt0110357",
+    );
+    expect(() => primesrcEmbedUrl({ type: "tv" })).toThrow(/TMDb or IMDb id/);
+  });
+
+  it("prefers the host iframe from the embed page and skips the link endpoint", async () => {
+    const embedUrls: string[] = [];
+    const fetchJson = vi.fn(fakeJsonFetch({ [movieLinkUrl]: ok(MOVIE_LINK) }));
+    const link = await primesrcProvider.link("_ot5l", {
+      query: { type: "movie", imdbId: "tt0110357" },
+      serverName: "Voe",
+      embedPage: async (url) => {
+        embedUrls.push(url);
+        return {
+          url,
+          frames: [url, "https://voe.sx/e/abc123"],
+          iframes: ["https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/abc", "https://voe.sx/e/abc123"],
+          requests: [
+            { url: "https://primewire.channel/api/v1/l?key=_ot5l", method: "GET", resourceType: "fetch", status: 403 },
+            { url: "https://voe.sx/e/abc123", method: "GET", resourceType: "document", status: 200 },
+          ],
+        };
+      },
+      fetchJson,
+    });
+    expect(embedUrls).toEqual([
+      "https://primewire.channel/embed/movie?type=movie&imdb=tt0110357&serverOrder=Voe",
+    ]);
+    expect(link).toMatchObject({ link: "https://voe.sx/e/abc123", host: "voe.sx" });
+    expect(fetchJson).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the link endpoint when the embed gives no host link", async () => {
+    const fetchJson = vi.fn(fakeJsonFetch({ [movieLinkUrl]: ok(MOVIE_LINK) }));
+    const link = await primesrcProvider.link("_ot5l", {
+      query: { type: "movie", imdbId: "tt0110357" },
+      serverName: "Voe",
+      embedPage: async (url) => ({
+        url,
+        frames: [url, "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/abc"],
+        iframes: ["https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/abc", "https://primewire.channel/api/v1/l?key=_ot5l"],
+        requests: [
+          { url: "https://primewire.channel/api/v1/s?type=movie&imdb=tt0110357", method: "GET", resourceType: "fetch", status: 200 },
+          { url: "https://primewire.channel/api/v1/l?key=_ot5l", method: "GET", resourceType: "fetch", status: 403 },
+        ],
+      }),
+      fetchJson,
+    });
+    expect(fetchJson).toHaveBeenCalledWith(movieLinkUrl);
+    expect(link.link).toBe("https://voe.sx/e/t3isw0ddjm9v");
+  });
+
+  it("skips same-origin and Cloudflare URLs when it reads the host iframe", () => {
+    const embedUrl = "https://primewire.channel/embed/movie?type=movie&tmdb=122&serverOrder=Voe";
+    expect(
+      embedHostLink(
+        {
+          url: embedUrl,
+          frames: [embedUrl, "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x", "https://plump-plastic.com/?zone=1"],
+          iframes: [],
+          requests: [],
+        },
+        embedUrl,
+      ),
+    ).toBeNull();
+    expect(
+      embedHostLink(
+        {
+          url: embedUrl,
+          frames: [embedUrl, "https://filemoon.sx/e/xyz", "https://voe.sx/e/abc"],
+          iframes: ["about:blank", "https://filemoon.sx/e/xyz"],
+          requests: [],
+        },
+        embedUrl,
+      ),
+    ).toBe("https://filemoon.sx/e/xyz");
   });
 });
 

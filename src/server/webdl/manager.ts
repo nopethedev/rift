@@ -205,6 +205,9 @@ export interface RowSourceLive {
   handoffMs: number;
   /** The page was classified: the row says which Cloudflare page it met while it still waits. */
   onChallenge?: (info: { note: string; aim?: ChallengeAim }) => void;
+  /** Title ids and server name when the row has them: the embed page is tried before the protected link endpoint. */
+  query?: import("./sources/types").SourceQuery;
+  serverName?: string | null;
 }
 
 export async function linkFromSourceRow(key: string, live: RowSourceLive, gosUrl?: string | null): Promise<SourceLink> {
@@ -222,6 +225,8 @@ export async function linkFromSourceRow(key: string, live: RowSourceLive, gosUrl
     onChallenge: live.onChallenge,
     frames: { onFrame: live.onFrame, onFrameError: live.onFrameError },
     session: live.session,
+    query: live.query,
+    serverName: live.serverName,
   });
 }
 
@@ -399,7 +404,18 @@ export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> 
     throw new WebdlError(`The source has no server for "${hostInput}". It listed: ${names}.`, 404, "source-no-host");
   }
 
-  const link = await primesrcProvider.link(choice.key, { gosUrl: choice.gosUrl, token: choice.token });
+  const link = await primesrcProvider.link(choice.key, {
+    gosUrl: choice.gosUrl,
+    token: choice.token,
+    query: {
+      type: input.type,
+      tmdbId: input.tmdbId,
+      imdbId: input.imdbId,
+      season: input.season,
+      episode: input.episode,
+    },
+    serverName: choice.name,
+  });
   const r = await resolveHostUrl(link.link, { linkSession: link });
   const id = randomUUID();
   const saved: SavedResolution = { at: Date.now(), stream: r.stream, title: r.capture.title, note: resolveNote(r) };
