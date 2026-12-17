@@ -389,7 +389,11 @@ SHADOW_HOOK_JS = """
       }
     };
     visit(start || document);
-    for (const root of roots) visit(root);
+    for (const root of roots) {
+      // A shadow root whose host was removed from the page is gone: its old iframe must not keep a challenge alive.
+      try { if (root && root.host && root.host.isConnected === false) continue; } catch (e) {}
+      visit(root);
+    }
     return out;
   };
 })();
@@ -1784,6 +1788,9 @@ async def click_texts(page, labels: list[str]) -> None:
 # the automatic click solver off.
 
 SOLVER_LAST = {"state": "", "detail": "", "sitekey": "", "seconds": 0.0}
+# The challenge classification from the caller (`widget`, `self`, `image`), so the real-mouse fallback after
+# ClickSolver runs on a tick-box page even while the box is briefly hidden by its own spinner.
+CLICK_SOLVE_KIND = [""]
 
 
 def solver_off() -> bool:
@@ -1815,12 +1822,228 @@ class _SolverLogHandler(logging.Handler):
             pass
 
 
-async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
-    """Clear a Cloudflare challenge with playwright-captcha's ClickSolver.
+# The real-mouse loop that follows playwright-captcha's ClickSolver on a Cloudflare interstitial with a tick box.
+# A tick box that mounts late is looked for every half second; after each press the page gets a few seconds to clear.
+TICK_BOX_FIRST_WAIT_S = 0.8
+TICK_BOX_RETRY_S = 3.0
+TICK_BOX_POLL_S = 0.35
 
-    Returns (solved, detail, captcha_type, seconds). Tries the challenge kind the page's own markup names first
-    (interstitial for a full challenge page, Turnstile for an embedded response input) and the other one second.
-    Never raises: every failure is a sentence for the row.
+# The tick box itself, read through closed shadow roots when the page has them: a checkbox or a role=checkbox, in
+# frame-local CSS pixels. The frame helpers later map this point onto the page.
+TICK_BOX_JS = r"""
+() => {
+  const deep = (selector) => {
+    try { if (typeof window.__riftDeepAll === 'function') return window.__riftDeepAll(selector); } catch (e) {}
+    try { return [...document.querySelectorAll(selector)]; } catch (e) { return []; }
+  };
+  const shown = (el) => {
+    const r = el.getBoundingClientRect();
+    const s = window.getComputedStyle(el);
+    return r.width >= 4 && r.height >= 4 && s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+  };
+  for (const selector of ["input[type='checkbox']", "[role='checkbox']"]) {
+    for (const el of deep(selector)) {
+      if (!shown(el)) continue;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height };
+    }
+  }
+  return null;
+}
+"""
+
+
+async def challenge_frame_present(page) -> bool:
+    """A Cloudflare challenge iframe is still on the page (as a child frame or a visible element)."""
+    for frame in _child_frames(page):
+        url = (frame.url or "").lower()
+        if "challenges.cloudflare.com" in url or "/cdn-cgi/challenge-platform/" in url:
+            return True
+    for selector in (
+        "iframe[src*='challenges.cloudflare.com']",
+        "iframe[src*='challenge-platform']",
+        "iframe[title*='challenge' i]",
+    ):
+        try:
+            locator = page.locator(selector)
+            if await locator.count() > 0 and await locator.first.is_visible():
+                return True
+        except Exception:  # noqa: BLE001 - a page mid-navigation has no DOM
+            continue
+    return False
+
+
+async def challenge_iframe_gone(page) -> bool:
+    """The challenge iframe is gone and no challenge page words or markup are left."""
+    if not page_alive(page):
+        return False
+    if await challenge_frame_present(page):
+        return False
+    state = await page_state(page)
+    if state is None:
+        return False
+    if str(state.get("url") or "") in ("", "about:blank"):
+        return False
+    if str(state.get("ready") or "") == "loading" and not str(state.get("text") or "").strip():
+        return False
+    if blocked_page_mark(state):
+        return False
+    return not challenge_words(state)
+
+
+async def is_cloudflare_challenge(page) -> bool:
+    """Any sign this page is a Cloudflare challenge: challenge frame, markup, or title."""
+    for frame in _child_frames(page):
+        url = (frame.url or "").lower()
+        if "challenges.cloudflare.com" in url or "/cdn-cgi/challenge-platform/" in url:
+            return True
+    try:
+        html = (await page.content())[:400_000].lower()
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no markup
+        html = ""
+    if any(
+        mark in html
+        for mark in (
+            "challenges.cloudflare.com",
+            "/cdn-cgi/challenge-platform/",
+            "cf-chl-widget",
+            "challenge-stage",
+            "cf-turnstile-response",
+            "turnstile",
+        )
+    ):
+        return True
+    try:
+        title = (await page.title()).lower()
+    except Exception:  # noqa: BLE001 - a closed page has no title
+        title = ""
+    return any(mark in title for mark in CHALLENGE_TITLE_MARKS)
+
+
+async def solver_clear_result(page) -> tuple[bool, str]:
+    """Did the challenge clear? A real JSON answer from the API, a Turnstile token, or the challenge iframe gone."""
+    answer = await api_json_answer(page)
+    if answer:
+        content_kind = (answer.get("type") or "").split(";")[0].strip() or "JSON"
+        return True, f"the endpoint answered real JSON (HTTP {answer['status']}, {content_kind})"
+    pending = await turnstile_pending(page)
+    if pending is False:
+        return True, "the turnstile token arrived"
+    if await challenge_iframe_gone(page):
+        return True, "the challenge iframe went away"
+    return False, ""
+
+
+async def wait_solver_clear(page, seconds: float, deadline: float) -> tuple[bool, str]:
+    """Watch for a cleared challenge for up to `seconds` (never past the deadline)."""
+    end = min(deadline, time.monotonic() + max(0.0, seconds))
+    while True:
+        if not page_alive(page):
+            return False, ""
+        cleared, why = await solver_clear_result(page)
+        if cleared:
+            return True, why
+        if time.monotonic() >= end:
+            return False, ""
+        await asyncio.sleep(0.3)
+
+
+async def tick_box_point(page) -> tuple[float, float] | None:
+    """A real point on the tick box: the checkbox in the page or the challenge frame, else the measured target."""
+    try:
+        found = await page.evaluate(TICK_BOX_JS)
+        if isinstance(found, dict):
+            return float(found["x"]), float(found["y"])
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no DOM
+        pass
+    for frame in _child_frames(page)[:8]:
+        try:
+            if not await frame_is_widget(frame):
+                continue
+            local = await frame.evaluate(TICK_BOX_JS)
+            if not isinstance(local, dict):
+                continue
+            rect = await frame_rect(frame)
+            if rect is None:
+                continue
+            return map_frame_point(rect, rect["inner"], (float(local["x"]), float(local["y"])))
+        except Exception:  # noqa: BLE001 - a frame mid-navigation has no DOM
+            continue
+    try:
+        return await widget_point(page)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def click_tick_box_until_cleared(page, rng: random.Random, deadline: float, started: float) -> tuple[bool, str, int]:
+    """Click the tick box with the real mouse until the API answers JSON or the challenge iframe goes away.
+
+    Runs after playwright-captcha's ClickSolver: an exception from the library is not fatal when the challenge
+    really cleared, and a tick box that is still clickable, or that shows up late, is clicked here with the
+    browser's own mouse (Patchright) until the challenge clears or the budget runs out.
+    """
+    clicks = 0
+    next_click_at = time.monotonic() + TICK_BOX_FIRST_WAIT_S
+    while True:
+        if not page_alive(page):
+            return False, "the page closed while the tick box was being clicked", clicks
+        cleared, why = await solver_clear_result(page)
+        if cleared:
+            if clicks:
+                detail = (
+                    f"real mouse clicks cleared the challenge ({clicks} click(s) in "
+                    f"{round(time.monotonic() - started, 1)} s): {why}"
+                )
+            else:
+                detail = f"the challenge cleared: {why}"
+            return True, detail, clicks
+        now = time.monotonic()
+        if now >= deadline:
+            if clicks:
+                return False, f"clicked the tick box {clicks} time(s) with the real mouse, but the challenge stayed up", clicks
+            return False, "", clicks
+        state = await page_state(page)
+        if state is not None:
+            mark = blocked_page_mark(state)
+            if mark:
+                return False, f"the page is a cloudflare block page ({mark})", clicks
+        if now >= next_click_at:
+            point = await tick_box_point(page)
+            if point is not None:
+                try:
+                    await send_click(page, point[0], point[1], rng)
+                    clicks += 1
+                    next_click_at = time.monotonic() + TICK_BOX_RETRY_S
+                    log(
+                        f"solver: real mouse click {clicks} on the tick box at "
+                        f"{int(point[0])} x, {int(point[1])} y"
+                    )
+                except PageClosed:
+                    return False, "the page closed while the tick box was being clicked", clicks
+                except Exception as e:  # noqa: BLE001 - a click that fails is a sentence, not a crash
+                    next_click_at = time.monotonic() + TICK_BOX_RETRY_S
+                    log(
+                        f"solver: real mouse click {clicks + 1} on the tick box failed: "
+                        f"{type(e).__name__}: {str(e).splitlines()[0][:160]}"
+                    )
+            else:
+                # No tick box yet: a box that mounts late is still clicked when it appears.
+                next_click_at = time.monotonic() + 0.5
+                try:
+                    await drift(page, rng)
+                except Exception:  # noqa: BLE001 - a page mid-navigation has no pointer target
+                    pass
+        await asyncio.sleep(min(TICK_BOX_POLL_S, max(0.0, deadline - time.monotonic())))
+
+
+async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
+    """Clear a Cloudflare challenge with playwright-captcha's ClickSolver, then the browser's own real-mouse loop.
+
+    Returns (solved, detail, captcha_type, seconds). The challenge kind the page's own markup names is tried first
+    (interstitial for a challenge page, Turnstile for an embedded response input). An exception from the library is
+    not the final word: the page itself is checked after every attempt (real JSON from the API, a Turnstile token,
+    or the challenge iframe gone), and while a tick box is still clickable the browser keeps clicking it with the
+    real mouse until the challenge clears or the budget runs out. Never raises: every failure is a sentence.
     """
     started = time.monotonic()
     left = deadline - started
@@ -1844,10 +2067,13 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
         or "challenges.cloudflare.com/turnstile/v0" in html
     )
     has_interstitial = "/cdn-cgi/challenge-platform/" in html or "cf-chl-widget" in html or "challenge-stage" in html
-    if has_turnstile and not has_interstitial:
-        order = [CaptchaType.CLOUDFLARE_TURNSTILE, CaptchaType.CLOUDFLARE_INTERSTITIAL]
+    # A challenge page (interstitial/managed) mounts its tick box in the challenge iframe and has no Turnstile
+    # `div#success`. The library's Turnstile branch raises CaptchaDetectionError after the click on that page, so
+    # only the interstitial branch is asked there; anything the library cannot prove is left to the real-mouse loop.
+    if has_interstitial or not has_turnstile:
+        order = [CaptchaType.CLOUDFLARE_INTERSTITIAL]
     else:
-        order = [CaptchaType.CLOUDFLARE_INTERSTITIAL, CaptchaType.CLOUDFLARE_TURNSTILE]
+        order = [CaptchaType.CLOUDFLARE_TURNSTILE]
 
     handler = _SolverLogHandler()
     pw_logger = logging.getLogger("playwright_captcha")
@@ -1856,6 +2082,7 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
         pw_logger.setLevel(logging.INFO)
     detail = "no cloudflare challenge was detected"
     kind_name = ""
+    solved = False
     try:
         for captcha_type in order:
             if time.monotonic() >= deadline or not page_alive(page):
@@ -1872,6 +2099,8 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
                 f"({BROWSER_NOTE[0]}, up to {int(remaining)} s)"
             )
             emit({"type": "solver", "state": "asking", "detail": f"playwright-captcha {kind_name} ({BROWSER_NOTE[0]})"})
+            solver_error = ""
+            library_solved = False
             try:
                 async with ClickSolver(framework=framework, page=page, max_attempts=1, attempt_delay=1) as solver:
                     await asyncio.wait_for(
@@ -1886,27 +2115,75 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
                         timeout=remaining,
                     )
             except asyncio.TimeoutError:
-                detail = f"the click solver ran out of time on the {kind_name} page"
-                log(f"solver: failed ({detail})")
-                continue
+                solver_error = f"the click solver ran out of time on the {kind_name} page"
+                log(f"solver: failed ({solver_error})")
             except Exception as e:  # noqa: BLE001 - detection and solving failures are sentences, not crashes
                 line = (str(e).splitlines()[0][:200] if str(e) else "").strip()
-                detail = f"{type(e).__name__}: {line}" if line and type(e).__name__ not in line else (line or type(e).__name__)
-                log(f"solver: {kind_name} attempt failed ({detail})")
-                continue
-            # The library logs `No Cloudflare challenge detected` and returns quietly when its own selectors found
-            # nothing to click. A quiet return is not a success: look for its `Solved successfully` line instead.
-            if not any("Solved successfully" in line for line in handler.lines):
-                if any("No Cloudflare challenge detected" in line for line in handler.lines):
+                solver_error = f"{type(e).__name__}: {line}" if line and type(e).__name__ not in line else (line or type(e).__name__)
+                log(f"solver: {kind_name} attempt failed ({solver_error})")
+            if not solver_error:
+                # The library logs `No Cloudflare challenge detected` and returns quietly when its own selectors found
+                # nothing to click. A quiet return is not a success: only its `Solved successfully` line is a signal.
+                if any("Solved successfully" in line for line in handler.lines):
+                    library_solved = True
+                elif any("No Cloudflare challenge detected" in line for line in handler.lines):
                     detail = f"playwright-captcha found no Cloudflare {kind_name} challenge to click"
+                    log(f"solver: {kind_name} attempt failed ({detail})")
                 else:
                     detail = f"playwright-captcha finished the {kind_name} attempt without a solved signal"
-                log(f"solver: {kind_name} attempt failed ({detail})")
-                continue
+                    log(f"solver: {kind_name} attempt failed ({detail})")
+            # The page itself is the judge, not only the library's log or exception: a real JSON answer from the API,
+            # a Turnstile token, or a challenge iframe that is gone is a pass even when ClickSolver raised (for
+            # example the Turnstile success-element error on an interstitial challenge) or returned early.
+            checked, clear_detail = await wait_solver_clear(page, 3.0 if library_solved else 0.6, deadline)
+            if checked:
+                solved = True
+                if library_solved:
+                    detail = f"playwright-captcha ClickSolver cleared the {kind_name} challenge ({clear_detail})"
+                elif solver_error:
+                    detail = f"the ClickSolver error was harmless: the click cleared the challenge ({clear_detail})"
+                else:
+                    detail = f"the challenge cleared after the ClickSolver attempt ({clear_detail})"
+                break
+            if library_solved:
+                # A host page's embedded widget can stay mounted after its success element shows. On a real
+                # challenge page (or an API endpoint), the library's word alone is not trusted: the loop keeps going.
+                state = await page_state(page)
+                title = str((state or {}).get("title") or "").lower()
+                text = str((state or {}).get("text") or "").lower()
+                full_challenge = any(mark in title for mark in CHALLENGE_TITLE_MARKS) or any(
+                    word in text for word in CHALLENGE_TEXT
+                )
+                if not API_ENDPOINT and not full_challenge:
+                    detail = f"playwright-captcha ClickSolver cleared the {kind_name} challenge"
+                    solved = True
+                    break
+                detail = (
+                    f"playwright-captcha ClickSolver reported the {kind_name} challenge solved, "
+                    "but the page still shows it"
+                )
+                log(f"solver: {detail}")
+            elif solver_error:
+                detail = solver_error
+        # Real-mouse fallback: a Cloudflare interstitial/managed challenge with a tick box, whether ClickSolver
+        # failed, raised the success-element error, or timed out. A tick box that shows up late is still clicked.
+        if not solved and page_alive(page) and time.monotonic() < deadline and await is_cloudflare_challenge(page):
+            box_kind = await challenge_kind(page)
+            has_box_now = (await tick_box_point(page)) is not None
+            if CLICK_SOLVE_KIND[0] == "widget" or box_kind == "widget" or has_box_now:
+                log("solver: real-mouse click loop takes the cloudflare tick box")
+                loop_solved, loop_detail, _clicks = await click_tick_box_until_cleared(
+                    page, random.Random(), deadline, started
+                )
+                if loop_solved:
+                    solved = True
+                    detail = loop_detail
+                elif loop_detail:
+                    detail = f"{detail}; {loop_detail}" if detail and detail not in loop_detail else loop_detail
+        if solved:
             spent = round(time.monotonic() - started, 1)
-            detail = f"playwright-captcha ClickSolver cleared the {kind_name} challenge in {spent} s"
             SOLVER_LAST.update({"state": "solved", "detail": detail, "seconds": spent})
-            emit({"type": "solver", "state": "solved", "detail": f"{kind_name} cleared in {spent} s"})
+            emit({"type": "solver", "state": "solved", "detail": f"{kind_name or 'cloudflare'} cleared in {spent} s"})
             log(f"solver: cleared ({detail})")
             return True, detail, kind_name, spent
     finally:
@@ -2014,7 +2291,7 @@ async def watch_spinner_clear(
                 log(f"spinner wait: the page is a cloudflare block page ({mark})")
                 return "blocked", mark
             text = str(state.get("text") or "")
-            if looks_like_json(text):
+            if await json_answer_ready(page, state):
                 log(f"spinner wait: the endpoint answered JSON after {round(now - started, 1)} s")
                 return "cleared", "json"
             if not challenge_words(state) and text.strip():
@@ -2168,6 +2445,7 @@ async def solve_challenge(
             raise PageClosed(page_gone_reason())
         else:
             SOLVER_LAST.update({"state": "", "detail": "", "seconds": 0.0})
+            CLICK_SOLVE_KIND[0] = kind
             solved, solver_detail, captcha_type, spent = await click_solve(page, deadline)
             if solved:
                 # The click is done. Give the page a few seconds to navigate or put its token in place, then check.
@@ -3601,7 +3879,7 @@ async def watch_self_clear(page, rng: random.Random, seconds: float) -> tuple[bo
         state = await page_state(page)
         if state is not None:
             text = str(state.get("text") or "")
-            if looks_like_json(text):
+            if await json_answer_ready(page, state):
                 return True, motion
             if state.get("tick"):
                 return False, motion
@@ -3616,12 +3894,102 @@ async def watch_self_clear(page, rng: random.Random, seconds: float) -> tuple[bo
     if state is None:
         return False, motion
     text = str(state.get("text") or "")
-    return looks_like_json(text) or (not challenge_words(state) and bool(text.strip())), motion
+    json_ok = await json_answer_ready(page, state)
+    return json_ok or (not challenge_words(state) and bool(text.strip())), motion
 
 
 def looks_like_json(text: str) -> bool:
     head = (text or "").lstrip()[:1]
     return head in ("{", "[")
+
+
+def is_json_answer(status, content_type, text) -> bool:
+    """True when an HTTP answer is real JSON from the API: 2xx, a JSON content type, and a JSON body."""
+    try:
+        code = int(status or 0)
+    except (TypeError, ValueError):
+        return False
+    if not (200 <= code < 300):
+        return False
+    kind = str(content_type or "").lower()
+    if "json" not in kind or "html" in kind:
+        return False
+    body = str(text or "").lstrip()
+    return body[:1] in ("{", "[")
+
+
+PAGE_DOC_RESPONSES: dict[int, dict] = {}
+
+
+def install_doc_tracker(page) -> None:
+    """Record the last main-frame document response (status, content type, URL) for the API JSON check."""
+    PAGE_DOC_RESPONSES.pop(id(page), None)
+
+    def on_response(response) -> None:
+        try:
+            request = response.request
+            if str(getattr(request, "resource_type", "") or "") != "document":
+                return
+            frame = getattr(response, "frame", None) or getattr(request, "frame", None)
+            try:
+                main = page.main_frame
+            except Exception:  # noqa: BLE001
+                main = None
+            if frame is not None and main is not None and frame != main:
+                return
+            headers = {str(k).lower(): str(v) for k, v in (response.headers or {}).items()}
+            PAGE_DOC_RESPONSES[id(page)] = {
+                "url": str(response.url or ""),
+                "status": int(response.status or 0),
+                "contentType": headers.get("content-type", ""),
+            }
+        except Exception:  # noqa: BLE001 - a response event must never stop the capture
+            pass
+
+    try:
+        page.on("response", on_response)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def api_json_answer(page) -> dict | None:
+    """The page's own document is a real JSON answer from the API, or None.
+
+    The response facts come from the main-frame document response (status and content type), so a challenge HTML
+    page or an error page that happens to contain JSON text is never read as the API's answer.
+    """
+    if not API_ENDPOINT:
+        return None
+    doc = PAGE_DOC_RESPONSES.get(id(page)) or {}
+    if not doc:
+        return None
+    if not same_origin(str(doc.get("url") or ""), API_ENDPOINT):
+        return None
+    try:
+        text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no document to read
+        return None
+    if not is_json_answer(doc.get("status"), doc.get("contentType"), text):
+        return None
+    return {
+        "url": str(doc.get("url") or ""),
+        "status": int(doc.get("status") or 0),
+        "body": str(text or "")[:MAX_BODY],
+        "type": str(doc.get("contentType") or ""),
+    }
+
+
+async def json_answer_ready(page, state: dict | None = None) -> bool:
+    """True when the page is a real JSON answer from the API (or, outside API mode, a JSON document)."""
+    if API_ENDPOINT:
+        return (await api_json_answer(page)) is not None
+    text = str((state or {}).get("text") or "")
+    if not text:
+        try:
+            text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
+        except Exception:  # noqa: BLE001
+            return False
+    return looks_like_json(text)
 
 
 def browser_died_hard(error: Exception) -> bool:
@@ -3665,7 +4033,7 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
     status = response.status if response else 0
     content_type = (response.headers.get("content-type") if response else "") or ""
     text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
-    if looks_like_json(text) or (200 <= status < 300 and "json" in content_type.lower()):
+    if is_json_answer(status, content_type, text):
         return {"url": target, "status": status, "body": text[:MAX_BODY], "type": content_type, "cleared": cleared}
 
     if await challenge_present(page):
@@ -3702,10 +4070,14 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
             log(f"{short} answered with a challenge (HTTP {status}): the browser takes it")
             state, reason, _how, _secs = await solve_challenge(page, rng, deadline, click_ms, _started_at=challenge_started)
             log(f"{short}: challenge {state} ({reason or 'no click needed'})")
-            if state == "unsolved" and kind == "widget" and JOB.get("handoffMs") and not JOB.get("calibrate"):
-                log(f"{short}: the browser could not clear it; asking the owner for one click")
-                await handoff(page, [], rng, "unsolved")
-                state = "solved" if not await challenge_present(page) else "unsolved"
+            if state == "unsolved" and JOB.get("handoffMs") and not JOB.get("calibrate"):
+                # A tick box that mounted late makes this a widget page even when it looked like a spinner at first:
+                # the owner's click (frame click or VNC) is the fallback whenever a box is on the page now.
+                now_kind = await challenge_kind(page) if page_alive(page) else kind
+                if kind == "widget" or now_kind == "widget":
+                    log(f"{short}: the browser could not clear it; asking the owner for one click")
+                    await handoff(page, [], rng, "unsolved")
+                    state = "solved" if not await challenge_present(page) else "unsolved"
         # A page that closed during the challenge is named here: its next request would only fail with a protocol error.
         if not page_alive(page):
             raise PageClosed(page_gone_reason())
@@ -3733,12 +4105,19 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
         # The challenge really passed. The interstitial often returns to the endpoint by itself: read that document
         # first, and only ask the endpoint once more when the page is somewhere else or empty.
         cleared = True
+        answer = await api_json_answer(page)
+        if answer:
+            content_kind = (answer.get("type") or "").split(";")[0].strip() or "JSON"
+            log(f"{short}: the endpoint answered real JSON (HTTP {answer['status']}, {content_kind})")
+            return {"url": target, "status": answer["status"], "body": answer["body"], "type": answer["type"], "cleared": cleared}
         try:
             text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
         except Exception:  # noqa: BLE001
             text = ""
         if looks_like_json(text):
-            return {"url": target, "status": 200, "body": text[:MAX_BODY], "type": "application/json", "cleared": cleared}
+            # JSON text is on the page but the response facts are not tracked: ask the endpoint again so the answer
+            # carries its real status and content type, never a guessed 200/application/json.
+            log(f"{short}: the page shows JSON text; asking the endpoint for its real response")
         # The endpoint is asked again, never the root the challenge bounced us to.
         if page.url.rstrip("/") != target.rstrip("/"):
             log(f"{short}: back to the endpoint, not {mask_url(page.url)}")
@@ -3746,7 +4125,7 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
         status = response.status if response else 0
         content_type = (response.headers.get("content-type") if response else "") or ""
         text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
-        if looks_like_json(text) or (200 <= status < 300 and "json" in content_type.lower()):
+        if is_json_answer(status, content_type, text):
             return {"url": target, "status": status, "body": text[:MAX_BODY], "type": content_type, "cleared": cleared}
         log(f"{short}: the endpoint answered HTTP {status} ({content_type or 'no type'}) after the challenge")
 
@@ -3866,6 +4245,7 @@ async def run_api_main(
                     await context.add_cookies(cookies)
                     log(f"restored {len(cookies)} cookie(s) from the saved clearance")
                 page = await context.new_page()
+                install_doc_tracker(page)
                 # Keep the challenge tab in the foreground: a hidden tab can have its timers and animation frames
                 # throttled, and the interstitial clears itself from its own script.
                 await page.bring_to_front()
