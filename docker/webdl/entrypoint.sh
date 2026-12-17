@@ -3,14 +3,13 @@
 #
 # Headless is the default and starts no display: the container behaves as before.
 #
-# WEB_DL_HEADLESS=false starts Xvfb on XVFB_DISPLAY (default :99) and exports DISPLAY, so the app and the Camoufox
+# WEB_DL_HEADLESS=false starts Xvfb on XVFB_DISPLAY (default :99) and exports DISPLAY, so the app and the Chromium
 # browser it starts see a real display. If Xvfb cannot start, DISPLAY stays unset and the downloader reports
 # "A headed browser needs a display: ..." in the admin test page instead of pretending headed mode works.
 #
-# The Turnstile token service (scripts/ezsolver/, MIT) starts here too, unless WEB_DL_SOLVER=off. It runs its own Chrome
-# and needs a display of its own: the Xvfb below when the browser is headed, else its own Xvfb on :99. This script waits
-# for GET /health before the app starts, and starts the app anyway when the service never comes up: a dead service must
-# never keep Rift down, it only means a stuck challenge waits for the owner's own click.
+# There is no solver service any more: Cloudflare Turnstile and interstitial challenges are cleared in the page by
+# playwright-captcha's ClickSolver inside the same Chromium browser. WEB_DL_SOLVER=off turns that automatic click off,
+# and a challenge then waits for the owner's saved click or his own click over VNC.
 set -eu
 
 lower() {
@@ -28,7 +27,6 @@ display=""
 xvfb_pid=""
 vnc_pid=""
 ws_pid=""
-solver_pid=""
 
 if want_headed; then
   display="${XVFB_DISPLAY:-:99}"
@@ -120,97 +118,27 @@ else
   echo "screen sharing: off (WEB_DL_VNC_PASSWORD is not set)"
 fi
 
-# ---- The Turnstile token service (EzSolver) --------------------------------------------------------------------------
-#
-# One long-running service next to the app: it keeps one Chrome open and answers a token for a sitekey. It listens on the
-# loopback only (`EZ_SOLVER_PORT`, default 8191) and is never published, so it has no port in EXPOSE and no compose port.
-#
-# The wait is bounded: the app must start even when the service never answers. A row that needs a token then says the
-# service is not there and asks for the owner's own click.
-solver_port="${EZ_SOLVER_PORT:-8191}"
-solver_ready="${EZ_SOLVER_READY_S:-90}"
-# A value that is not a whole number would make the wait below endless: fall back to 90 s.
-case "$solver_ready" in
-  '' | *[!0-9]*) solver_ready=90 ;;
+# Name the browser stack in every container log, so the owner can tell at once which image is running. A missing path is
+# only a line here: the downloader itself reports the missing interpreter or browser stack in the admin test page.
+browser_python="${WEB_DL_PYTHON:-/opt/webdl/bin/python}"
+browser_script="${WEB_DL_SCRIPT:-/app/scripts/browser/capture.py}"
+if [ -x "$browser_python" ] && [ -r "$browser_script" ]; then
+  echo "browser: Chromium via Patchright (Playwright fallback) + playwright-captcha; python $browser_python; script $browser_script"
+else
+  echo "browser: missing interpreter or capture script (python $browser_python, script $browser_script)"
+fi
+solver_off=no
+case "$(lower "${WEB_DL_SOLVER:-on}")" in
+  off | 0 | false | no) solver_off=yes ;;
 esac
-case "$solver_port" in
-  '' | *[!0-9]*) solver_port=8191 ;;
+case "$(lower "${WEB_DL_CFSOLVE:-}")" in
+  off | 0 | false | no) solver_off=yes ;;
 esac
-
-solver_wanted() {
-  case "$(lower "${WEB_DL_SOLVER:-on}")" in
-    off | 0 | false | no) return 1 ;;
-    *) return 0 ;;
-  esac
-}
-
-stop_solver() {
-  if [ -n "$solver_pid" ]; then
-    kill -TERM "$solver_pid" 2>/dev/null || true
-    wait "$solver_pid" 2>/dev/null || true
-    solver_pid=""
-  fi
-}
-
-start_solver() {
-  if ! solver_wanted; then
-    echo "solver: off (WEB_DL_SOLVER=off): a challenge that needs a token waits for your click"
-    return 0
-  fi
-  if [ ! -f /app/scripts/ezsolver/supervise.py ]; then
-    echo "solver: not installed (/app/scripts/ezsolver/supervise.py is missing): the token path is off"
-    return 0
-  fi
-  # The service needs `nodriver`, which lives in the Camoufox virtualenv, not in the system python.
-  solver_python="/opt/camoufox/bin/python"
-  if [ ! -x "$solver_python" ]; then
-    solver_python="python3"
-  fi
-  # service.py reads PORT, the rest reads EZ_SOLVER_PORT: both are passed so they cannot disagree.
-  PORT="$solver_port" EZ_SOLVER_PORT="$solver_port" "$solver_python" /app/scripts/ezsolver/supervise.py &
-  solver_pid=$!
-
-  i=0
-  while :; do
-    if curl -fsS -m 2 "http://127.0.0.1:${solver_port}/health" >/dev/null 2>&1; then
-      echo "solver: ready after ${i} s"
-      return 0
-    fi
-    if [ "$i" -ge "$solver_ready" ]; then
-      break
-    fi
-    # A supervisor that already gave up (the restart cap) will never answer: say so at once, not after 90 s.
-    if ! kill -0 "$solver_pid" 2>/dev/null; then
-      break
-    fi
-    i=$((i + 1))
-    sleep 1
-  done
-  echo "solver: not ready after ${i} s (the token path is off; a row will ask for your click)"
-}
-
-# Name the Rust Cloudflare solver (`cfsolve`) in every container log. Even a missing binary prints a `cfsolve:` line:
-# the owner can tell at once which image is running and whether the source `/l` call will try it first.
-log_cfsolve() {
-  cfsolve_bin="${CFSOLVE_BIN:-/usr/local/bin/cfsolve}"
-  if [ ! -x "$cfsolve_bin" ]; then
-    echo "cfsolve: not installed ($cfsolve_bin is missing)"
-    return 0
-  fi
-  cfsolve_commit="${CFSOLVE_COMMIT:-}"
-  if [ -z "$cfsolve_commit" ] && [ -r /opt/cfsolve/COMMIT ]; then
-    cfsolve_commit=$(cat /opt/cfsolve/COMMIT 2>/dev/null || true)
-  fi
-  cfsolve_profile="${CFSOLVE_PROFILE:-/opt/cfsolve/profiles/safari-26-ios.json}"
-  if [ -r "$cfsolve_profile" ]; then
-    echo "cfsolve: installed ($cfsolve_bin, commit ${cfsolve_commit:-unknown}, profile safari-26-ios.json)"
-  else
-    echo "cfsolve: installed ($cfsolve_bin, commit ${cfsolve_commit:-unknown}; profile $cfsolve_profile is missing)"
-  fi
-}
-
-start_solver
-log_cfsolve
+if [ "$solver_off" = yes ]; then
+  echo "solver: off: a challenge waits for your saved or manual click"
+else
+  echo "solver: on (playwright-captcha ClickSolver in the page)"
+fi
 
 # Keep this script as the parent so nothing outlives the app, and pass a stop signal on to every child.
 # Stop Xvfb and never wait on it for more than about 5 s (a stuck server must not hold the container open).
@@ -231,7 +159,6 @@ stop_xvfb() {
 app=""
 stop() {
   if [ -n "$app" ]; then kill -TERM "$app" 2>/dev/null || true; fi
-  stop_solver
   stop_vnc
   stop_xvfb
 }
@@ -243,7 +170,6 @@ exec 3<&0
 app=$!
 wait "$app" && status=0 || status=$?
 
-stop_solver
 stop_vnc
 stop_xvfb
 exit "$status"

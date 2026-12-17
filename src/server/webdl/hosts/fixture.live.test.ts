@@ -1,11 +1,11 @@
 /**
- * The whole video-host chain, end to end, against the repo's own fixture host and a real Camoufox browser.
+ * The whole video-host chain, end to end, against the repo's own fixture host and a real Chromium browser.
  *
  * The real source and the real host domains sit behind Cloudflare, and the cloud IP here never passes it. This file proves
  * the same code on a host we control: a page that clears its "Checking your browser..." overlay by itself, a page that
  * never clears, a real 8 MB MP4 with ranged responses, a saved calibration that a later run applies, and a finished row.
  *
- * Opt-in only: `WEB_DL_LIVE=1 CAMOUFOX_PYTHON=… npx vitest run src/server/webdl/hosts/fixture.live.test.ts`.
+ * Opt-in only: `WEB_DL_LIVE=1 WEB_DL_PYTHON=… npx vitest run src/server/webdl/hosts/fixture.live.test.ts`.
  * Without WEB_DL_LIVE every test is skipped, so `npm test` stays green on CI, where there is no browser.
  * Database: SQLite (`DATABASE_URL` unset → `data/rift.db`); the calibration test needs the real table.
  */

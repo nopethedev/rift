@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Camoufox capture sidecar for Rift's video-host downloader.
+"""Browser capture sidecar for Rift's video-host downloader.
 
-Reads one JSON job from stdin, opens the page in Camoufox (patched Firefox: realistic fingerprint, humanized mouse and
-keyboard), waits for a Cloudflare/JS challenge, clicks the turnstile when it is there, records every media request the
-player makes (URL + the headers needed to replay it) and writes the final page HTML. Everything goes out on stdout as
-NDJSON, one event per line, so the Node side can forward a stream as soon as it shows up.
+Reads one JSON job from stdin, opens the page in a Playwright-based Chromium through Patchright (with stock Playwright
+as the fallback when Patchright cannot launch), passes Cloudflare Turnstile and interstitial challenges through
+playwright-captcha's ClickSolver, records every media request the player makes (URL + the headers needed to replay it)
+and writes the final page HTML. Everything goes out on stdout as NDJSON, one event per line, so the Node side can
+forward a stream as soon as it shows up.
 
 The challenge is retried: one click in one context often does nothing, so the script makes up to `attempts` fresh browser
 contexts (default 3), waits for the turnstile iframe to appear, moves the mouse to it in small steps, clicks, then waits
@@ -25,7 +26,8 @@ The browser is never given the user's real identity: this is a fresh, throwaway 
 capture finished (a stream may still be missing); anything else is a sidecar failure.
 
 Install (optional, see docs/DOWNLOADER.md):
-  python3 -m pip install camoufox[geoip] && python3 -m camoufox fetch
+  python3 -m pip install playwright-captcha patchright playwright
+  python3 -m patchright install chromium && python3 -m playwright install chromium
 """
 
 from __future__ import annotations
@@ -33,28 +35,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import math
 import os
-import platform
 import random
 import re
-import shutil
 import sys
 import threading
 import time
-from urllib.parse import quote, unquote, urlparse, urlsplit, urlunsplit
-
-# The solver client is the sibling folder `scripts/ezsolver`. A missing one is a sentence in the row, never an import
-# crash: without it a challenge waits for the owner's own click, and everything else still runs.
-_EZSOLVER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ezsolver")
-if _EZSOLVER_DIR not in sys.path:
-    sys.path.insert(0, _EZSOLVER_DIR)
-SOLVER_IMPORT_ERROR = ""
-try:
-    import rift_solver as ezsolver
-except Exception as _solver_error:  # noqa: BLE001 - named in the row instead of crashing the sidecar
-    ezsolver = None
-    SOLVER_IMPORT_ERROR = str(_solver_error).splitlines()[0][:160]
+from contextlib import asynccontextmanager
+from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
 
 # Query names that carry a credential. A source URL is shown to the owner (row, frame label, error, log), so the value
 # becomes `***`: the endpoint stays readable and the key never lands in a screenshot.
@@ -84,7 +74,7 @@ def same_origin(a: str, b: str) -> bool:
     """True when both URLs are http(s) on the same scheme and host:port.
 
     An in-page fetch with `mode: "same-origin"` only works from a page on the target's own origin. A fresh tab is at
-    about:blank, and Firefox rejects a fetch from there with "TypeError: Network error when attempting to fetch
+    about:blank, and the browser rejects a fetch from there with "TypeError: Network error when attempting to fetch
     resource." (status 0, no content type). Callers open the endpoint in the page first, then check this.
     """
     try:
@@ -137,8 +127,6 @@ TURNSTILE_POLL_S = 8.0
 SELF_CLEAR_WAIT_S = 8.0
 # After a real click the page often clears a second or two later: watch for that instead of sleeping blindly.
 CLICK_SETTLE_S = 6.0
-# A configured NopeCHA needs time to answer an image grid before the attempt is called a loss.
-NOPECHA_WAIT_S = 20.0
 # Everything a person can really click on a challenge page: a tick box, a Turnstile/hCaptcha frame, or the box
 # Cloudflare's own challenge page mounts. A page with none of these only shows a spinner and clears itself.
 CHALLENGE_WIDGET_SELECTORS = (
@@ -368,9 +356,9 @@ POINTER_JS = """
 
 
 # Cloudflare's managed challenge draws its Turnstile widget inside a closed shadow root: the page's light DOM then has no
-# iframe, no `data-sitekey` and no `cf-turnstile-response` field, so the sitekey reader saw nothing and EzSolver was never
-# asked. This hook runs before any page script and keeps a reference to every shadow root the page creates (closed ones
-# included), plus a deep query helper the other scripts use. It does not change the mode the page asked for.
+# iframe and no `cf-turnstile-response` field. This hook runs before any page script and keeps a reference to every
+# shadow root the page creates (closed ones included), plus a deep query helper the other scripts use. It does not
+# change the mode the page asked for.
 SHADOW_HOOK_JS = """
 (() => {
   if (window.__riftShadowHook) return;
@@ -477,10 +465,32 @@ TURNSTILE_HOOK_JS = r"""
 """
 
 
+async def add_init_script(page, script: str) -> None:
+    """Add a script before every new document. Patchright goes through CDP: its own `add_init_script` is known to break
+    the next navigation (net::ERR_NAME_NOT_RESOLVED), which is the same reason playwright-captcha uses CDP there."""
+    if BROWSER_KIND[0] == "patchright":
+        cdp = await page.context.new_cdp_session(page)
+        # A fresh CDP session needs the Page domain enabled before a new-document script is kept (seen in tests:
+        # without Page.enable the script was accepted but never ran). The session must stay open: detaching it removes
+        # its new-document scripts. It lives on the page object, so it is freed with the page.
+        await cdp.send("Page.enable")
+        await cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": script, "runImmediately": True})
+        kept = getattr(page, "_rift_cdp_sessions", None)
+        if kept is None:
+            kept = []
+            try:
+                setattr(page, "_rift_cdp_sessions", kept)
+            except Exception:  # noqa: BLE001 - a page that drops the attribute still keeps the session alive below
+                pass
+        kept.append(cdp)
+    else:
+        await page.add_init_script(script)
+
+
 async def install_pointer(page) -> None:
     """Draw the ring the owner sees in every frame. Never raises: a page without a body just has no ring yet."""
     try:
-        await page.add_init_script(POINTER_JS)
+        await add_init_script(page, POINTER_JS)
         await page.evaluate(POINTER_JS)
     except Exception:  # noqa: BLE001 - a missing ring must never stop a capture
         pass
@@ -494,18 +504,9 @@ async def install_shadow_hook(page) -> None:
     the init scripts on its next document.
     """
     scripts = (SHADOW_HOOK_JS, TURNSTILE_HOOK_JS)
-    try:
-        context = page.context
-        for script in scripts:
-            try:
-                await context.add_init_script(script)
-            except Exception:  # noqa: BLE001 - a context that refuses one hook still gets the page hook
-                pass
-    except Exception:  # noqa: BLE001
-        pass
     for script in scripts:
         try:
-            await page.add_init_script(script)
+            await add_init_script(page, script)
         except Exception:  # noqa: BLE001 - a page that refuses the hook still runs the light-DOM path
             pass
     for place in [page] + _child_frames(page):
@@ -614,215 +615,134 @@ def now_ms(start: float) -> int:
     return int((time.monotonic() - start) * 1000)
 
 
-# ------------------------------------------------------------ NopeCHA (CAPTCHA solver addon)
-
-ADDON_DEFAULT = "/opt/camoufox-addons/noptcha"
-
-
-def nopecha_path() -> str:
-    """Where the unpacked NopeCHA addon folder is: NOPECHA_EXT_PATH, else the image default."""
-    return (os.environ.get("NOPECHA_EXT_PATH") or ADDON_DEFAULT).strip()
-# Signed id of "NopeCHA: CAPTCHA Solver" 0.6.1 on addons.mozilla.org.
-NOPECHA_ID = "{2f67aecb-5dac-4f76-9378-0ac4f2bedc9c}"
-NOPECHA_POPUP = "assets/1pmjta.html"
-# The addon's own import page: its content script reads the URL hash and writes the key through the background page.
-NOPECHA_SETUP = "https://nopecha.com/setup"
-_NOPECHA_DONE = False
-# Set by setup_nopecha: the addon is in the browser this run (a key alone is not enough).
-_NOPECHA_LOADED = False
+# ---------------------------------------------------------------- The browser: Patchright Chromium, then Playwright
+# The browser is Chromium through Patchright (a stealth-patched Playwright). When Patchright is missing or its Chromium
+# will not start, stock Playwright Chromium is the fallback. `BROWSER_KIND` names the engine that really launched, so
+# the click solver uses the matching FrameworkType and the rows say the truth.
+BROWSER_KIND = ["patchright"]
+BROWSER_NOTE = ["patchright chromium"]
 
 
-def addon_dirs() -> list[str]:
-    """Extracted addon folders from CAMOUFOX_ADDONS (comma or colon separated), else the image default."""
-    raw = (os.environ.get("CAMOUFOX_ADDONS") or "").strip()
-    if raw.lower() in ("none", "off", "0"):
-        return []
-    wanted = [part.strip() for part in re.split(r"[:,]", raw) if part.strip()] if raw else [nopecha_path()]
-    found = []
-    key = (os.environ.get("NOPECHA_KEY") or "").strip()
-    if not key:
-        # The addon solves nothing without its key: leave it out instead of loading a dead extension.
-        wanted = [w for w in wanted if "nopecha" not in w.lower() and "noptcha" not in w.lower()]
-        log("nopecha: not loaded (no NOPECHA_KEY)")
-    for path in wanted:
-        if os.path.isfile(os.path.join(path, "manifest.json")):
-            found.append(path)
-        else:
-            log(f"addon skipped: {path} has no manifest.json")
-    return found
+class BrowserLaunchError(RuntimeError):
+    """Neither Patchright nor Playwright could start a Chromium browser."""
 
 
-def profile_dirs() -> list[str]:
-    """Every running Camoufox profile directory from the browser command lines."""
-    found = []
-    for pid in os.listdir("/proc"):
-        if not pid.isdigit():
-            continue
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as fh:
-                args = [part.decode(errors="ignore") for part in fh.read().split(b"\0")]
-        except OSError:
-            continue
-        if "-profile" not in args:
-            continue
-        index = args.index("-profile")
-        if index + 1 < len(args) and args[index + 1] not in found:
-            found.append(args[index + 1])
-    return found
+_MAIN_WORLD_PATCHED = False
 
 
-def installed_addons() -> dict[str, str]:
-    """Addon id -> internal uuid, from the profile prefs Firefox writes while it runs."""
-    addons: dict[str, str] = {}
-    for profile in profile_dirs():
-        try:
-            with open(os.path.join(profile, "prefs.js"), errors="ignore") as fh:
-                text = fh.read()
-        except OSError:
-            continue
-        match = re.search(r'user_pref\("extensions\.webextensions\.uuids", "(.+?)"\);', text)
-        if not match:
-            continue
-        try:
-            addons.update(json.loads(match.group(1).encode().decode("unicode_escape")))
-        except (ValueError, UnicodeDecodeError):
-            continue
-    return addons
+def patchright_main_world() -> None:
+    """Make Patchright's `evaluate` run in the page's main world by default, as Playwright does.
 
-
-def nopecha_artifact(name: str, text: str) -> str:
-    """Write one page or note next to the other run artifacts; returns the path for the log."""
-    stamp = time.strftime("%Y-%m-%dT%H-%M-%S", time.gmtime())
-    directory = os.path.join("perf", f"webdl-{stamp}-nopecha")
-    os.makedirs(directory, exist_ok=True)
-    path = os.path.join(directory, name)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    return path
-
-
-# Fill the addon's key field, if the page ever opens in this browser: find a real input, set it through the native
-# setter (so the page's own framework sees the change), press Enter and click a save-like button.
-SET_NOPECHA_KEY_JS = """
-(key) => {
-  const inputs = Array.from(document.querySelectorAll('input, textarea'));
-  const named = (el) => [(el.placeholder || ''), (el.name || ''), (el.id || ''), (el.getAttribute('aria-label') || '')].join(' ');
-  const field = inputs.find((el) => /key|token|api/i.test(named(el))) || inputs[0];
-  if (!field) return { found: false, inputs: inputs.length, text: (document.body ? document.body.innerText : '').slice(0, 400) };
-  const proto = field.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-  Object.getOwnPropertyDescriptor(proto, 'value').set.call(field, key);
-  field.dispatchEvent(new Event('input', { bubbles: true }));
-  field.dispatchEvent(new Event('change', { bubbles: true }));
-  field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-  const button = Array.from(document.querySelectorAll('button')).find((b) => /save|apply|submit|enable|ok/i.test(b.innerText || ''));
-  if (button) button.click();
-  return { found: true, tag: field.tagName, name: named(field).trim(), typed: field.value === key };
-}
-"""
-
-READ_NOPECHA_KEY_JS = """
-() => {
-  const inputs = Array.from(document.querySelectorAll('input, textarea'));
-  return inputs.map((el) => el.value || '').filter(Boolean);
-}
-"""
-
-
-def nopecha_configured() -> bool:
-    """Is a NopeCHA key set for this run? It only solves an image challenge when the addon got the key."""
-    return bool((os.environ.get("NOPECHA_KEY") or "").strip())
-
-
-async def setup_nopecha(context) -> dict:
-    """Report whether the addon is loaded, and import NOPECHA_KEY when it is set. Never raises."""
-    global _NOPECHA_DONE, _NOPECHA_LOADED
-    addons = {}
-    for _ in range(24):
-        addons = installed_addons()
-        if NOPECHA_ID in addons:
-            break
-        await asyncio.sleep(0.5)
-    loaded = NOPECHA_ID in addons
-    _NOPECHA_LOADED = loaded
-    uuid = addons.get(NOPECHA_ID)
-    log(f"nopecha loaded: {'yes' if loaded else 'no'}" + (f" (uuid {uuid})" if uuid else " (addon not in the browser prefs)"))
-    key = (os.environ.get("NOPECHA_KEY") or "").strip()
-    result = {"loaded": loaded, "keySet": "skipped", "detail": ""}
-    if not loaded:
-        # Name the folder: a missing addon folder is the most common reason an image challenge stays unsolved, and the
-        # row repeats this line in plain words instead of failing without a word.
-        folder = nopecha_path()
-        result["detail"] = (
-            f"no manifest.json in {folder}"
-            if not os.path.isfile(os.path.join(folder, "manifest.json"))
-            else "the addon is not in the browser"
-        )
-    elif not key:
-        result["detail"] = "NOPECHA_KEY is not set"
-    elif _NOPECHA_DONE:
-        result.update(keySet="yes", detail="set earlier in this run")
-    else:
-        result.update(await _import_nopecha_key(context, uuid, key))
-    _NOPECHA_DONE = True
-    log(f"nopecha key set: {result['keySet']}" + (f" ({result['detail']})" if result.get("detail") else ""))
-    return result
-
-
-async def _import_nopecha_key(context, uuid: str | None, key: str) -> dict:
-    """Try the addon's settings page first, then its documented import page. Log what really happened."""
-    if uuid:
-        page = None
-        try:
-            page = await context.new_page()
-            await page.goto(f"moz-extension://{uuid}/{NOPECHA_POPUP}", wait_until="domcontentloaded", timeout=10_000)
-            html = await page.content()
-            path = nopecha_artifact("nopecha-settings.html", html.replace(key, "***"))
-            log(f"nopecha settings page opened ({len(html)} bytes, saved to {path})")
-            typed = await page.evaluate(SET_NOPECHA_KEY_JS, key)
-            if not typed.get("found"):
-                note = nopecha_artifact("nopecha-no-field.txt", json.dumps(typed, indent=2) + "\n")
-                log(f"nopecha settings page has no key field ({typed.get('inputs')} inputs); saved to {note}")
-            else:
-                await asyncio.sleep(1.5)
-                values = await page.evaluate(READ_NOPECHA_KEY_JS)
-                if key in values:
-                    return {"keySet": "yes", "detail": "read back from the settings page"}
-                log(f"nopecha settings page did not keep the key in field {typed.get('name')!r}")
-        except Exception as e:  # noqa: BLE001
-            note = nopecha_artifact("nopecha-settings-error.txt", f"{type(e).__name__}: {e}\n")
-            log(f"nopecha settings page did not open: {type(e).__name__}: {str(e).splitlines()[0][:160]} (saved to {note})")
-        finally:
-            if page is not None:
-                try:
-                    await page.close()
-                except Exception:  # noqa: BLE001
-                    pass
-
-    # The addon's own import page (https://nopecha.com/setup#KEY) hands the key to its background script. That is the
-    # documented flow for a browser whose extension pages cannot be opened by automation.
-    page = None
+    Patchright defaults `isolated_context=True`, so a script could see the DOM but never the page's own JS state:
+    our shadow-root hook, pointer ring and page probes all live on `window`. Without this the closed-shadow-root
+    queries would find nothing. playwright-captcha wraps `page.evaluate` the same way while it solves.
+    """
+    global _MAIN_WORLD_PATCHED
+    if _MAIN_WORLD_PATCHED:
+        return
     try:
-        page = await context.new_page()
-        await page.goto(f"{NOPECHA_SETUP}#{quote(key, safe='')}", wait_until="domcontentloaded", timeout=45_000)
-        await page.wait_for_function("() => /Imported settings|Invalid URL/.test(document.body ? document.body.innerText : '')", timeout=20_000)
-        text = await page.evaluate("() => document.body ? document.body.innerText : ''")
-        html = await page.content()
-        path = nopecha_artifact("nopecha-import.html", html.replace(key, "***"))
-        if "Imported settings" in text and re.search(r"^key\b", text, re.M):
-            log(f"nopecha key imported through {NOPECHA_SETUP} (page saved to {path})")
-            return {"keySet": "yes", "detail": "imported through nopecha.com/setup; not re-read from addon storage"}
-        log(f"nopecha import page did not list a key ({text.strip().splitlines()[:2]!r}); saved to {path}")
-        return {"keySet": "no", "detail": "the import page did not accept the key"}
-    except Exception as e:  # noqa: BLE001
-        note = nopecha_artifact("nopecha-import-error.txt", f"{type(e).__name__}: {e}\n")
-        log(f"nopecha key import failed: {type(e).__name__}: {str(e).splitlines()[0][:160]} (saved to {note})")
-        return {"keySet": "no", "detail": "the import page did not load"}
-    finally:
-        if page is not None:
+        from patchright.async_api import Frame, Page
+    except Exception:  # noqa: BLE001 - leave the default in place if the classes cannot be imported
+        return
+    for cls in (Page, Frame):
+        original = cls.evaluate
+
+        async def evaluate(self, expression, arg=None, *, isolated_context=False, _original=original):
+            return await _original(self, expression, arg, isolated_context=isolated_context)
+
+        cls.evaluate = evaluate
+    _MAIN_WORLD_PATCHED = True
+
+
+def proxy_settings(proxy) -> dict | None:
+    """Playwright's proxy object. A URL with user:pass is split, so Chromium gets real credentials."""
+    if not proxy:
+        return None
+    if isinstance(proxy, dict):
+        return proxy
+    text = str(proxy).strip()
+    if not text:
+        return None
+    try:
+        parts = urlsplit(text)
+    except Exception:  # noqa: BLE001 - a malformed proxy is passed as the server and left to fail clearly
+        return {"server": text}
+    if parts.scheme and parts.hostname:
+        server = f"{parts.scheme}://{parts.hostname}" + (f":{parts.port}" if parts.port else "")
+        found: dict = {"server": server}
+        if parts.username:
+            found["username"] = unquote(parts.username)
+        if parts.password:
+            found["password"] = unquote(parts.password)
+        return found
+    return {"server": text}
+
+
+@asynccontextmanager
+async def open_browser(launch: dict):
+    """Yield a launched Chromium browser: Patchright first, stock Playwright as the fallback."""
+    headless = bool(launch.get("headless", True))
+    args = list(launch.get("args") or [])
+    proxy = proxy_settings(launch.get("proxy"))
+    errors: list[str] = []
+    for kind in ("patchright", "playwright"):
+        try:
+            if kind == "patchright":
+                from patchright.async_api import async_playwright
+            else:
+                from playwright.async_api import async_playwright
+        except Exception as e:  # noqa: BLE001 - a missing package names itself in the row
+            errors.append(f"{kind} import failed: {type(e).__name__}: {e}")
+            continue
+        driver = await async_playwright().start()
+        try:
+            options: dict = {"headless": headless, "args": args}
+            if proxy:
+                options["proxy"] = proxy
+            # Patchright in headless mode uses the full Chromium build (new headless) instead of the old headless shell,
+            # which is the setup Patchright documents as stealthy.
+            if kind == "patchright" and headless:
+                options["channel"] = "chromium"
+            browser = await driver.chromium.launch(**options)
+        except Exception as e:  # noqa: BLE001 - the next engine gets its turn
+            errors.append(f"{kind} launch failed: {type(e).__name__}: {str(e).splitlines()[0][:200]}")
             try:
-                await page.close()
+                await driver.stop()
             except Exception:  # noqa: BLE001
                 pass
+            continue
+        BROWSER_KIND[0] = kind
+        BROWSER_NOTE[0] = f"{kind} chromium"
+        if kind == "patchright":
+            patchright_main_world()
+        if errors:
+            log(f"browser: {kind} chromium started after a fallback ({'; '.join(errors)})")
+        try:
+            yield browser
+        finally:
+            try:
+                await browser.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await driver.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        return
+    raise BrowserLaunchError(
+        "no chromium browser could be started: " + "; ".join(errors or ["patchright and playwright are not installed"])
+    )
+
+
+def launch_context(launch: dict, extra: dict | None = None) -> dict:
+    """Context options that carry the job's locale, plus whatever the caller set."""
+    options: dict = {"locale": (launch or {}).get("locale") or JOB.get("locale") or "en-US"}
+    if extra:
+        options.update(extra)
+    return options
+
+
+# No browser addon is loaded: the Chromium browser uses playwright-captcha's ClickSolver instead.
 
 
 async def challenge_present(page) -> bool:
@@ -940,8 +860,8 @@ async def human_fidget(page, rng: random.Random, moves: int | None = None) -> No
         x, y = rng.uniform(30, width - 30), rng.uniform(30, height - 30)
         await pointer_move(page, x, y, rng)
         await vary(rng, 0.04, 0.2)
-        # Camoufox's own humanizer already softens every move, so a few short moves are enough here: more of them would
-        # eat the click budget without making the pointer look any more human.
+        # A few short moves are enough here: more of them would eat the click budget without making the pointer look any
+        # more human.
         for _ in range(moves if moves is not None else rng.randint(1, 3)):
             # Short, uneven steps: an impatient hand, never a straight line at one speed.
             x = min(width - 15, max(15, x + rng.choice((-1, 1)) * rng.uniform(12, 90)))
@@ -1852,246 +1772,148 @@ async def click_texts(page, labels: list[str]) -> None:
             continue
 
 
-# ---- The Turnstile token path: EzSolver, not our own clicker (2026-12-14) --------------------------------
+# ---- The click solver: playwright-captcha (MIT) on top of Patchright or Playwright -------------------------------------
 #
-# Rift used to click the box itself: a curved pointer path, a press ladder, a read-back, reloads and retries. All of that
-# is gone. A challenge is now cleared by a token for the page's real sitekey, minted by the EzSolver service
-# (scripts/ezsolver, MIT, a real Google Chrome over nodriver) and put into the page we already have open.
+# Cloudflare Turnstile and interstitial challenges are cleared in the page itself by playwright-captcha's ClickSolver:
+# it finds the challenge iframe (closed shadow roots included), waits for the
+# checkbox, clicks it and checks that the token arrived or the challenge went away. A page that still will not clear
+# falls back to the spinner wait below, the saved click for the host, and the owner's own click card.
 #
-# Why the token is injected and not carried by a cookie: EzSolver's Chrome is not our Camoufox, and a `cf_clearance`
-# cookie belongs to the browser, IP and user agent that solved it, so it cannot move between them. The page keeps its own
-# session; the token goes into the page's own `cf-turnstile-response` field and the page's own form path sends it.
-#
-# Every failure here is a sentence, never a crash: no sitekey readable, the service not answering, the service answering
-# with an error, or a token that did not clear the page. Each one ends the same way, with the owner's click card.
+# Every failure here is a sentence, never a crash: the package is missing, no captcha was detected, the checkbox was
+# never found, or the page stayed up after the click. `WEB_DL_SOLVER=off` (or the older `WEB_DL_CFSOLVE=off`) turns
+# the automatic click solver off.
 
 SOLVER_LAST = {"state": "", "detail": "", "sitekey": "", "seconds": 0.0}
 
 
 def solver_off() -> bool:
-    """Is the token path turned off on purpose? Same rule as Node's `solverOff`: only the exact value `off`."""
-    return (os.environ.get("WEB_DL_SOLVER") or "").strip().lower() == "off"
+    """Is the automatic click solver turned off on purpose? `off` on either switch does it."""
+    for name in ("WEB_DL_SOLVER", "WEB_DL_CFSOLVE"):
+        if (os.environ.get(name) or "").strip().lower() in ("off", "0", "false", "no"):
+            return True
+    return False
 
 
-# Where the sitekey is, in the order a page really carries it: the widget's own attribute, the challenge iframe's URL,
-# then Cloudflare's own options object. The widget often lives inside a closed shadow root, so every lookup goes through
-# the deep query helper installed by `SHADOW_HOOK_JS`. Turnstile puts its sitekey in the iframe path (`/0x4…/`), not only
-# in a `sitekey=` query parameter.
-TURNSTILE_SITEKEY_JS = r"""
-() => {
-  const clean = (value) => (typeof value === 'string' && value.trim() ? value.trim() : '');
-  const deep = (selector) => {
-    try {
-      if (typeof window.__riftDeepAll === 'function') return window.__riftDeepAll(selector);
-    } catch (e) {}
-    try { return [...document.querySelectorAll(selector)]; } catch (e) { return []; }
-  };
-  const keyFromUrl = (url) => {
-    const text = String(url || '');
-    const query = /[?&]sitekey=([^&#]+)/.exec(text);
-    if (query) {
-      try { return decodeURIComponent(query[1]); } catch (e) { return query[1]; }
-    }
-    const path = /\/(0x4[A-Za-z0-9_-]{10,})(?:[/?#]|$)/.exec(text);
-    return path ? path[1] : '';
-  };
-  const renders = [];
-  try {
-    for (const item of (window.__riftTsRenders || [])) {
-      if (item && item.opts) renders.push(item.opts);
-    }
-  } catch (e) {}
-  const withExtra = (key, from) => {
-    let opts = null;
-    for (const o of renders) {
-      if (clean(o.sitekey) === key) { opts = o; break; }
-    }
-    return {
-      sitekey: key,
-      from: from,
-      action: clean(opts && opts.action),
-      cdata: clean(opts && (opts.cData || opts.cdata)),
-    };
-  };
-  for (const el of deep('[data-sitekey]')) {
-    const key = clean(el.getAttribute ? el.getAttribute('data-sitekey') : '');
-    if (key) return withExtra(key, 'a data-sitekey on the page');
-  }
-  for (const frame of deep('iframe')) {
-    const key = keyFromUrl(frame.src || (frame.getAttribute ? frame.getAttribute('src') : ''));
-    if (key) return withExtra(key, 'the challenge frame URL');
-  }
-  for (const o of renders) {
-    const key = clean(o.sitekey);
-    if (key) return withExtra(key, "the Turnstile widget's own render options");
-  }
-  const options = window._cf_chl_opt || {};
-  for (const name of ['sitekey', 'turnstileSitekey', 'chlApiWidgetId']) {
-    const key = clean(options[name]);
-    if (key) return withExtra(key, '_cf_chl_opt');
-  }
-  return {};
-}
-"""
+class _SolverLogHandler(logging.Handler):
+    """Send playwright-captcha's own log lines to the row's `[webdl]` log, one line per record.
 
-# The token goes into the field the page's own script reads, and the page's own callback and form do the rest. A token in
-# a field nobody reads is not a pass, so the result says how many fields were written and whether a form was sent.
-INJECT_TOKEN_JS = """
-() => {
-  const token = __TOKEN__;
-  const out = { fields: 0, callbacks: [], submitted: false, widgets: 0 };
-  const deep = (selector) => {
-    try {
-      if (typeof window.__riftDeepAll === 'function') return window.__riftDeepAll(selector);
-    } catch (e) {}
-    try { return [...document.querySelectorAll(selector)]; } catch (e) { return []; }
-  };
-  const write = (field, value) => {
-    const proto = field.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-    try {
-      const setter = Object.getOwnPropertyDescriptor(proto, 'value');
-      if (setter && setter.set) setter.set.call(field, value);
-      else field.value = value;
-    } catch (error) {
-      field.value = value;
-    }
-    field.dispatchEvent(new Event('input', { bubbles: true }));
-    field.dispatchEvent(new Event('change', { bubbles: true }));
-  };
-  const fields = deep('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]');
-  for (const field of fields) { write(field, token); out.fields += 1; }
-  for (const el of deep('[data-callback], [data-success-callback]')) {
-    for (const name of [el.getAttribute('data-callback'), el.getAttribute('data-success-callback')]) {
-      if (name && typeof window[name] === 'function') {
-        try { window[name](token); out.callbacks.push(name); } catch (error) {}
-      }
-    }
-  }
-  const seenOpts = new Set();
-  try {
-    for (const item of (window.__riftTsRenders || [])) {
-      const opts = item && item.opts;
-      if (!opts || seenOpts.has(opts)) continue;
-      seenOpts.add(opts);
-      out.widgets += 1;
-      if (typeof opts.callback === 'function') {
-        try {
-          opts.callback(token);
-          out.callbacks.push('the Turnstile widget callback');
-        } catch (error) {
-          out.callbackError = String((error && error.message) || error).split('\n')[0].slice(0, 160);
-        }
-      }
-    }
-  } catch (e) {}
-  if (out.fields) {
-    let form = null;
-    for (const field of fields) {
-      try { form = field.form || (field.closest ? field.closest('form') : null); } catch (error) {}
-      if (form) break;
-    }
-    if (!form) {
-      const forms = deep('form');
-      form = forms.length ? forms[0] : null;
-    }
-    if (form) {
-      try {
-        if (form.requestSubmit) form.requestSubmit();
-        else form.submit();
-        out.submitted = true;
-      } catch (error) {}
-    }
-  }
-  return out;
-}
-"""
-
-
-SITEKEY_URL_RE = re.compile(r"/(0x4[A-Za-z0-9_-]{10,})(?:[/?#]|$)")
-
-
-def sitekey_from_url(url: str) -> str:
-    """The Turnstile sitekey carried by a challenge frame URL, or "" when it has none."""
-    text = str(url or "")
-    match = re.search(r"[?&]sitekey=([^&#]+)", text)
-    if match:
-        try:
-            return unquote(match.group(1))
-        except Exception:  # noqa: BLE001
-            return match.group(1)
-    match = SITEKEY_URL_RE.search(text)
-    return match.group(1) if match else ""
-
-
-async def turnstile_sitekey(page) -> tuple[str, str, str, str]:
-    """The page's Turnstile sitekey, where it was read, and the widget's action/cdata for EzSolver.
-
-    Reads the main frame (deep through closed shadow roots), then every child frame and its URL: Cloudflare's managed
-    challenge keeps the widget in a cross-origin `challenges.cloudflare.com` iframe whose URL carries the sitekey.
-    `("", "", "", "")` when the page carries none.
+    `lines` also keeps the text of the current attempt: `solve_captcha` returns silently when it found no
+    Cloudflare element to click, so only its own `Solved successfully` line proves a click cleared the page.
     """
-    def unpack(found: object) -> tuple[str, str, str, str] | None:
-        if not isinstance(found, dict):
-            return None
-        key = str(found.get("sitekey") or "").strip()
-        if not key:
-            return None
-        return (
-            key,
-            str(found.get("from") or "the page"),
-            str(found.get("action") or "").strip(),
-            str(found.get("cdata") or "").strip(),
-        )
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.lines: list[str] = []
+
+    def emit(self, record) -> None:
+        try:
+            text = record.getMessage().replace("\n", " ").strip()[:300]
+            if text:
+                self.lines.append(text)
+                log(f"solver: {text}")
+        except Exception:  # noqa: BLE001 - a log line must never stop a capture
+            pass
+
+
+async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
+    """Clear a Cloudflare challenge with playwright-captcha's ClickSolver.
+
+    Returns (solved, detail, captcha_type, seconds). Tries the challenge kind the page's own markup names first
+    (interstitial for a full challenge page, Turnstile for an embedded response input) and the other one second.
+    Never raises: every failure is a sentence for the row.
+    """
+    started = time.monotonic()
+    left = deadline - started
+    if left <= 1.0:
+        return False, "the click budget ran out before the solver could start", "", 0.0
     try:
-        found = unpack(await page.evaluate(TURNSTILE_SITEKEY_JS))
-        if found:
-            return found
-    except Exception:  # noqa: BLE001 - a page that refuses the script simply has no sitekey to offer
-        pass
-    for frame in _child_frames(page):
-        try:
-            found = unpack(await frame.evaluate(TURNSTILE_SITEKEY_JS))
-            if found:
-                return found
-        except Exception:  # noqa: BLE001 - a frame that is navigating or closed has no document to read
-            continue
-    for frame in _child_frames(page):
-        try:
-            key = sitekey_from_url(frame.url or "")
-        except Exception:  # noqa: BLE001
-            key = ""
-        if key:
-            return key, "the challenge frame URL", "", ""
-    return "", "", "", ""
+        from playwright_captcha import CaptchaType, ClickSolver, FrameworkType
+    except Exception as e:  # noqa: BLE001 - a missing package is a sentence in the row
+        detail = f"playwright-captcha is not installed ({type(e).__name__}: {str(e).splitlines()[0][:160]})"
+        SOLVER_LAST.update({"state": "missing", "detail": detail})
+        return False, detail, "", 0.0
 
+    framework = FrameworkType.PATCHRIGHT if BROWSER_KIND[0] == "patchright" else FrameworkType.PLAYWRIGHT
+    try:
+        html = (await page.content())[:400_000].lower()
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no markup to read
+        html = ""
+    has_turnstile = (
+        'name="cf-turnstile-response"' in html
+        or "name='cf-turnstile-response'" in html
+        or "challenges.cloudflare.com/turnstile/v0" in html
+    )
+    has_interstitial = "/cdn-cgi/challenge-platform/" in html or "cf-chl-widget" in html or "challenge-stage" in html
+    if has_turnstile and not has_interstitial:
+        order = [CaptchaType.CLOUDFLARE_TURNSTILE, CaptchaType.CLOUDFLARE_INTERSTITIAL]
+    else:
+        order = [CaptchaType.CLOUDFLARE_INTERSTITIAL, CaptchaType.CLOUDFLARE_TURNSTILE]
 
-async def inject_turnstile_token(page, token: str) -> dict:
-    """Put the token where the page reads it (fields, data-callbacks, Turnstile render callbacks) in every frame."""
-    script = INJECT_TOKEN_JS.replace("__TOKEN__", json.dumps(token))
-    out: dict = {"fields": 0, "callbacks": [], "submitted": False, "widgets": 0, "errors": []}
-    for place in [page] + _child_frames(page):
-        try:
-            result = await place.evaluate(script)
-        except Exception as error:  # noqa: BLE001 - a frame that refuses a script is named, not a crash
-            text = str(error).splitlines()[0][:160]
-            if text and text not in out["errors"]:
-                out["errors"].append(text)
-            continue
-        if not isinstance(result, dict):
-            continue
-        out["fields"] += int(result.get("fields") or 0)
-        out["widgets"] += int(result.get("widgets") or 0)
-        out["submitted"] = out["submitted"] or bool(result.get("submitted"))
-        for name in result.get("callbacks") or []:
-            name = str(name)
-            if name and name not in out["callbacks"]:
-                out["callbacks"].append(name)
-        if result.get("callbackError"):
-            err = str(result["callbackError"])
-            if err not in out["errors"]:
-                out["errors"].append(err)
-    return out
+    handler = _SolverLogHandler()
+    pw_logger = logging.getLogger("playwright_captcha")
+    pw_logger.addHandler(handler)
+    if pw_logger.level == logging.NOTSET or pw_logger.level > logging.INFO:
+        pw_logger.setLevel(logging.INFO)
+    detail = "no cloudflare challenge was detected"
+    kind_name = ""
+    try:
+        for captcha_type in order:
+            if time.monotonic() >= deadline or not page_alive(page):
+                break
+            remaining = max(1.0, deadline - time.monotonic())
+            # Keep each attempt inside the caller's budget: wait for the checkbox at 1.5 s steps, then click and
+            # give the page a few seconds to accept it. `wait_for` is the hard stop for anything the library waits on.
+            wait_attempts = max(1, min(8, int(remaining / 2.0) or 1))
+            solve_delay = max(3, min(10, int(max(3.0, remaining - wait_attempts * 1.5))))
+            kind_name = str(getattr(captcha_type, "value", captcha_type))
+            handler.lines = []
+            log(
+                f"solver: asking playwright-captcha ClickSolver for {kind_name} "
+                f"({BROWSER_NOTE[0]}, up to {int(remaining)} s)"
+            )
+            emit({"type": "solver", "state": "asking", "detail": f"playwright-captcha {kind_name} ({BROWSER_NOTE[0]})"})
+            try:
+                async with ClickSolver(framework=framework, page=page, max_attempts=1, attempt_delay=1) as solver:
+                    await asyncio.wait_for(
+                        solver.solve_captcha(
+                            captcha_container=page,
+                            captcha_type=captcha_type,
+                            wait_checkbox_attempts=wait_attempts,
+                            wait_checkbox_delay=1.5,
+                            solve_click_delay=solve_delay,
+                            checkbox_click_attempts=2,
+                        ),
+                        timeout=remaining,
+                    )
+            except asyncio.TimeoutError:
+                detail = f"the click solver ran out of time on the {kind_name} page"
+                log(f"solver: failed ({detail})")
+                continue
+            except Exception as e:  # noqa: BLE001 - detection and solving failures are sentences, not crashes
+                line = (str(e).splitlines()[0][:200] if str(e) else "").strip()
+                detail = f"{type(e).__name__}: {line}" if line and type(e).__name__ not in line else (line or type(e).__name__)
+                log(f"solver: {kind_name} attempt failed ({detail})")
+                continue
+            # The library logs `No Cloudflare challenge detected` and returns quietly when its own selectors found
+            # nothing to click. A quiet return is not a success: look for its `Solved successfully` line instead.
+            if not any("Solved successfully" in line for line in handler.lines):
+                if any("No Cloudflare challenge detected" in line for line in handler.lines):
+                    detail = f"playwright-captcha found no Cloudflare {kind_name} challenge to click"
+                else:
+                    detail = f"playwright-captcha finished the {kind_name} attempt without a solved signal"
+                log(f"solver: {kind_name} attempt failed ({detail})")
+                continue
+            spent = round(time.monotonic() - started, 1)
+            detail = f"playwright-captcha ClickSolver cleared the {kind_name} challenge in {spent} s"
+            SOLVER_LAST.update({"state": "solved", "detail": detail, "seconds": spent})
+            emit({"type": "solver", "state": "solved", "detail": f"{kind_name} cleared in {spent} s"})
+            log(f"solver: cleared ({detail})")
+            return True, detail, kind_name, spent
+    finally:
+        pw_logger.removeHandler(handler)
+    SOLVER_LAST.update({"state": "failed", "detail": detail})
+    emit({"type": "solver", "state": "failed", "detail": detail})
+    return False, detail, kind_name, round(time.monotonic() - started, 1)
 
 
 # ---------------------------------------------------------------- The spinner-only interstitial's own wait
@@ -2200,7 +2022,7 @@ async def watch_spinner_clear(
                 log(f"spinner wait: the page cleared after {round(now - started, 1)} s")
                 return "cleared", "content"
             if challenge_words(state) and allow_widget and state.get("tick"):
-                log("spinner wait: a tick box appeared on the page; the token path takes it")
+                log("spinner wait: a tick box appeared on the page; the click solver takes it")
                 return "widget", "tick box appeared"
         if now >= deadline:
             break
@@ -2216,12 +2038,11 @@ async def watch_spinner_clear(
 async def solve_challenge(
     page, rng: random.Random, deadline: float, click_ms: float | None = None, _second_check: bool = False, _widget_retry: bool = False, _started_at: float | None = None
 ) -> tuple[str, str, str, float]:
-    """Clear the challenge page with a Turnstile token from the solver service.
+    """Clear the challenge page with playwright-captcha's ClickSolver, then the spinner wait and the saved click.
 
     Returns (state, reason, how, seconds): the same shape the callers already read. `how` is `none` (no challenge page),
-    `itself` (the page cleared without us), `click` (the owner's own click cleared it), `token` (the solver's token did),
-    or `unsolved` when nothing did. `click_ms` is still accepted for the callers' sake and no longer caps a click path:
-    nothing here clicks on a timer any more.
+    `itself` (the page cleared without us), `click` (the click solver, the owner's click or a saved click cleared it),
+    or `unsolved` when nothing did.
     """
     started = _started_at if _started_at is not None else time.monotonic()
     state, how, reason, summary = "none", "none", "", ""
@@ -2251,7 +2072,7 @@ async def solve_challenge(
                     "kind": kind,
                     "note": note,
                     "summary": summary or reason,
-                    "token": bool(SOLVER_LAST.get("state") == "token"),
+                    "token": bool(SOLVER_LAST.get("state") == "solved"),
                 }
             )
         return state, reason, ending, took
@@ -2295,7 +2116,7 @@ async def solve_challenge(
                 reason = "the saved calibration cleared it"
                 summary = "the saved click cleared the challenge, so no token was asked for"
                 return finish("click")
-            log("the saved calibration did not clear the challenge: the solver service is asked for a token")
+            log("the saved calibration did not clear the challenge: the click solver is asked to clear it")
 
     # 3. A live session: the owner watches this page and may click it himself. His click is a real click in this browser,
     #    so it wins over a token, and the spot it landed on is kept for the host.
@@ -2332,110 +2153,40 @@ async def solve_challenge(
                 reason = "the admin clicked the tick box"
                 summary = reason
                 return finish("click")
-            log("the admin's click did not clear the challenge: the solver service is asked for a token")
+            log("the admin's click did not clear the challenge: the click solver is asked to clear it")
 
-    # 4. The token path. A page with no sitekey, a service that is down, a service that answers with an error and a token
-    #    that does not clear the page are four different sentences, and each one is the row's reason. A cookie in the jar
-    #    does not skip this: a stale `cf_clearance` can sit beside a live challenge, and the page still needs a token.
+    # 4. The click solver (playwright-captcha). A page that still shows a challenge gets one automatic ClickSolver
+    #    attempt inside the budget; a page that still will not clear falls through to the spinner wait below, then
+    #    the saved source click (after the automatic attempt), then the owner's own click card.
     if await challenge_present(page):
-        sitekey, key_from, action, cdata = await turnstile_sitekey(page)
-        SOLVER_LAST.update({"state": "", "detail": "", "sitekey": sitekey[:12], "seconds": 0.0})
         if solver_off():
-            reason = "EzSolver is turned off (WEB_DL_SOLVER=off)"
+            reason = "the click solver is turned off (WEB_DL_SOLVER=off)"
             log(f"solver: off ({reason})")
             SOLVER_LAST.update({"state": "off", "detail": reason})
             emit({"type": "solver", "state": "off", "detail": reason})
-        elif not sitekey:
-            if kind == "self":
-                # A managed interstitial usually has no Turnstile sitekey at all. That is not the end of the wait:
-                # the spinner wait below watches for its own script to finish.
-                detail = "EzSolver was not asked: no Turnstile sitekey was found on the spinner page"
-                reason = f"{note} ({detail})"
-                log(f"solver: no-sitekey ({detail})")
-                SOLVER_LAST.update({"state": "no-sitekey", "detail": detail})
-                emit({"type": "solver", "state": "no-sitekey", "detail": detail})
-            else:
-                reason = "EzSolver was not asked: no Turnstile sitekey was found on this page"
-                log(f"solver: no-sitekey ({reason})")
-                SOLVER_LAST.update({"state": "no-sitekey", "detail": reason})
-                emit({"type": "solver", "state": "no-sitekey", "detail": reason})
-        elif ezsolver is None:
-            reason = f"EzSolver client could not be loaded ({SOLVER_IMPORT_ERROR})"
-            log(f"solver: no-client ({reason})")
-            SOLVER_LAST.update({"state": "no-client", "detail": reason})
-            emit({"type": "solver", "state": "no-client", "detail": SOLVER_IMPORT_ERROR})
+        elif not page_alive(page):
+            raise PageClosed(page_gone_reason())
         else:
-            ok, why = ezsolver.healthy()
-            if not ok:
-                # The service is a separate process with its own supervisor: a dead one costs this row a sentence, never
-                # the whole worker. The row goes on to the owner's click card.
-                reason = f"EzSolver is not answering ({why})"
-                log(f"solver: down ({reason})")
-                SOLVER_LAST.update({"state": "down", "detail": reason})
-                emit({"type": "solver", "state": "down", "detail": why})
+            SOLVER_LAST.update({"state": "", "detail": "", "seconds": 0.0})
+            solved, solver_detail, captcha_type, spent = await click_solve(page, deadline)
+            if solved:
+                # The click is done. Give the page a few seconds to navigate or put its token in place, then check.
+                wait_s = max(2.0, min(15.0, deadline - time.monotonic()))
+                cleared = await wait_challenge_cleared(page, wait_s)
+                if not cleared and not await challenge_present(page):
+                    cleared = True
+                if not cleared and await has_clearance(page):
+                    cleared = True
+                if cleared:
+                    state = "solved"
+                    reason = solver_detail
+                    summary = solver_detail
+                    return finish("click")
+                reason = f"{solver_detail}, but the challenge stayed up"
+                SOLVER_LAST.update({"state": "stayed", "detail": reason})
+                log(f"solver: stayed ({reason})")
             else:
-                remaining = deadline - time.monotonic()
-                budget = max(1.0, min(ezsolver.solve_timeout_s(), remaining))
-                extra = (f", action {action}" if action else "") + (f", cdata {cdata[:8]}…" if cdata else "")
-                log(f"solver: asking EzSolver for a token (sitekey from {key_from}{extra}, up to {budget:.0f} s)")
-                emit({"type": "solver", "state": "asking", "detail": f"sitekey from {key_from}"})
-                try:
-                    answer = await asyncio.to_thread(ezsolver.solve, sitekey, page.url, timeout_s=budget, action=action, cdata=cdata)
-                except (ezsolver.SolverError, ezsolver.SolverDown) as error:
-                    # A 500 is a normal failure: the service's own words go into the row, and the host is marked failed
-                    # for the calibration list. Nothing is retried here.
-                    reason = f"EzSolver failed: {error}"
-                    log(f"solver: failed ({reason})")
-                    SOLVER_LAST.update({"state": "failed", "detail": reason})
-                    emit({"type": "solver", "state": "failed", "detail": str(error)})
-                else:
-                    token = str(answer["token"])
-                    spent = float(answer.get("elapsed") or 0.0)
-                    wrote = await inject_turnstile_token(page, token)
-                    wrote_fields = int(wrote.get("fields") or 0)
-                    wrote_callbacks = list(wrote.get("callbacks") or [])
-                    wrote_widgets = int(wrote.get("widgets") or 0)
-                    SOLVER_LAST.update({
-                        "state": "token",
-                        "detail": f"token from {key_from}",
-                        "seconds": spent,
-                    })
-                    log(
-                        f"solver: token (EzSolver returned a token of {len(token)} characters in {spent} s; "
-                        f"sitekey from {key_from}; {wrote_widgets} Turnstile widget(s) seen; "
-                        f"{wrote_fields} field(s) written"
-                        + (f"; callbacks {', '.join(wrote_callbacks)} fired" if wrote_callbacks else "; no callback fired")
-                        + ("; the page's form was sent" if wrote.get("submitted") else "")
-                        + ")"
-                    )
-                    emit(
-                        {
-                            "type": "solver",
-                            "state": "token",
-                            "detail": f"{len(token)} characters in {spent} s, sitekey from {key_from}",
-                            "seconds": spent,
-                        }
-                    )
-                    # A token needs a moment to be sent and checked: give the page up to 30 s inside its own deadline.
-                    wait_s = max(5.0, min(30.0, deadline - time.monotonic()))
-                    cleared = await wait_challenge_cleared(page, wait_s)
-                    if not cleared and not await challenge_present(page):
-                        cleared = True
-                    if not cleared and await has_clearance(page):
-                        cleared = True
-                    if cleared:
-                        state = "solved"
-                        reason = f"EzSolver's token cleared the challenge (sitekey from {key_from}, {spent} s)"
-                        summary = reason
-                        log(f"solver: cleared ({reason})")
-                        return finish("token")
-                    reason = (
-                        f"EzSolver returned a token in {spent} s, but the challenge stayed up "
-                        f"({wrote_fields} field(s) written, {len(wrote_callbacks)} callback(s) fired)"
-                    )
-                    SOLVER_LAST.update({"state": "token-stayed", "detail": reason, "seconds": spent})
-                    log(f"solver: token-stayed ({reason})")
-                    emit({"type": "solver", "state": "token-stayed", "detail": reason, "seconds": spent})
+                reason = f"click solver failed: {solver_detail}"
     elif await has_clearance(page):
         state = "solved"
         reason = "the browser already had a clearance for this page"
@@ -2460,7 +2211,7 @@ async def solve_challenge(
             log(f"challenge passed: {summary}")
             return finish("itself")
         if outcome == "widget" and not _widget_retry and page_alive(page) and time.monotonic() < deadline:
-            log("challenge: a tick box appeared while the spinner waited; the token path takes it")
+            log("challenge: a tick box appeared while the spinner waited; the click solver takes it")
             return await solve_challenge(page, rng, deadline, click_ms, _second_check=_second_check, _widget_retry=True, _started_at=started)
         if outcome == "blocked":
             reason = f"{SPINNER_BLOCKED} ({detail})"
@@ -2477,11 +2228,11 @@ async def solve_challenge(
         log(f"challenge: {reason} after {seconds():.1f} s")
         return finish("unsolved")
 
-    # A page that closed while the token was in flight is named as closed: a closed page has no title and no widget, which
+    # A page that closed while the solver was working is named as closed: a closed page has no title and no widget, which
     # would otherwise read as a pass.
     if not page_alive(page):
         reason = page_gone_reason()
-        log(f"challenge: {reason}; the token path stops")
+        log(f"challenge: {reason}; the solver stops")
         raise PageClosed(reason)
 
     # 5. The saved source click still gets its turn, once, and only while the challenge is really up.
@@ -2518,7 +2269,7 @@ async def solve_challenge(
 async def _viewport(page) -> tuple[float, float]:
     """The size the page really lays out in, in CSS pixels.
 
-    `viewport_size` is None unless the caller set one (Camoufox does not), and the old fallback of 1280x720 was wrong on
+    `viewport_size` is None unless the caller set one, and the old fallback of 1280x720 was wrong on
     every window that is not exactly that size: a saved click or a ring drawn from a fraction landed tens of pixels away,
     and a box the owner had hit by hand was missed in the run. The page's own `innerWidth`/`innerHeight` is the truth, in
     the same CSS pixels as `clientX`/`clientY`, so no device-pixel scaling applies.
@@ -3061,7 +2812,7 @@ SHOT_FAILS = [""]                # the reason the last shot failed, "" when it w
 
 
 def browser_process(browser):
-    """The browser's own process, when this build exposes it. Camoufox keeps it behind Playwright: never raises."""
+    """The browser's own process, when this build exposes it. Playwright keeps it behind the driver: never raises."""
     for owner in (browser, getattr(browser, "_impl_obj", None)):
         if owner is None:
             continue
@@ -3233,6 +2984,7 @@ class Session:
     async def open_page(self) -> None:
         """A fresh context and page in the current browser, with the cookies and user agent this job already had."""
         context_args: dict = {"service_workers": "allow"} if JOB.get("generic") else {}
+        context_args["locale"] = self.launch.get("locale") or JOB.get("locale") or "en-US"
         if self.user_agent:
             context_args["user_agent"] = self.user_agent
         # The page viewport the working script uses. A page sees it, and it is the size its tick box was found at. A generic
@@ -3249,24 +3001,7 @@ class Session:
                 )
             except Exception:  # noqa: BLE001 - a cookie this browser refuses is not a reason to stop
                 pass
-        # The NopeCHA addon solves the image challenge a headed browser can meet, but it must hold the key before the
-        # challenge page is opened. A failed setup is logged and never stops the capture.
-        addon_ready = os.path.isfile(os.path.join(nopecha_path(), "manifest.json"))
-        if nopecha_configured() and addon_ready:
-            try:
-                nopecha = await setup_nopecha(self.context)
-                emit({"type": "nopecha", **nopecha})
-            except Exception as e:  # noqa: BLE001
-                log(f"nopecha setup failed: {type(e).__name__}: {e}")
-                emit({"type": "nopecha", "loaded": False, "detail": f"setup failed: {str(e).splitlines()[0][:160]}"})
-        else:
-            detail = (
-                "NOPECHA_KEY is not set"
-                if not nopecha_configured()
-                else f"no manifest.json in {nopecha_path()}"
-            )
-            log(f"nopecha: not loaded ({detail})")
-            emit({"type": "nopecha", "loaded": False, "detail": detail})
+        emit({"type": "solver", "state": "ready", "detail": f"{BROWSER_NOTE[0]} with playwright-captcha"})
 
         self.page = await self.context.new_page()
         # A fresh page starts with no close behind it, and the close of this page is news from the first moment.
@@ -3491,8 +3226,6 @@ async def run_attempt(
     frames: bool = False, cookie_header: str = "", user_agent: str = "",
 ) -> dict:
     """One job's browser: load, solve the challenge, wait for media. A lost page or browser does not end the run."""
-    from camoufox.async_api import AsyncCamoufox
-
     start = time.monotonic()
     requests: list[dict] = []
 
@@ -3558,7 +3291,7 @@ async def run_attempt(
     LOST_PAGE[0] = ""
     while True:
         # One pass per browser: a browser that died is started again here, with the same launch settings.
-        async with AsyncCamoufox(**launch) as browser:
+        async with open_browser(launch) as browser:
             session.browser = browser
             while True:
                 # One pass per page in this browser: a page that closed is replaced, and the run goes on from its URL.
@@ -4097,7 +3830,6 @@ async def run_api_main(
     root is only the challenge's address, and the endpoint is requested again once the page is clear.
     """
     global API_ENDPOINT
-    from camoufox.async_api import AsyncCamoufox
 
     # The row, the waiting card and every frame show this endpoint, masked, whatever the page does on the way.
     API_ENDPOINT = mask_url(urls[0]) if urls else ""
@@ -4121,9 +3853,11 @@ async def run_api_main(
         budget_s = max(6.0, left / (attempts - n + 1))
         log(f"api attempt {n}/{attempts} ({int(budget_s)} s, fresh context)")
         try:
-            async with AsyncCamoufox(**launch) as browser:
+            async with open_browser(launch) as browser:
                 # The same page viewport the working script uses: the source page's tick box is found at that size.
-                api_context: dict = {"viewport": {"width": CHALLENGE_VIEWPORT[0], "height": CHALLENGE_VIEWPORT[1]}}
+                api_context: dict = launch_context(
+                    launch, {"viewport": {"width": CHALLENGE_VIEWPORT[0], "height": CHALLENGE_VIEWPORT[1]}}
+                )
                 if user_agent:
                     api_context["user_agent"] = user_agent
                 context = await browser.new_context(**api_context)
@@ -4131,18 +3865,6 @@ async def run_api_main(
                 if cookies:
                     await context.add_cookies(cookies)
                     log(f"restored {len(cookies)} cookie(s) from the saved clearance")
-                # NopeCHA is for the other captchas (hCaptcha, reCAPTCHA on the video hosts). The Cloudflare challenge on
-                # this endpoint is passed by the browser's humanizer, so the addon is not in this browser at all, and the
-                # row says so in plain words instead of blaming a missing addon.
-                emit(
-                    {
-                        "type": "nopecha",
-                        "loaded": False,
-                        "skipped": True,
-                        "detail": "the cloudflare challenge here is handled by the browser's humanizer",
-                    }
-                )
-                log("nopecha: not used on the source endpoint (the humanizer passes the cloudflare challenge)")
                 page = await context.new_page()
                 # Keep the challenge tab in the foreground: a hidden tab can have its timers and animation frames
                 # throttled, and the interstitial clears itself from its own script.
@@ -4175,8 +3897,8 @@ async def run_api_main(
                         last_results = data
                         state = "solved" if worked else "unsolved"
                     elif name == "same-context":
-                        # A fresh tab starts at about:blank. A fetch from there is cross-origin, and Firefox refuses it
-                        # with "TypeError: Network error when attempting to fetch resource." (status 0, no content type).
+                        # A fresh tab starts at about:blank. A fetch from there is cross-origin, and the browser refuses
+                        # it with "TypeError: Network error when attempting to fetch resource." (status 0, no content type).
                         # Open the endpoint first, pass its challenge, and only then fetch from inside that page.
                         if urls and not same_origin(page.url, urls[0]):
                             log(f"strategy 2: open the endpoint {API_ENDPOINT} first, then fetch from inside the page")
@@ -4211,7 +3933,7 @@ async def run_api_main(
                     if worked:
                         break
 
-                # Only the source origin's cookies: the NopeCHA setup tab has its own, and they do not belong here.
+                # Only the source origin's cookies belong in the exported clearance.
                 origin_host = urlparse(origin_url).hostname or ""
                 cookies = "; ".join(
                     f"{c['name']}={c['value']}"
@@ -4469,8 +4191,6 @@ async def run_catalogue_main(launch: dict, spec: dict, timeout_ms: int, frames: 
     answered with 401. The item page is then read as it is, with the go-links the page itself fills, and the rows travel
     back with the page title so the caller can check the film it really got. Never calls the JSON endpoint.
     """
-    from camoufox.async_api import AsyncCamoufox
-
     rng = random.Random()
     started = time.monotonic()
     hard_end = started + max(20.0, (timeout_ms or 90_000) / 1000.0)
@@ -4507,8 +4227,8 @@ async def run_catalogue_main(launch: dict, spec: dict, timeout_ms: int, frames: 
         report("error", error="no title was given to search the catalogue for")
         return 2
 
-    async with AsyncCamoufox(**launch) as browser:
-        context = await browser.new_context()
+    async with open_browser(launch) as browser:
+        context = await browser.new_context(**launch_context(launch))
         page = await context.new_page()
         PAGE_CLOSED[0] = ""
         watch_page_close(page)
@@ -4518,14 +4238,6 @@ async def run_catalogue_main(launch: dict, spec: dict, timeout_ms: int, frames: 
         if frames:
             asyncio.create_task(pump_frames(page, asyncio.Event()))
         await place_pointer(page)
-        emit(
-            {
-                "type": "nopecha",
-                "loaded": False,
-                "skipped": True,
-                "detail": "the catalogue page is read by the browser's humanizer, not the addon",
-            }
-        )
         try:
             # 1. The site's own search box, in the site's own page.
             log(f"catalogue: opening the site root {mask_url(root)}")
@@ -4675,16 +4387,14 @@ async def run_follow_main(launch: dict, url: str, timeout_ms: int, frames: bool 
     script asks the site for the host link and navigates. The run ends when the page is on another host, and says so even
     when it never moves.
     """
-    from camoufox.async_api import AsyncCamoufox
-
     rng = random.Random()
     started = time.monotonic()
     hard_end = started + max(15.0, (timeout_ms or 90_000) / 1000.0)
     start_host = (urlparse(url).hostname or "").lower()
     state = "none"
 
-    async with AsyncCamoufox(**launch) as browser:
-        context = await browser.new_context()
+    async with open_browser(launch) as browser:
+        context = await browser.new_context(**launch_context(launch))
         page = await context.new_page()
         PAGE_CLOSED[0] = ""
         watch_page_close(page)
@@ -4785,15 +4495,13 @@ async def run_embed_main(launch: dict, url: str, timeout_ms: int, settle_ms: int
     child iframe. The Node side reads that iframe's URL (or a host document request) as the host link and only asks the
     protected link endpoint when nothing here gave a host page.
     """
-    from camoufox.async_api import AsyncCamoufox
-
     started = time.monotonic()
     deadline = started + max(10.0, timeout_ms / 1000.0)
     wait_s = max(1.0, min(15.0, (settle_ms or int(EMBED_WAIT_S * 1000)) / 1000.0))
 
-    async with AsyncCamoufox(**launch) as browser:
+    async with open_browser(launch) as browser:
         context = await browser.new_context(
-            viewport={"width": CHALLENGE_VIEWPORT[0], "height": CHALLENGE_VIEWPORT[1]}
+            **launch_context(launch, {"viewport": {"width": CHALLENGE_VIEWPORT[0], "height": CHALLENGE_VIEWPORT[1]}})
         )
         page = await context.new_page()
         PAGE_CLOSED[0] = ""
@@ -5013,67 +4721,44 @@ async def main() -> int:
     if job.get("calibrate"):
         attempts = 1
     frames = bool(job.get("frames", False))
-    # The source endpoint asks for JSON. Its Cloudflare challenge is passed by Camoufox's own humanizer, never by NopeCHA,
-    # so the addon stays out of that browser and the humanizer is forced on for it.
+    # The source endpoint asks for JSON and the other special modes read the page past a challenge. All of them get the
+    # same pointer movement and the same click solver; keeping it on for them matches the earlier behaviour.
     json_urls = [str(u) for u in (job.get("jsonUrls") or []) if u]
-    # Every page this sidecar must read past a Turnstile is the humanizer's job, never the addon's.
     if json_urls or catalogue_spec or job.get("follow") or job.get("embed"):
         humanize = True
 
     try:
-        from camoufox.async_api import AsyncCamoufox  # noqa: F401 - checked here for the error message below
+        import playwright_captcha  # noqa: F401 - checked here for the error message below
     except Exception as e:  # noqa: BLE001
-        emit({"type": "error", "message": f"camoufox is not installed: {e}"})
+        emit({"type": "error", "message": f"playwright-captcha is not installed: {e}"})
         return 3
+    try:
+        import patchright  # noqa: F401 - the preferred Chromium driver
+    except Exception:  # noqa: BLE001 - stock Playwright is the fallback
+        try:
+            import playwright  # noqa: F401
+        except Exception as e:  # noqa: BLE001
+            emit({"type": "error", "message": f"patchright and playwright are not installed: {e}"})
+            return 3
 
     rng = random.Random()
     start = time.monotonic()
     # The first line of the run: which display the browser will use. The Node side repeats it if the sidecar dies.
     emit_start(headless)
-    launch: dict = {"headless": headless, "humanize": humanize, "locale": locale}
-    # The canvas is drawn on this machine, so its readback stays stock (`canvas_noise=False`) and the identity claims this
-    # machine's own OS: a randomised canvas is what makes a browser read as a privacy-hardened Firefox, which Cloudflare
-    # treats as a reason to challenge. Nothing else about the fingerprint changes.
-    launch["canvas_noise"] = False
-    host_os = {"linux": "linux", "windows": "windows", "darwin": "macos"}.get(platform.system().lower())
-    if host_os:
-        launch["os"] = host_os
-    canvas_note = "stock (no noise)" if launch.get("canvas_noise") is False else "Camoufox default"
+    launch: dict = {"headless": headless, "locale": locale}
     BROWSER_IDENTITY[0] = (
-        f"browser identity: {host_os or 'camoufox default'}, canvas readback {canvas_note}, "
+        f"browser: Patchright Chromium (Playwright fallback), "
         f"viewport {CHALLENGE_VIEWPORT[0]}x{CHALLENGE_VIEWPORT[1]}"
     )
     log(BROWSER_IDENTITY[0])
-    # A small box must still hold one browser: no GPU work, no /dev/shm for shared surfaces, and a cache with a hard cap.
-    # Without these a headed Camoufox grows until the container kills it (SIGKILL — "out of memory").
+    # A small box must still hold one browser: no GPU work and no /dev/shm for shared surfaces.
     launch["args"] = ["--disable-dev-shm-usage", "--disable-gpu"]
-    launch["firefox_user_prefs"] = {
-        "browser.cache.disk.enable": False,
-        "browser.cache.disk.capacity": 51_200,
-        "browser.cache.memory.capacity": 32_768,
-        "media.memory_cache_max_size": 16_384,
-        "browser.sessionhistory.max_total_viewers": 0,
-        "browser.tabs.unloadOnLowMemory": True,
-        # A spinner-only Cloudflare challenge clears itself from page timers: do not let Firefox throttle them.
-        "dom.min_background_timeout_value": 10,
-        "dom.min_background_timeout_value_without_budget_throttling": 10,
-        "dom.timeout.enable_budget_timer_throttling": False,
-    }
     if not headless:
-        # A real desktop window, not a fixed viewport: Camoufox then leaves the page at the window size it draws.
-        launch["window"] = (1280, 800)
+        launch["args"].append("--window-size=1280,800")
         log("headed window 1280x800")
-    log(f"camoufox humanizer: {'on' if humanize else 'off'}" + (" (the source cloudflare challenge is passed by it)" if json_urls else ""))
-    # NopeCHA is for the other captchas (hCaptcha, reCAPTCHA, a Turnstile widget on a video host). The source endpoint's
-    # Cloudflare challenge is the humanizer's job, so the addon is never loaded for that call.
-    addons = [] if (json_urls or catalogue_spec or job.get("follow") or job.get("embed")) else addon_dirs()
-    if addons:
-        launch["addons"] = addons
-        log(f"addons: {', '.join(addons)}")
-    else:
-        log("addons: none, running without extensions")
+    log(f"pointer movement: {'on' if humanize else 'off'}")
     if proxy:
-        launch["proxy"] = {"server": proxy}
+        launch["proxy"] = proxy
         log("using the configured proxy")
 
     if catalogue_spec:

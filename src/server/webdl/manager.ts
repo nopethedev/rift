@@ -811,7 +811,7 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
               // The saved source click ran, and the source then answered: the page cleared. The row says both.
               if (link.calibrationUsed) calibrationNote = SOURCE_CLICK_CLEARED;
               // The row says which Cloudflare page the source showed, in plain words (`waiting for cloudflare to clear
-              // itself (no checkbox on the page)`), and whether NopeCHA was in the browser: a missing addon used to be
+              // itself (no checkbox on the page)`), and any legacy NopeCHA state the sidecar still reports: an addon used to be
               // silent. The endpoint stays on the line, with the key masked.
               const challengeLine =
                 link.challenge && link.challenge.how !== "none" ? challengeSentence(link.challenge) : null;

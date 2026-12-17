@@ -279,7 +279,7 @@ describe("what a failed source call says", () => {
     expect(error.message).toContain("maintenance window");
   });
 
-  it("names EzSolver in both the row and the [webdl] log when its token does not clear the challenge", async () => {
+  it("names the click solver failure in both the row and the [webdl] log when it does not clear the challenge", async () => {
     const failed = result({
       finalUrl: URL_L,
       challenge: "unsolved",
@@ -289,11 +289,11 @@ describe("what a failed source call says", () => {
         seconds: 53.0,
         kind: "widget",
         note: "a tick box is on the page",
-        summary: "EzSolver returned a token in 23.4 s, but the challenge stayed up (1 field(s) written, 1 callback(s) fired)",
+        summary: "playwright-captcha ClickSolver failed: the challenge stayed up",
       },
       log: [
-        "solver: asking EzSolver for a token (sitekey from the challenge frame URL, action managed, up to 60 s)",
-        "solver: token-stayed (EzSolver returned a token in 23.4 s, but the challenge stayed up (1 field(s) written, 1 callback(s) fired))",
+        "solver: asking playwright-captcha ClickSolver for cloudflare_interstitial (patchright chromium, up to 25 s)",
+        "solver: failed (playwright-captcha ClickSolver failed: the challenge stayed up)",
       ],
       cookies: "",
       json: [{ url: URL_L, status: 403, body: "Performing security verification", contentType: "text/html" }],
@@ -308,10 +308,10 @@ describe("what a failed source call says", () => {
         cache: false,
         savedClick: async () => null,
       }).catch((e: unknown) => e)) as Error;
-      expect(error.message).toContain("EzSolver returned a token in 23.4 s, but the challenge stayed up");
+      expect(error.message).toContain("playwright-captcha ClickSolver failed: the challenge stayed up");
       expect(error.message).toContain("a tick box is on the page");
-      expect(logs.some((line) => line.includes("[webdl] source: solver: asking EzSolver"))).toBe(true);
-      expect(logs.some((line) => line.includes("[webdl] source: solver: token-stayed"))).toBe(true);
+      expect(logs.some((line) => line.includes("[webdl] source: solver: asking playwright-captcha ClickSolver"))).toBe(true);
+      expect(logs.some((line) => line.includes("[webdl] source: solver: failed"))).toBe(true);
       expect(logs.some((line) => line.includes("[webdl] source: challenge: unsolved after 53.0 s"))).toBe(true);
     } finally {
       spy.mockRestore();

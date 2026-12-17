@@ -1,6 +1,6 @@
 /**
  * On-demand playback from a video host: the stored page URL (`Download.magnet = "webdl:<pageUrl>"`) is resolved with the
- * Camoufox capture, then the stream is proxied to the player with HTTP ranges. Nothing is written to the library, and no
+ * browser capture, then the stream is proxied to the player with HTTP ranges. Nothing is written to the library, and no
  * torrent is started. Sessions are dropped after a minute without a heartbeat, like torrent streams.
  */
 import "server-only";

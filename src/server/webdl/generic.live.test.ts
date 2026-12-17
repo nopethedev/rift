@@ -5,7 +5,7 @@
  * browser played and finds the stream itself. Four pages: a playlist the page asked for from its own code, the same
  * through a blob url, a direct file whose url is built from parts, and a page with no video at all.
  *
- * Opt-in: `WEB_DL_LIVE=1 CAMOUFOX_PYTHON=… npx vitest run src/server/webdl/generic.live.test.ts`.
+ * Opt-in: `WEB_DL_LIVE=1 WEB_DL_PYTHON=… npx vitest run src/server/webdl/generic.live.test.ts`.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { memoryStore } from "./cache";

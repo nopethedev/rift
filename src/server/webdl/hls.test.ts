@@ -1,7 +1,7 @@
 /**
  * HLS VOD through downloadHls, against a real local HTTP server: the playlist is read, each segment fetched (and resumed
  * inside its own file with Range after a drop), the segments are joined in playlist order, and a fake remux stands in for
- * FFmpeg so the test has no media dependency. No DB, no Camoufox.
+ * FFmpeg so the test has no media dependency. No DB, no browser.
  */
 import { createServer, type Server } from "node:http";
 import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";

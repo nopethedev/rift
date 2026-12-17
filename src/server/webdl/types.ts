@@ -1,9 +1,9 @@
 /**
  * Video-host downloader: shared types.
  *
- * The pipeline is: open the host's watch page in Camoufox (a patched Firefox), pass the JS / Cloudflare challenge like a
- * person would, record every media request the player makes, and let a per-host adapter pick the HLS master (or the direct
- * MP4) out of that traffic. The adapter only sees plain data (page HTML + recorded requests), so it is testable without a
+ * The pipeline is: open the host's watch page in Chromium (Patchright, with Playwright as the fallback) through the
+ * `playwright-captcha` click solver and manual-click fallbacks, record every media request the player makes, and let a
+ * per-host adapter pick the HLS master (or the direct MP4) out of that traffic. The adapter only sees plain data (page HTML + recorded requests), so it is testable without a
  * browser.
  */
 
@@ -123,17 +123,20 @@ export type ChallengeKind = "self" | "widget" | "image" | "unknown";
  */
 export interface ChallengeInfo {
   state: "none" | "solved" | "unsolved" | "unknown";
-  /** `none` = no challenge page, `itself` = it cleared on its own, `click` = it cleared after a click, `cfsolve` = the Rust solver cleared it, `unsolved`. */
+  /**
+   * `none` = no challenge page, `itself` = it cleared on its own, `click` = it cleared after a click (click solver, saved
+   * click or the owner's click), `cfsolve` = an old saved row from the removed Rust solver, `unsolved`.
+   */
   how: "none" | "itself" | "click" | "cfsolve" | "unsolved" | "unknown";
   seconds: number;
   /** What the page showed: a clickable tick box, a self-resolving interstitial, or an image puzzle. */
   kind?: ChallengeKind;
   /** The same in plain words, as the sidecar logged it: `waiting for cloudflare to clear itself (no checkbox on the page)`. */
   note?: string;
-  /** How many clicks the browser's humanizer placed on the tick box, and in how many rounds. */
+  /** How many clicks the browser placed on the tick box, and in how many rounds (when the sidecar reports them). */
   clicks?: number;
   rounds?: number;
-  /** How many pointer moves the humanizer really dispatched: the proof that the impatient hand was not a no-op. */
+  /** How many pointer moves the browser really dispatched. */
   moves?: number;
   /** The spinner's last reading: `moving` (still loading), `stopped` (nothing moved) or `unknown` (not read). Text only. */
   motion?: string;
@@ -222,19 +225,18 @@ export const CHALLENGE_IP_HINT =
   "hint: the container's IP address is likely flagged by cloudflare — send the browser through your own proxy with WEB_DL_PROXY, or run the downloader on your home box";
 
 /**
- * The NopeCHA line for a row: `nopecha: loaded`, `nopecha: not used here (<why the humanizer has the job>)` or
- * `nopecha: not loaded (<why>)`. Null when the browser did not report it, so a capture that never started says nothing
- * rather than a wrong thing.
+ * The legacy NopeCHA line for a row: `nopecha: not loaded (<why>)` or `nopecha: loaded`. Chromium loads no addon, so
+ * a current run never reports `loaded`. Null when the browser did not report it.
  */
 export function nopechaLine(
   state: { loaded?: boolean; skipped?: boolean; detail?: string } | null | undefined,
 ): string | null {
   if (!state || typeof state.loaded !== "boolean") return null;
   const why = (state.detail ?? "").trim().replace(/^not loaded\s*/i, "").replace(/^\(|\)$/g, "").trim();
-  // The source endpoint's Cloudflare challenge belongs to the browser's humanizer: this is not a fault.
-  if (state.skipped) return `nopecha: not used here (${why || "the browser's humanizer has this challenge"})`;
+  // The Chromium browser loads no addon: any legacy state is said in plain words, never as a fault.
+  if (state.skipped) return `nopecha: not used here (${why || "playwright-captcha has this challenge"})`;
   if (state.loaded) return "nopecha: loaded";
-  return `nopecha: not loaded (${why || "the addon is not in the browser"})`;
+  return `nopecha: not loaded (${why || "the addon is not in the Chromium browser"})`;
 }
 
 /** The one-line prefix the admin shows when the browser could not take a screenshot. Never a silent blank. */
@@ -283,14 +285,13 @@ function challengeOutcome(info: ChallengeInfo, took: string): string {
       return `challenge: unsolved after ${took} — ${info.note}${tried}`;
     }
     if (info.how === "click") {
-      // The click case names the humanizer, so a row never suggests NopeCHA solved a Cloudflare challenge.
       const how =
         info.clicks && info.clicks > 0
-          ? `the browser's humanizer clicked it ${info.clicks} time(s) in ${info.rounds ?? 1} round(s), cleared after`
-          : "the browser's humanizer clicked it, cleared after";
+          ? `the browser clicked it ${info.clicks} time(s) in ${info.rounds ?? 1} round(s), cleared after`
+          : "the click solver or a saved click cleared it after";
       return `challenge: ${info.note} — ${how} ${took}`;
     }
-    if (info.how === "cfsolve") return `challenge: ${info.note} — cleared by cfsolve after ${took}`;
+    if (info.how === "cfsolve") return `challenge: ${info.note} — cleared by cfsolve (old row) after ${took}`;
     return `challenge: ${info.note} — cleared after ${took}`;
   }
   switch (info.how) {
@@ -299,7 +300,7 @@ function challengeOutcome(info: ChallengeInfo, took: string): string {
     case "click":
       return `challenge cleared after the click in ${took}`;
     case "cfsolve":
-      return `challenge cleared by cfsolve in ${took}`;
+      return `challenge cleared by cfsolve (old row) in ${took}`;
     case "none":
       return `no challenge page: the browser went straight through in ${took}`;
     case "unsolved":

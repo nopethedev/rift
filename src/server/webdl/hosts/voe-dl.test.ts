@@ -43,7 +43,7 @@ describe("voe-dl output", () => {
     expect(parseVoeDlOutput("https://voe.sx/e/notavideo")).toBeNull();
   });
 
-  it("runs the documented command in the Camoufox Python", () => {
+  it("runs the documented command in the browser Python", () => {
     expect(voeDlArgs("https://voe.sx/e/abc")).toEqual(["-m", "voe_dl", "-u", "https://voe.sx/e/abc"]);
   });
 });
@@ -77,11 +77,11 @@ describe("one voe-dl attempt", () => {
 
   it("says a tool that never started, so a build without it falls back in plain words", async () => {
     const attempt = await voeDlAttempt("https://voe.sx/e/abc", {
-      runner: runner({ code: null, stderr: "spawn /opt/camoufox/bin/python ENOENT" }),
+      runner: runner({ code: null, stderr: "spawn /opt/webdl/bin/python ENOENT" }),
       commit: null,
     });
     expect(attempt.link).toBeNull();
-    expect(attempt.note).toBe("voe-dl is not installed here: spawn /opt/camoufox/bin/python ENOENT");
+    expect(attempt.note).toBe("voe-dl is not installed here: spawn /opt/webdl/bin/python ENOENT");
   });
 
   it("says garbage output instead of guessing a URL", async () => {

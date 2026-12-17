@@ -18,9 +18,10 @@ services:
       # when WEB_DL_VNC_PASSWORD is set, and the password is asked when the page opens. Remove this line to keep the port
       # closed; the downloader works the same without it.
       - "${WEB_DL_VNC_PORT:-6080}:6080"
-    # The downloader runs one headed Camoufox (about 1.5 GB) and, beside it, the Turnstile token service with its own
-    # Chrome (about 0.5 GB). It needs /dev/shm bigger than Docker's 64 MB default, plus room for both browsers: without
-    # this one of them is SIGKILLed (usually "out of memory") in the middle of a resolve.
+    # The downloader runs one Chromium browser (Patchright, with stock Playwright Chromium as fallback) and the click
+    # solver runs inside that page; there is no second browser. It still wants /dev/shm bigger than Docker's 64 MB
+    # default plus room for the app and one browser: without this it is SIGKILLed (usually "out of memory") in the
+    # middle of a resolve.
     shm_size: 1gb
     mem_limit: 3g
     environment:
@@ -33,12 +34,9 @@ services:
       WEB_DL_HEADLESS: ${WEB_DL_HEADLESS:-true}
       WEB_DL_VNC_PASSWORD: ${WEB_DL_VNC_PASSWORD:-}
       WEB_DL_VNC_PORT: ${WEB_DL_VNC_PORT:-6080}
-      # The Turnstile token service (EzSolver, MIT) runs inside this container on loopback :8191. It has no auth, so it
-      # is not a published port and must not become one. `WEB_DL_SOLVER: off` turns it off and every challenge waits for
-      # the owner's own click.
+      # The click solver (playwright-captcha ClickSolver) runs inside the Chromium page. `WEB_DL_SOLVER: off` turns it
+      # off: a challenge then waits for the owner's saved click or his own click over VNC.
       WEB_DL_SOLVER: ${WEB_DL_SOLVER:-on}
-      EZ_SOLVER_TIMEOUT_S: ${EZ_SOLVER_TIMEOUT_S:-60}
-      EZ_SOLVER_MAX_RESTARTS: ${EZ_SOLVER_MAX_RESTARTS:-3}
       # Rift Music: with `--profile lavalink` put LAVALINK_URL=http://lavalink:2333 (and LAVALINK_PASSWORD) in .env
       LAVALINK_URL: ${LAVALINK_URL:-}
       LAVALINK_PASSWORD: ${LAVALINK_PASSWORD:-youshallnotpass}

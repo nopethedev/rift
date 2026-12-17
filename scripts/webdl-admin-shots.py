@@ -1,6 +1,6 @@
 """Screenshots of the two new admin screens: the downloader settings card, and the live page card.
 
-Run it against a running app (`next build` + `next start`), with the Camoufox Python environment and a seeded admin:
+Run it against a running app (`next build` + `next start`), with the browser environment (Patchright/Playwright Chromium) and a seeded admin:
 
     UI_URL=http://127.0.0.1:3123 UI_USER=admin UI_PASS=… python3 scripts/webdl-admin-shots.py
 
@@ -10,7 +10,7 @@ pages are the real admin pages, with the real settings resolved from the databas
 import os
 import sys
 
-from camoufox.sync_api import Camoufox
+from patchright.sync_api import sync_playwright
 
 BASE = os.environ.get("UI_URL", "http://127.0.0.1:3123")
 USER = os.environ.get("UI_USER", "admin")
@@ -58,8 +58,10 @@ def block_shot(page, name, first_text, height):
     print(f"PASS {name}: the block alone ({int(clip['width'])}x{int(clip['height'])})")
 
 
-with Camoufox(headless=True, humanize=False, locale="en-US") as browser:
-    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+with sync_playwright() as p, p.chromium.launch(
+    headless=True, channel="chromium", args=["--disable-dev-shm-usage", "--disable-gpu"]
+) as browser:
+    page = browser.new_page(viewport={"width": 1440, "height": 1000}, locale="en-US")
     page.goto(f"{BASE}/login", wait_until="networkidle")
     page.get_by_label("Username").fill(USER)
     page.get_by_label("Password").fill(PASSWORD)

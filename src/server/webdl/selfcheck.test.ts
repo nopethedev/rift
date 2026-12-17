@@ -14,9 +14,9 @@ import {
 const env: SelfCheckEnv = {
   headless: "false",
   display: ":99",
-  browser: "camoufox 0.4.11",
+  browser: "playwright-captcha 0.1.5 · patchright 1.64.4 · playwright 1.66.0",
   ffmpeg: "ffmpeg version 7.0.2-static",
-  nopecha: "not loaded · NOPECHA_KEY is not set",
+  nopecha: "not loaded · not used (Chromium loads no browser addon; playwright-captcha handles challenges)",
   solver: "solver: healthy (0 solving, 0 queued) at http://127.0.0.1:8191",
   commit: "ed00038",
   image: "ghcr.io/nopethedev/rift:sha-ed00038",

@@ -5,7 +5,7 @@
  * The item page route is kept for `WEB_DL_SOURCE_ROUTE=page` and for the switch-guarded fallback, so its tests stay here.
  *
  * The fixture is a real capture, taken live from primewire.channel on 2026-12-13 with
- * `scripts/camoufox/capture.py` in catalogue mode: 17 rows off
+ * `scripts/browser/capture.py` in catalogue mode: 17 rows off
  * `/movie/382104-the-lord-of-the-rings-the-return-of-the-king`, each with the `/links/gos/<key>` link the page's own
  * script wrote into it. These tests pin what is done with it: the title check, the route label, the one-week cache, the
  * fallback when the page carries no table, and the gos link being followed only on that route.

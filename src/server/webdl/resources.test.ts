@@ -1,7 +1,7 @@
 /**
  * The box the browser must fit in.
  *
- * The owner's VPS killed a headed Camoufox with SIGKILL in the middle of a source call: the container was too small, and
+ * The owner's VPS killed a headed browser with SIGKILL in the middle of a source call: the container was too small, and
  * the row only said "the browser did not finish". These tests keep the numbers and the exact sentence, so the same box
  * fails at once, in words that name the fix, instead of after two dead browsers.
  */

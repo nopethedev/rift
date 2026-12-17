@@ -6,10 +6,9 @@
  *   GET {base}/l?key=_ot5l                             → { link: "https://voe.sx/e/…", host: "voe.sx", host_id: 48 }
  *
  * `{base}` is `WEB_DL_SOURCE_URL`, default `https://primesrc.me/api/v1`. The link call goes through the protected source
- * session (`sources/session.ts`): cfsolve (the Rust Cloudflare solver) is tried first for a 403 challenge or widget; if
- * it is missing or fails, the cleared browser session runs with EzSolver and the humanized-click path. The catalogue
- * embed page is off by default (`WEB_DL_SOURCE_EMBED=on` re-enables it). A saved `cf_clearance` pair is only a seed,
- * never the route itself.
+ * session (`sources/session.ts`): the Chromium browser clears a 403 challenge with playwright-captcha's ClickSolver and
+ * the saved-click/manual fallbacks, then the cleared session answers the call. The catalogue embed page is off by
+ * default (`WEB_DL_SOURCE_EMBED=on` re-enables it). A saved `cf_clearance` pair is only a seed, never the route itself.
  *
  * The page route is kept, and is off by default: open the item page the catalogue site renders, read its
  * `table.movie_version` rows, and follow the `/links/gos/<key>` link the page writes into each row. Two switches pick it:
@@ -629,7 +628,7 @@ export const primesrcProvider: SourceProvider = {
     const token = opts.token?.trim() || "";
     // Off by default (`WEB_DL_SOURCE_EMBED=on` restores it): open the source's own embed page (the page the player
     // shows) and read the inner video-host iframe from it. The embed has popup ads and must not run ahead of the
-    // protected `/l` call below, which now tries the Rust solver cfsolve first (with the browser + EzSolver fallback).
+    // protected `/l` call below, which goes through the Chromium browser and the playwright-captcha click solver.
     if (embedSourceOn() && opts.query && opts.serverName) {
       let embedUrl = "";
       try {

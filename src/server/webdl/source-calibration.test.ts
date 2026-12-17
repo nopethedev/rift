@@ -96,7 +96,7 @@ describe("a saved source click", () => {
 });
 
 describe("the sidecar applies the source click after its own attempt", () => {
-  const py = readFileSync(path.join(process.cwd(), "scripts", "camoufox", "capture.py"), "utf8");
+  const py = readFileSync(path.join(process.cwd(), "scripts", "browser", "capture.py"), "utf8");
 
   it("keeps the early click for host pages only", () => {
     // The early block in `solve_challenge` is skipped for a source call, and for a live calibration session: the stored
@@ -114,7 +114,7 @@ describe("the sidecar applies the source click after its own attempt", () => {
   });
 
   it("puts the point down once the automatic attempt has failed, then re-checks the page", () => {
-    // The automatic attempt is the solver's token now: the saved source click runs after it, once, while the page is
+    // The automatic attempt is the click solver now: the saved source click runs after it, once, while the page is
     // really a challenge.
     expect(py).toContain("if calibration_after and saved_point.get(\"purpose\") == \"challenge\":");
     expect(py).toContain('emit({"type": "calibration", "used": "challenge", "url": page.url, "timing": "after-attempt"})');

@@ -1,9 +1,9 @@
 """Live check of the catalogue mode and the gos-follow mode, against the real primewire.channel pages.
 
-Run it with the Camoufox python, from the repo root:
+Run it with the browser Python (playwright-captcha + Patchright/Playwright), from the repo root:
 
     PATH=/tmp/ff:$PATH LD_LIBRARY_PATH=/tmp/gtk/root/usr/lib/x86_64-linux-gnu \
-      /tmp/cfvenv/bin/python scripts/camoufox/test_catalogue.py
+      /tmp/cfvenv/bin/python scripts/browser/test_catalogue.py
 
 Cases:
   1. movie 2003: the page's own search finds The Return of the King (2003), the item page shows its source table, and

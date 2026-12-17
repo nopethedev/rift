@@ -511,7 +511,7 @@ function HostStep({ title, onBack }: { title: Hit; onBack: () => void }) {
   return (
     <div className="max-w-3xl space-y-4">
       <SelectedTitle t={title} />
-      <p className="text-xs text-muted">Only download content you own or are licensed to download. Rift opens the page in a private browser (Camoufox) on your server, passes the check like a person, and copies the stream the page plays.</p>
+      <p className="text-xs text-muted">Only download content you own or are licensed to download. Rift opens the page in a private Chromium browser on your server, passes the check with playwright-captcha (or your saved click), and copies the stream the page plays.</p>
       <Card className="space-y-3">
         <Input label="Video host page link" value={url} onChange={(e) => { setUrl(e.target.value); setRes(null); }} placeholder="https://voe.sx/e/… · https://streamtape.com/e/… · https://dood.to/e/…" />
         {isTv && (
@@ -523,7 +523,7 @@ function HostStep({ title, onBack }: { title: Hit; onBack: () => void }) {
         )}
         {engine && !engine.available && (
           <p className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-            The Camoufox sidecar is not ready: {engine.detail}. Install it on the server (docs/DOWNLOADER.md) to use this page.
+            The browser sidecar is not ready: {engine.detail}. Install it on the server (docs/DOWNLOADER.md) to use this page.
           </p>
         )}
         <Button onClick={resolve} loading={busy} disabled={url.trim().length < 8 || !!engine && !engine.available}>
@@ -658,7 +658,7 @@ function IdStep({ title, onBack }: { title: Hit; onBack: () => void }) {
         <Button onClick={lookup} loading={busy === "lookup"} disabled={noId || (!!busy && busy !== "lookup")}>
           <Search className="size-4" /> Find servers
         </Button>
-        <p className="text-xs text-muted">The source is queried by the server, through the Camoufox session. It can take 20–60 s.</p>
+        <p className="text-xs text-muted">The source is queried by the server, through the Chromium browser session. It can take 20–60 s.</p>
       </Card>
 
       {blocked && (

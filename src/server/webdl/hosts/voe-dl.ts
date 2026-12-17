@@ -2,7 +2,7 @@
  * Voe, by its own downloader: the vendored `voe-dl` (https://github.com/p4ul17/voe-dl).
  *
  * Voe changes its player often, and a frozen copy of its decode breaks with it. So the image does not carry a copy of
- * this code: the Docker build installs the newest `main` commit into the Camoufox Python and writes the commit it
+ * this code: the Docker build installs the newest `main` commit into the browser's Python venv and writes the commit it
  * installed to `/opt/voe-dl/COMMIT`. The image label `org.rift.voe-dl.commit` names it, the startup log names it, and
  * every Voe row says which one gave the link.
  *
@@ -18,8 +18,9 @@ import { readFile } from "node:fs/promises";
 /** Where the build wrote the installed commit. A test points it at a temporary file. */
 export const voeDlCommitFile = (): string => process.env.VOE_DL_COMMIT_FILE || "/opt/voe-dl/COMMIT";
 
-/** The Python the Camoufox sidecar uses: voe-dl is installed into that one venv, not the system one. */
-export const voeDlPython = (): string => process.env.VOE_DL_PYTHON || process.env.CAMOUFOX_PYTHON || "/opt/camoufox/bin/python";
+/** The Python the browser sidecar uses: voe-dl is installed into that one venv, not the system one. */
+export const voeDlPython = (): string =>
+  process.env.VOE_DL_PYTHON || process.env.WEB_DL_PYTHON || process.env.CAMOUFOX_PYTHON || "/opt/webdl/bin/python";
 
 /** The module name voe-dl installs (`voe_dl`, run with `-m`). */
 export const VOE_DL_MODULE = "voe_dl";

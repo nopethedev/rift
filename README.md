@@ -258,10 +258,11 @@ src/server         auth, TMDB, catalog, torrents,   prisma/   schema + SQLite mi
 
 ## Video-host downloader
 
-Host downloads (admin only, optional) live in `scripts/camoufox` (the browser sidecar) and `scripts/ezsolver` (the
-Cloudflare Turnstile service). The token now comes from the vendored [EzSolver](scripts/ezsolver/VENDORED.md) (MIT), not
-from Rift's own clicks. The whole picture, the environment variables, what was removed and what is not proven yet are in
-[docs/DOWNLOADER.md](docs/DOWNLOADER.md).
+Host downloads (admin only, optional) live in `scripts/browser` (the Chromium browser sidecar). The browser runs
+through Patchright (a stealth Playwright fork) with stock Playwright Chromium as the fallback, and Cloudflare Turnstile and
+interstitial challenges are clicked by [playwright-captcha](https://github.com/techinz/playwright-captcha)'s ClickSolver.
+Manual calibration, the saved per-host click and the spinner wait stay as fallbacks. The whole picture, the environment
+variables, what was removed and what is not proven yet are in [docs/DOWNLOADER.md](docs/DOWNLOADER.md).
 
 ## Credits
 
@@ -269,10 +270,9 @@ Rift is built on other people's work. One line per project; the licence texts an
 [CREDITS.md](CREDITS.md).
 
 - [voE-dl](https://github.com/p4ul17/voe-dl) by p4ul17 (GPL-3.0): the VoE extractor that resolves and fetches a VoE link.
-- [EzSolver](https://github.com/ismoiloffS/EzSolver) by ismoiloff (MIT): the Cloudflare Turnstile solver, vendored at `scripts/ezsolver/` from commit `5eefb00`.
-- [cfsolve](https://github.com/chris124567/cfsolve) by Christopher Tarry (MIT): the Rust Cloudflare solver, built into the video-host image from commit `044267b` as `/usr/local/bin/cfsolve` for the source `/l` challenge.
-- [Camoufox](https://camoufox.com/python) by daijro (MPL-2.0): the patched Firefox that opens the host pages.
-- [nodriver](https://github.com/UltrafunkAmsterdam/nodriver) by UltrafunkAmsterdam (AGPL-3.0): the Chrome driver EzSolver uses for a token.
+- [playwright-captcha](https://github.com/techinz/playwright-captcha) by techinz (MIT): the click solver for Cloudflare Turnstile and interstitial challenges in the host browser.
+- [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright) by Kaliiiiiiiiii-Vinyzu (Apache-2.0): the stealth-patched Playwright that drives Chromium for the host pages.
+- [Playwright](https://playwright.dev/python) by Microsoft (Apache-2.0): the browser automation layer and the stock Chromium fallback.
 - [Next.js](https://github.com/vercel/next.js) by Vercel (MIT): the app, its routes and its API.
 - [React](https://github.com/react/react) (MIT): the interface.
 - [Prisma](https://github.com/prisma/orm) by Prisma (Apache-2.0): the database client, schema and migrations.

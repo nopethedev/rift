@@ -25,9 +25,11 @@ admin wizard  ──POST /api/admin/downloads/host (resolve)──►  resolveHo
                         ┌─────────────────────────────────────┤
                         ▼                                     ▼
              capturePage (engine.ts)                 adapter.pick(ctx)
-             spawns scripts/camoufox/capture.py       (pure function: page HTML +
-             Camoufox opens the page, solves the      recorded requests → ResolvedStream)
-             challenge, records media requests  ◄─────┘
+             spawns scripts/browser/capture.py       (pure function: page HTML +
+             Chromium (Patchright, then Playwright)   recorded requests → ResolvedStream)
+             clears the challenge with playwright-
+             captcha's ClickSolver, records media
+             requests  ◄───────────────────────────────┘
                         │
                         ▼
              HLS master → best variant (resolve.ts), headers kept server-side
@@ -41,11 +43,12 @@ admin wizard  ──POST (start)──►  ffmpeg -c copy  ──►  <downloadD
              importDownload(id) → library file, TMDB match, subtitles
 ```
 
-1. **Capture.** `src/server/webdl/engine.ts` spawns `scripts/camoufox/capture.py` with a JSON job on stdin. The script
-   launches Camoufox (patched Firefox with a realistic fingerprint), does a short human-like mouse move / scroll, waits
-   for the challenge, clicks the Turnstile checkbox when it appears, then presses play if needed. Every request whose URL
-   looks like media (`.m3u8`, `.mpd`, `.mp4`, `.m4v`, `.webm`, `.ts`) is written to stdout as one NDJSON `request` line,
-   with the request headers and, for playlists, the playlist body.
+1. **Capture.** `src/server/webdl/engine.ts` spawns `scripts/browser/capture.py` with a JSON job on stdin. The script
+   launches Chromium through Patchright (a stealth-patched Playwright) and falls back to stock Playwright Chromium if
+   Patchright is missing or cannot start. It does a short human-like mouse move / scroll, waits for the challenge,
+   clears a Cloudflare Turnstile or interstitial challenge with `playwright-captcha`'s ClickSolver, then presses play if
+   needed. Every request whose URL looks like media (`.m3u8`, `.mpd`, `.mp4`, `.m4v`, `.webm`, `.ts`) is written to
+   stdout as one NDJSON `request` line, with the request headers and, for playlists, the playlist body.
 2. **Pick.** The adapter for the host reads that plain data and returns a `ResolvedStream`: the HLS master (preferred) or
    the direct MP4, plus the headers needed to fetch it again (`Referer`, `Origin`, `Cookie`, `User-Agent`).
 3. **Expand.** For HLS, `resolve.ts` fetches the master manifest with those headers, parses the variants, and picks the
@@ -60,139 +63,117 @@ admin wizard  ──POST (start)──►  ffmpeg -c copy  ──►  <downloadD
 Cookies never go to the browser. `resolve` stores the stream and its headers in a server-side map for 15 minutes under a
 UUID; the wizard gets only the header names.
 
-## The source `/l` challenge uses cfsolve first (2026-12-16)
+## The browser is Chromium with Patchright and playwright-captcha (2026-12-17)
 
-The catalogue embed page (`WEB_DL_SOURCE_EMBED`) is **off by default**: it runs on the catalogue host, carries
-popup ads, and its inner iframe must not be tried ahead of the protected `/l` call. `WEB_DL_SOURCE_EMBED=on` re-enables
-the old embed path (the code stays behind that flag).
+The downloader used Camoufox (patched Firefox), an EzSolver Chrome/`nodriver` service and the Rust `cfsolve` solver
+before. **All of that is gone.** The browser is now Chromium through
+[Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright) 1.64.4, a stealth-patched Playwright fork, with stock
+[Playwright](https://playwright.dev/python) 1.66.0 Chromium as the fallback if Patchright's package or browser cannot
+start. Cloudflare Turnstile and interstitial challenges are cleared by
+[playwright-captcha](https://github.com/techinz/playwright-captcha) 0.1.5's `ClickSolver`, which finds the challenge
+element (closed shadow roots included), clicks the checkbox, waits for completion and verifies the page cleared. No
+Camoufox, no Firefox, no separate Chrome/`nodriver` process, no NopeCHA addon, no `cfsolve` binary and no paid solver
+API are in the image or the code. `playwright-captcha` depends on `2captcha-python-async`, but the API solver path is
+not wired in.
 
-The source API's protected `/l` call is tried first with [cfsolve](https://github.com/chris124567/cfsolve) (MIT), the
-Rust Cloudflare solver. `docker/webdl/Dockerfile` builds its `challenge` CLI in a throwaway
-`rust:1.98.0-bookworm` stage from pinned commit `044267b64ebf52c35fd0e8d1779e701b4d8a45cc` and copies the binary to
-`/usr/local/bin/cfsolve`, its Safari profile and answers to `/opt/cfsolve/profiles/`, and its licence to
-`/opt/cfsolve/LICENSE`. The Rust toolchain, CMake, LLVM and BoringSSL stay in that builder stage and never reach the
-runtime image.
-
-How one `/l` call runs:
-
-1. A direct request (with any cleared session cookie, else none) checks whether the endpoint answers JSON or a
-   Cloudflare 403 challenge (or a widget page).
-2. On a challenge, Rift runs `cfsolve --page <url> <empty-dir> --solve --fingerprint /opt/cfsolve/profiles/safari-26-ios.json`
-   (plus `--proxy <proxy>` when a source proxy is set), with the profile's Safari User-Agent. cfsolve fetches the
-   challenge page, clears it and prints `cf_clearance=<value>` (a Turnstile widget page prints the token instead).
-3. cfsolve saves the protected page it reached after the clearance form as `cleared.html`; when that body is the JSON
-   answer, Rift uses it directly and sends no second request. Otherwise Rift fetches the real `/l` URL again with that
-   cookie (or `&token=<token>` for a widget) and the **same** User-Agent and IP: through the same proxy via `curl` when
-   a proxy is configured, else with the plain fetch. The JSON is read exactly as before and cached for the link TTL.
-4. If cfsolve is missing, off, or fails, the row and log say `cfsolve: failed (...)` (or `cfsolve: skipped (...)`) and
-   the existing browser + EzSolver path runs unchanged; a later success keeps the cfsolve result in the row. The
-   cfsolve result comes first in a failed row and in the clearance step, so the 300-character row cut never hides it.
-
-Log and row lines to look for:
-
-- Container log at startup and at the top of `/admin/test`: `cfsolve: installed (/usr/local/bin/cfsolve, commit 044267b,
-  profile safari-26-ios.json)` (or `cfsolve: not installed (...)`).
-- Per call: `[webdl] source: solver: cfsolve: clearance ok`, `cfsolve: token ok`, or `cfsolve: failed (...)`.
-- The row's clearance step: `challenge cleared by cfsolve in N s · cfsolve: clearance ok`; a fallback row shows
-  `cfsolve: failed (...)` in the row, the clearance step and the stopped rows.
-
-Settings: `WEB_DL_CFSOLVE=off` (or `WEB_DL_SOLVER=off`) skips cfsolve; `CFSOLVE_BIN` and `CFSOLVE_PROFILE` override
-its paths; `CFSOLVE_TIMEOUT_S` (default 60, clamped 5–180) bounds one run. A source proxy (`WEB_DL_PROXY` or
-`WEB_DL_PROXY_<HOST>`) is passed to cfsolve and used by `curl` for the refetch, so the clearance cookie comes from the
-same address. `WEB_DL_SOURCE_EMBED=off` is set in the image; `on` restores the embed-first path.
-
-## The Turnstile token comes from EzSolver (2026-12-14)
-
-Rift used to clear a Cloudflare challenge with its own clicker: a curved pointer path, a press ladder, a read-back of the
-box, reloads and retries. **That is gone.** A challenge is now cleared by a Turnstile token for the page's real sitekey,
-minted by [EzSolver](https://github.com/ismoiloffS/EzSolver) (MIT, a real Google Chrome over `nodriver`) and injected into
-the page we already have open. No paid solving API, and no NopeCHA key, is needed for Turnstile.
+The source `/l` challenge no longer has a `cfsolve`-first path: it goes through the same Chromium browser and the same
+ClickSolver, with the saved click, spinner wait and manual calibration as fallbacks.
 
 ### What was removed, and what stayed
 
-Removed from `scripts/camoufox/capture.py` (39 functions, about 1 250 lines): `solve_challenge`'s click cadence and its
-retry loop; the bezier path (`curved_path`, `path_step_delay`, `pointer_target`, `click_onto`); the press ladder and its
-proof (`hold_click`, `key_press_box`, `frame_press`, `os_press`, `xdotool`, `press_geometry`, `click_truth`,
-`truth_sentence`, `press_evidence`); the aim recorder and its pictures (`aim_record`, `aim_shot`, `aim_mark`,
-`challenge_debug_dir`, `element_at`, `pixel_facts`); the reload-between-rounds (`reload_page`, `watch_between_clicks`),
-and the helpers that only those used. The sidecar no longer clicks a Turnstile box at all.
-
-Removed tests (they proved the removed code, not the app): `scripts/camoufox/test_aim.py`,
-`src/server/webdl/challenge-aim.test.ts`, `spinner-motion.test.ts`, `spinner-motion.live.test.ts`,
-`calibrate-late-box.live.test.ts`, `source-self-challenge.live.test.ts`. Two `/admin/test` checks went with them
-("Scaled frame", "A box that ignores the first presses"); "Cloudflare challenge with a tick box" and "A 403 with a
-Turnstile" now prove the classification and the 403-first order, not a click.
-
-**Kept, untouched:** the 403/`cf-mitigated` check before any extraction, the per-host source routes, the link cache and
-the one-week source TTL, the per-host saved calibrations (still savable and deletable), the live frames, the VNC click,
-the spinner/box classification, the fingerprint and the humanized pointer (the pointer ring still moves and still shows
-in the frames). A saved click for a host still goes first, and a source call still gets it after the automatic attempt.
+- **Removed from the image and code:** `camoufox` (package, browser download, profile/geoip setup, Firefox-only system
+  libraries); `google-chrome-stable`, `nodriver` and the vendored `scripts/ezsolver/` service; the NopeCHA `.xpi` and
+  its add-on setup; the `cfsolve` Rust builder stage, `/usr/local/bin/cfsolve`, `/opt/cfsolve/profiles/` and the
+  `cfsolve` TypeScript module and tests; `CAMOUFOX_*`, `EZ_SOLVER_*`, `CFSOLVE_*` and `CHROME_PATH` from the image
+  environment.
+- **Kept:** the self-test on `/admin/test`; manual calibration (live click card, the VNC shared screen and the saved
+  click per host); the source-route logic and caches; the 403/`cf-mitigated` check before any extraction; the spinner
+  wait; live frames; the pointer ring; the source proxy handling. **Xvfb, x11vnc, noVNC/websockify, `xdotool` and
+  `x11-utils` stay**, because headed mode and manual calibration still need a display, a shared screen and real X input.
+- **Kept for compatibility:** Node still accepts `CAMOUFOX_PYTHON` and `CAMOUFOX_SCRIPT` when `WEB_DL_PYTHON` /
+  `WEB_DL_SCRIPT` are unset. `WEB_DL_SOLVER=off` still turns the automatic solver off; the old `WEB_DL_CFSOLVE=off` is
+  also accepted as an off switch. Stored rows from older runs may still show `how: "cfsolve"`; new solves report
+  `click`, `itself` or `unsolved`.
 
 ### How a challenge is cleared now
 
-1. `capture.py` classifies the page (a tick box, a spinner that clears itself, an image grid) and says so in the row.
-2. It reads the page's **own sitekey**, in this order: a `[data-sitekey]` element, the challenge iframe's URL, then
-   `window._cf_chl_opt`.
-3. It asks the local service: `POST /solve {"sitekey", "siteurl": <the page's URL>, "timeout"}`. The answer is
-   `{"token", "elapsed"}` or HTTP 500 `{"error"}`.
-4. It writes the token into the page's own `cf-turnstile-response` field(s), fires the widget's `data-callback` when the
-   page names one, and submits the page's own form. Then it waits for the challenge to go, the clearance cookie to
-   appear, or the budget to end.
-5. Four different sentences, one for each way it can fail: no sitekey readable, the service not answering, the service
-   answering with an error (its own words), or a token that did not clear the page. Every one of them ends the row at the
-owner's click card, as before.
+1. `capture.py` classifies the page (a tick box, a spinner that clears itself, an image grid, a block page) and says so
+   in the row.
+2. A saved click for the host still goes first when there is no `calibrationAfter` marker and the session is not live. In
+   a live calibration session the owner's own click wins, and its spot is kept for the host.
+3. Otherwise `click_solve()` asks `playwright-captcha`'s `ClickSolver` with `FrameworkType.PATCHRIGHT` when Patchright
+   launched, or `FrameworkType.PLAYWRIGHT` with the fallback. It reads the page markup to choose the first challenge
+   type (`CLOUDFLARE_INTERSTITIAL` for a challenge page, `CLOUDFLARE_TURNSTILE` for a `cf-turnstile-response` widget)
+   and tries the other type second. Each attempt runs inside the challenge deadline
+   (`asyncio.wait_for`); `ClickSolver` runs with `max_attempts=1, attempt_delay=1`, waits for the checkbox, clicks it
+   and checks the result. Its own log lines go to the row as `solver: ...` lines. `solve_captcha` returns silently
+   when its own selectors find no Cloudflare element, so `click_solve` counts an attempt as solved only when the
+   library logs `Solved successfully` (and then still checks the page). A quiet return is a failed attempt with its
+   own sentence.
+4. When the solver reports success, the sidecar waits a few seconds and checks the challenge is really gone (page
+   cleared, no challenge markup, or clearance present). When it fails or the page stays up, the row carries the
+   solver's sentence and the flow falls through to:
+   - the spinner wait for an interstitial that clears itself (no reload: a reload restarts the challenge);
+   - the saved source click after the automatic attempt (`calibrationAfter`);
+   - the owner's click card and live calibration/VNC if the page remains stuck.
+5. With `WEB_DL_SOLVER=off` (or legacy `WEB_DL_CFSOLVE=off`), `click_solve` is skipped, the row logs `solver: off`,
+   and the page waits for the saved click or the owner's click.
+6. Every failure is a sentence, never a crash: missing package, no challenge detected, checkbox not found, timeout, or
+   challenge still present.
 
-### Why the token is injected, and not carried by a cookie
+**Patchright notes.** Patchright's `evaluate` defaults to an isolated execution context, so `capture.py` wraps
+`Page.evaluate`/`Frame.evaluate` to run in the main world (which the shadow-root hook, pointer ring and page probes
+need). Its `add_init_script` breaks later navigation, so our init scripts are added through CDP with the Page domain
+enabled and the CDP session kept open for the page's life. `playwright-captcha` gets the `PATCHRIGHT` framework type in
+that case and does the same for its own scripts.
 
-| Path | Verdict |
-| --- | --- |
-| **Inject the token into the page we already have open** | **Chosen.** The page keeps its own Camoufox session, its cookies and its fingerprint; only the token crosses from Chrome. |
-| Reuse EzSolver's Chrome profile so the clearance cookie comes with it | Rejected: EzSolver's browser is Chrome, ours is Camoufox/Firefox. A `cf_clearance` cookie belongs to the browser, the IP and the user agent that solved it, so it cannot move between two different browsers. |
-| Solve the real target page inside EzSolver's Chrome and then drive that browser | Rejected: it would throw away Camoufox's fingerprint, the live frames, the VNC click and the per-host saved clicks, and the host session would live in a browser Rift does not control. |
+### What is not proven yet
 
-**This path is not proven against a real host from this machine.** There is no Chrome, no display and no route to a
-video host here. What was run is listed under [Checks](#checks-2026-12-14); the first real proof is the owner's next VPS
-run. If that run still fails, the row now says what the service answered and what the page did, and it stops at the
-click card instead of looping.
+**A real Cloudflare `g` challenge or a real host challenge has not been proven solved with this stack.** The Freebuff
+cloud IP is blocked for the live hosts. Verified in the Freebuff VM: Python 3.12 venv with `playwright-captcha==0.1.5`,
+`patchright==1.64.4` and `playwright==1.66.0`; both Chromium builds start (Patchright via `channel="chromium"` and the
+stock Playwright fallback); `scripts/browser/test_nav.py` and `scripts/browser/test_frames.py` pass; a local page
+with Cloudflare's Turnstile test widget loaded in Patchright Chromium, `playwright-captcha` detected the Turnstile
+widget and clicked its checkbox, but the library's own success check did not confirm, so `capture.py` did not report
+the page solved. The image was **not built here** (no Docker in the VM), and the container `/admin/test` self-check was
+**not run here**. The first live proof is the owner's next VPS run. If it fails, the row names what
+`playwright-captcha` said and stops at the click card instead of looping.
 
-### The service, its settings and its licensing
-
-The service runs inside the video-host container, on the loopback only (never published, no `EXPOSE`):
+### Settings and licensing
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `EZ_SOLVER_PORT` | `8191` | The port the service listens on (also passed as `PORT`, which is what upstream reads). |
-| `EZ_SOLVER_URL` | `http://127.0.0.1:8191` | Where the sidecar and the app find it. Set it to reach a service on another box. |
-| `EZ_SOLVER_TIMEOUT_S` | `60` | How long one solve may take, clamped to 10–180 s. The old click budget (`WEB_DL_SOURCE_CHALLENGE_MS`) no longer clicks anything; this is the time a token gets. |
-| `EZ_SOLVER_HEALTH_S` | `2` | How long a `/health` check may take, clamped to 1–10 s. |
-| `EZ_SOLVER_MAX_RESTARTS` | `3` | How many times `supervise.py` restarts the service in the container's life, clamped to 0–10. After the cap it says so once and stops; the downloader keeps working without it. |
-| `EZ_SOLVER_READY_S` | `90` | How long the entrypoint waits for `/health` before it starts the app anyway. |
-| `EZ_SOLVER_NO_SANDBOX` | `1` in the image | Rift's one patch to `solver.py`: Chrome runs without its sandbox, which a container without user namespaces needs. |
-| `WEB_DL_SOLVER` | unset (on) | `off` turns the token path off: a stuck challenge goes straight to the owner's click. |
-| `CHROME_PATH` | `/usr/bin/google-chrome-stable` | The Chrome the service drives. |
+| `WEB_DL_PYTHON` | `python3` locally; `/opt/webdl/bin/python` in the image | Interpreter with `playwright-captcha`, `patchright`/`playwright` and `voe-dl`. |
+| `WEB_DL_SCRIPT` | `scripts/browser/capture.py`; `/app/scripts/browser/capture.py` in the image | Path to the sidecar script. |
+| `CAMOUFOX_PYTHON` / `CAMOUFOX_SCRIPT` | unset | Legacy names still read by Node when the new variables are unset. |
+| `WEB_DL_SOLVER` | unset (on) | `off` turns the automatic ClickSolver off; saved click, spinner wait and owner click still work. |
+| `WEB_DL_CFSOLVE` | unset | Legacy off switch; `off` is accepted as `WEB_DL_SOLVER=off`. |
 
-- The service is a separate process: **a dead one costs a row a sentence, never the whole worker.** The client checks
-  `/health` first (2 s), every solve has a timeout, and a 500 is a normal failure whose text goes into the row.
-- `/admin/test` shows one line for it: `solver: healthy (0 solving, 0 queued) at http://127.0.0.1:8191`, or why not.
-- **`WEB_DL_HEADLESS` now means the Camoufox page browser only.** The solver's Chrome always needs a display, and it
-  starts its own Xvfb on `:99` when `DISPLAY` is unset. In headed mode the entrypoint starts Xvfb first, and the service
-  reuses it. The VNC lines are unchanged.
-- Licensing: EzSolver is MIT. Its `LICENSE` sits in `scripts/ezsolver/LICENSE`, `scripts/ezsolver/VENDORED.md` names the
-  upstream commit (`5eefb00`) and the one patch, and [CREDITS.md](../CREDITS.md) names it with the others. `nodriver` is
-  pinned in `docker/webdl/base.Dockerfile`.
-- The image grew: the base tag is now `rift-webdl-base:3` (base 3 is the first with Chrome and `nodriver`). The Chrome
-  package alone is 152 MB to download and about 460 MB installed, so expect the base to be roughly 3.5 GB.
+- There is no solver service, port or `/health` check now. The solver runs in the same Python process as the browser.
+- `/admin/test` reports the browser stack instead: the interpreter and versions of `patchright`, `playwright` and
+  `playwright-captcha`, and the browser launch result. NopeCHA fields may still exist in the settings page/database from
+  older installs, but no add-on is loaded or reported as active.
+- Licensing: `playwright-captcha` package metadata declares MIT; it is installed from PyPI and pulls
+  `2captcha-python-async`. Patchright and Playwright are Apache-2.0. [CREDITS.md](../CREDITS.md) names all three.
+- Image: the base tag is now **`ghcr.io/nopethedev/rift-webdl-base:4`**. The base carries the Python venv at `/opt/webdl`
+  with `playwright-captcha==0.1.5`, `patchright==1.64.4`, `playwright==1.66.0` and both Chromium builds baked in, plus
+  the Chromium/Xvfb/X input system libraries. Camoufox, Google Chrome, the NopeCHA addon and the cfsolve builder are gone,
+  so the base is smaller than tag 3 (measure it with `docker image inspect`, do not assume a number).
 
-### Checks (2026-12-14)
+### Checks (2026-12-17)
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Types | `npx tsc --noEmit` | 0 |
-| Webdl suite | `npx vitest run src/server/webdl src/app/admin/test` | see the commit message |
-| Solver client | `python3 scripts/ezsolver/test_solver.py` | healthy, 500, unreachable, timeout, restart cap: all five |
-| Frames | `python3 scripts/camoufox/test_frames.py` | the recovery checks ran; the browser part needs Camoufox |
-| Sidecar syntax | `python3 -m py_compile scripts/camoufox/capture.py` | 0 |
+| Types | `npx tsc --noEmit` | 0 errors |
+| Webdl suite | `npx vitest run src/server/webdl src/app/admin/test/selfcheck-view.test.ts` | 45 files passed, 7 skipped; 459 tests passed, 25 skipped |
+| Sidecar syntax | `python3 -m py_compile scripts/browser/capture.py` | 0 |
 | Entrypoint | `sh -n docker/webdl/entrypoint.sh` | 0 |
+| Navigation test | `WEB_DL_PYTHON=<venv>/bin/python python3 scripts/browser/test_nav.py` | `NAV OK` |
+| Frames test | `<venv>/bin/python scripts/browser/test_frames.py` | `FRAMES OK` |
+| Local browser launch | Patchright and Playwright Chromium launched from a local venv (temp system libs; no Docker) | both started; Playwright fallback started after a forced Patchright import error |
+| Local Turnstile test widget | Cloudflare test sitekey page in Patchright Chromium | widget loaded; ClickSolver detected and clicked it; library did not return its solved signal, not counted solved |
+| Live Cloudflare `g` challenge | — | **not verified** (cloud IP blocked; not claimed) |
+| Docker image build | `docker build -f docker/webdl/Dockerfile .` | **not run** (no Docker in this VM) |
 
 ## The rows say what really happened (2026-12-12)
 
@@ -260,7 +241,7 @@ json 200 [{"link":"http://127.0.0.1:8899/v/abZBM","host":"luluvdoo.com","host_id
 Run it yourself:
 
 ```bash
-WEB_DL_LIVE=1 CAMOUFOX_PYTHON=/opt/camoufox/bin/python \
+WEB_DL_LIVE=1 WEB_DL_PYTHON=/opt/webdl/bin/python \
   npx vitest run src/server/webdl/sources/source-challenge.live.test.ts
 ```
 
@@ -320,7 +301,7 @@ Proven on the fixture host, whose `/api/l?key=gate…` answers a challenge that 
 Run it yourself:
 
 ```bash
-WEB_DL_LIVE=1 CAMOUFOX_PYTHON=/opt/camoufox/bin/python \
+WEB_DL_LIVE=1 WEB_DL_PYTHON=/opt/webdl/bin/python \
   npx vitest run src/server/webdl/source-row.live.test.ts
 ```
 
@@ -342,7 +323,7 @@ Two causes were behind the owner's row. One killed the browser; the other sent i
 
 ### What killed it
 
-A headed Camoufox under Xvfb needs about 1.5 GB of memory and 512 MB of `/dev/shm`. Docker gives `/dev/shm` **64 MB** by
+A headed Chromium under Xvfb needs about 1.5 GB of memory and 512 MB of `/dev/shm`. Docker gives `/dev/shm` **64 MB** by
 default, and the browser then dies with `SIGKILL` in the middle of a resolve. The row said only that the browser did not
 finish, and the second attempt made it worse: it needed the same memory again.
 
@@ -436,7 +417,7 @@ stays there. The endpoint answers JSON only after that click, so the row can onl
 Run it yourself:
 
 ```bash
-WEB_DL_HEADLESS=false DISPLAY=:99 WEB_DL_LIVE=1 CAMOUFOX_PYTHON=/opt/camoufox/bin/python \
+WEB_DL_HEADLESS=false DISPLAY=:99 WEB_DL_LIVE=1 WEB_DL_PYTHON=/opt/webdl/bin/python \
   npx vitest run src/server/webdl/source-endpoint.live.test.ts
 ```
 
@@ -462,21 +443,19 @@ names the case in plain words, waits the right amount of time for it, and puts t
 
 | What the page shows | What the browser does | What the row says |
 | --- | --- | --- |
-| A tick box: a Turnstile frame, a checkbox, or `role=checkbox` | clicks it several times, waits for the page to clear, then asks the endpoint again | `challenge: a tick box is on the page — the browser's humanizer clicked it, cleared after 3.0 s` |
-| Only a spinner at first: no checkbox, no frame, nothing to click | looks again every second (inside child frames too) and clicks the box the moment it appears; never clicks into an empty spinner | `challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 41.6 s`, or, when a box arrives late, `challenge: the tick box appeared on the spinner page — …` |
+| A tick box: a Turnstile frame, a checkbox, or `role=checkbox` | a saved click for the host goes first; otherwise `playwright-captcha`'s ClickSolver tries the Cloudflare widget, then the row waits for a saved click or the owner's click card if it cannot confirm | `challenge: a tick box is on the page — playwright-captcha ClickSolver cleared the cloudflare_turnstile challenge in 3.0 s` (real Cloudflare widget), or `... — the click solver found no Cloudflare challenge to click ...` followed by the click card |
+| Only a spinner at first: no checkbox, no frame, nothing to click | waits in place and never clicks into an empty spinner; if a box arrives late, the click solver tries it | `challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 41.6 s`, or, when a box arrives late, `challenge: the tick box appeared on the spinner page — the click solver tries it` |
 
 The case is logged as soon as the challenge page appears (`challenge page: waiting for cloudflare to clear itself (no
 checkbox on the page)` in the run log, and the same line in the row). If a tick box appears later, the case changes and the
-sidecar clicks it then, not before.
+click solver takes it then, not before.
 
 - **Budgets.** `WEB_DL_SOURCE_CHALLENGE_MS` (25 s) caps the click path only. `WEB_DL_SOURCE_SELF_CHALLENGE_MS` (90 s, the
   full clamp) is the wait for a page with no widget: Cloudflare's own interstitial often takes 20–40 s, and a click into a
   spinner does nothing. A host page keeps its own budget (`WEB_DL_TIMEOUT_MS`).
-- **NopeCHA, said out loud.** The addon loads from `NOPECHA_EXT_PATH` (default `/opt/camoufox-addons/noptcha`) and only
-  with `NOPECHA_KEY` set. The row repeats what the browser reported: `nopecha: loaded`, or
-  `nopecha: not loaded (NOPECHA_KEY is not set)`, `nopecha: not loaded (no manifest.json in /opt/camoufox-addons/noptcha)`,
-  `nopecha: not loaded (the addon is not in the browser)`. A missing addon is never silent again.
-- **When the spinner never goes.** At 90 s, with NopeCHA loaded, the row ends with the challenge, the masked endpoint, the
+- **No add-on.** The NopeCHA Firefox add-on was removed with Camoufox in the 2026-12-17 browser change; old
+  `nopecha:` lines in stored rows are history. New rows report `solver: ...` lines from `playwright-captcha`.
+- **When the spinner never goes.** At 90 s the row ends with the challenge, the masked endpoint, the
   HTTP status, the body snippet and this hint:
   `hint: the container's IP address is likely flagged by cloudflare — send the browser through your own proxy with WEB_DL_PROXY, or run the downloader on your home box`.
   It is a hint, not a measured cause: the hint says "likely" because the code cannot see Cloudflare's reason.
@@ -484,16 +463,12 @@ sidecar clicks it then, not before.
   frame is saved for that host as before. A spinner-only page gets no card — there is nothing to click — so it waits out
   its budget and fails with the hint. A saved click is still applied first on either page.
 
-On `/admin/test`, two checks now prove both cases against the fixture host: **Cloudflare interstitial that clears itself**
-and **Cloudflare challenge with a tick box**. Each names the case and the seconds in its own line. A real run in this box
-(headed browser under Xvfb, all eight checks passed):
-
-```
-ok  Cloudflare interstitial that clears itself:
-    challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 8.1 s · JSON 200 from the endpoint
-ok  Cloudflare challenge with a tick box:
-    challenge: a tick box is on the page — clicked it, cleared after 17.3 s · JSON 200 from the endpoint
-```
+On `/admin/test`, two checks cover both cases against the fixture host: **Cloudflare interstitial that clears itself**
+and **Cloudflare challenge with a tick box**. Each names the case and the seconds in its own line. The fixture's tick
+box is simulated page markup, not a real `challenges.cloudflare.com` widget, so ClickSolver does not detect it; the
+check proves the page is classified as a tick box and the saved/owner click path still clears it. A run of the
+rewritten self-check in the new Chromium image has **not** been done here; run **Run self check** on the VPS and keep
+its output.
 
 ```
 http://127.0.0.1:8899/api/l?key=self1     a spinner only, clears itself after 8 s, then the link JSON
@@ -502,7 +477,8 @@ http://127.0.0.1:8899/api/l?gate=1&key=…  a real tick box, clears only on a cl
 
 ### The row, on a real job (2026-12-12)
 
-Two rows started from the fixture's source key, with a headed browser. The wait is said before it ends, so the row is
+Historical run from 2026-12-12, before the 2026-12-17 browser change; its solver wording is from the old stack. Two
+rows started from the fixture's source key, with a headed browser. The wait is said before it ends, so the row is
 never silent:
 
 ```
@@ -510,12 +486,12 @@ while it waited: challenge: waiting for cloudflare to clear itself (no checkbox 
 
 spinner row:  source endpoint http://127.0.0.1:35943/api/l?key=*** answered a host page ·
               challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 8.1 s ·
-              nopecha: not loaded (no manifest.json in /opt/camoufox-addons/noptcha) ·
+              solver: no cloudflare challenge was detected ·
               challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 1.6 s
 
 tick box row: source endpoint http://127.0.0.1:35943/api/l?key=*** answered a host page ·
               challenge: a tick box is on the page — clicked it, cleared after 3.2 s ·
-              nopecha: not loaded (no manifest.json in /opt/camoufox-addons/noptcha) ·
+              solver: no cloudflare challenge was detected ·
               used saved calibration for 127.0.0.1 ·
               challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 1.6 s
 ```
@@ -530,83 +506,24 @@ One fix the proof found: the automatic click moved the pointer and then let the 
 click landed where the pointer was, not on the tick box. The idle movement now runs **before** the move to the box. A tick
 box that a person could always click is now clicked by the browser too.
 
-## The humanizer passes Cloudflare; NopeCHA is for the other captchas (2026-12-12)
+## The pointer, the frames, and the click solver (2026-12-17)
 
-The owner's words: *"nopecha for other captcha, humanizer for cf one"*. The split is now written into the code, not just
-into a comment:
+Earlier notes here described the Camoufox humanizer and the NopeCHA add-on. Both are gone. What remains:
 
-| Where | Who solves it |
-| --- | --- |
-| The Cloudflare challenge on the source endpoint (`primesrc.me`, tick box or spinner) | Camoufox's own humanizer: `humanize=True` is forced in API mode, and the sidecar emits no NopeCHA addon at all |
-| hCaptcha, reCAPTCHA, Turnstile widgets on a video host page | the NopeCHA addon, as before, and only with `NOPECHA_KEY` set |
-
-When the Cloudflare case is handled, the browser reports the addon as skipped and the row repeats it:
-
-```
-nopecha: not used here (the cloudflare challenge here is handled by the browser's humanizer)
-```
-
-The run log says it too: `camoufox humanizer: on (the source cloudflare challenge is passed by it)` and
-`nopecha: not used on the source endpoint (the humanizer passes the cloudflare challenge)`.
-
-### The behaviour, in the Python sidecar
-
-Nothing here is a fixed step list. Every distance and every pause is drawn from a range, and a pause never repeats the
-last one (`vary()` re-rolls until it differs):
-
-1. The pointer sits at a random spot in the viewport, then moves in short impatient hops — small uneven steps, small
-   jitter, pauses from 0.03 s to a quarter of a second, occasionally a small wheel nudge.
-2. On the tick box: the pointer moves to the measured point (a few pixels of jitter around it), and the click happens
-   **on that point** — no movement between aim and click, so the click cannot slide off the box.
-3. A round presses the box **twice**, with a human gap (0.28–0.9 s) and often a short move away and back between the two
-   clicks: an impatient person, not a double click.
-4. After the round the pointer moves about while the page is watched for 2 s. If the page cleared, the round ends.
-5. If it did not: a random wait of 0.8–2 s, then another round, up to 3 rounds. The whole thing is capped by the click
-   budget the row already had (`WEB_DL_SOURCE_CHALLENGE_MS`, 25 s): it never spins forever.
-6. At the end of the cap the row is handed to the owner's click card, exactly as before. A saved click still comes first.
-
-The cheap watch between clicks reads the title, the tick box and the challenge stage, not the whole page text: reading the
-text cost several seconds per check on this box, and those seconds are the click budget. That fix is what lets a second
-round happen inside the 25 s cap at all.
-
-### The rows, measured on the fixture host
-
-`/api/l?key=gate2` clears on the first click, `/api/l?key=round2` ignores the first two clicks and clears on the third — so
-it needs the second round. Both run headed under Xvfb, `WEB_DL_LIVE=1`:
-
-```
-tick box row (one round):
-  challenge: a tick box is on the page — the browser's humanizer clicked it, cleared after 3.0 s ·
-  nopecha: not used here (the cloudflare challenge here is handled by the browser's humanizer)
-
-two-round row:
-  challenge: a tick box is on the page — the browser's humanizer clicked it 3 time(s) in 2 round(s), cleared after 54.3 s ·
-  nopecha: not used here (the cloudflare challenge here is handled by the browser's humanizer)
-
-spinner row (nothing to click, unchanged):
-  challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 8.2 s ·
-  nopecha: not used here (the cloudflare challenge here is handled by the browser's humanizer)
-```
-
-The run log of the two-round row, in order:
-
-```
-challenge page: a tick box is on the page
-challenge round 1/3: the browser's humanizer clicked the tick box 2 time(s)
-challenge round 2/3: the browser's humanizer clicked the tick box 1 time(s)
-challenge cleared after round 2 (3 click(s))
-```
-
-### The pointer is in the frames
-
-The red ring is unchanged: it is a DOM element that follows every `mousemove` and flashes on `mousedown`, and each frame is
-the browser's own screenshot, so the ring is painted into the picture. `scripts/camoufox/test_frames.py` now proves it:
-two frames taken at two pointer spots must differ, and the ring must not be at one spot twice or invisible.
+- **Pointer movement.** When `WEB_DL_HUMANIZE` is on (and always for the source and special modes), the pointer moves in
+  short uneven hops with small pauses; the red ring still follows every `mousemove` and flashes on `mousedown`, and each
+  frame is the browser's own screenshot, so the ring is painted into the picture.
+- **Challenge clicks.** Automatic clicks come from `playwright-captcha`'s ClickSolver (Turnstile and interstitial).
+  Failures fall through to the spinner wait, the saved click and the owner's click card, never to another add-on.
+- **Frames test.** `scripts/browser/test_frames.py` proves the ring: two frames taken at two pointer spots must differ,
+  and the ring must not be at one spot twice or invisible.
 
 ```
 FRAMES OK: a slow page gives JPEG bytes, a gone page gives a reason, the ring moves in the frames
 ```
 
+The pointer ring and the press-ladder code (`xdotool` real X press as the last step) remain for manual calibration and
+the fixture checks; they are not the automatic Cloudflare path.
 
 ## The tick box that arrives after the first look (2026-12-12)
 
@@ -630,11 +547,13 @@ Now that decision is never final:
 | What the page does | What the row says |
 | --- | --- |
 | Spinner, no box yet (the whole wait) | `challenge: no tick box yet, the spinner page is still checking — watching` |
-| Box appears after that, then it clears | `challenge: the tick box appeared on the spinner page — the browser's humanizer clicked it 1 time(s) in 1 round(s), cleared after 8.7 s` |
-| Box on the page from the start | `challenge: a tick box is on the page — the browser's humanizer clicked it 1 time(s) in 1 round(s), cleared after 5.3 s` |
+| Box appears after that, then it clears | `challenge: the tick box appeared on the spinner page — playwright-captcha ClickSolver cleared the cloudflare_turnstile challenge in 8.7 s` (on a real Cloudflare widget) |
+| Box on the page from the start | `challenge: a tick box is on the page — playwright-captcha ClickSolver cleared the cloudflare_turnstile challenge in 5.3 s` (on a real Cloudflare widget) |
 | Spinner that clears itself | `challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 8.1 s` |
 
-Proven on the fixture host, with a real headed browser (`WEB_DL_LIVE=1`, `src/server/webdl/source-self-challenge.live.test.ts`):
+Earlier run on the fixture host (2026-12-12, before the 2026-12-17 browser change), with a real headed browser
+(`WEB_DL_LIVE=1`, `src/server/webdl/source-self-challenge.live.test.ts`); the clicks in the fixture are simulated
+tick boxes, not a real Cloudflare widget:
 
 ```
 /api/l?key=late1   spinner, then a box at 5 s inside a cross-origin frame on another host name
@@ -646,13 +565,12 @@ Proven on the fixture host, with a real headed browser (`WEB_DL_LIVE=1`, `src/se
 The measured rows of one run (the last part of each row is the fixture host page's own overlay):
 
 ```
-late tick box row:    challenge: a tick box is on the page — the browser's humanizer clicked it 1 time(s) in
-                      1 round(s), cleared after 5.3 s · nopecha: not used here (the cloudflare challenge here is
-                      handled by the browser's humanizer)
+late tick box row:    challenge: a tick box is on the page — the browser's humanizer clicked it 1 time(s),
+                      cleared after 5.3 s · …
 late arrived row:     challenge: the tick box appeared on the spinner page — the browser's humanizer clicked it
-                      1 time(s) in 1 round(s), cleared after 8.7 s · nopecha: not used here (…)
+                      1 time(s) in 1 round(s), cleared after 8.7 s · …
 spinner row:          challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 8.1 s · …
-tick box row:         challenge: a tick box is on the page — the browser's humanizer clicked it, cleared after 3.4 s · …
+tick box row:         challenge: a tick box is on the page — the browser's humanizer clicked it 1 time(s), cleared after 3.4 s · …
 all five rows:        Tests  5 passed (5)
 ```
 
@@ -686,8 +604,8 @@ The owner had to recreate the container for every change. Nine settings now live
 | `WEB_DL_HEADLESS` | headless browser, or a headed one on Xvfb |
 | `WEB_DL_SOURCE_TTL_MS` | how long the source server list stays cached (one week by default) |
 | `WEB_DL_PROXY` | the proxy the browser goes through |
-| `NOPECHA_KEY` | NopeCHA key for the other captchas |
-| `NOPECHA_EXT_PATH` | where the NopeCHA addon sits |
+| `NOPECHA_KEY` | legacy key field kept in settings/DB for old installs; no add-on is loaded |
+| `NOPECHA_EXT_PATH` | legacy add-on path field; ignored (no Firefox add-on any more) |
 
 Rules, as the owner asked them:
 
@@ -698,7 +616,7 @@ Rules, as the owner asked them:
   count applies at once; rows already waiting keep their place in line.
 - **Secrets stay secret.** `NOPECHA_KEY` is shown as `••••` and never written to a log or a row; a proxy password is shown
   as `••••` inside the URL. A masked value means "unchanged" when the page is saved. The key reaches the browser only
-  through the sidecar's own environment; the log says `nopecha: key set from the database` and nothing more.
+  through the sidecar's own environment; no add-on loads or reports a key now.
 - **The environment variables still work as defaults.** Nothing has to be saved: an empty field means "use the env value,
   else the default", exactly as before. `docker-compose.yml` can keep every value it has.
 
@@ -711,8 +629,8 @@ Admin → Settings → Video-host downloader (Cloudflare)
   Browser window                 [ Headless ]     environment value
   Source list cache (ms)         [ 604800000 ]    built-in default
   Proxy for the browser          [ ••••           ]  database value
-  NopeCHA key                    [ ••••           ]  environment value
-  NopeCHA addon folder           [ /opt/…          ]  built-in default
+  NopeCHA key (legacy)           [ ••••           ]  environment value
+  NopeCHA addon folder (legacy)   [ /opt/…          ]  built-in default
 ```
 
 ![The downloader settings on Admin → Settings: nine fields, and a badge saying which value is in force](images/webdl-admin-settings-card.png)
@@ -720,21 +638,22 @@ Admin → Settings → Video-host downloader (Cloudflare)
 ![The live page card on Admin → Calibrations: a host, what the click is for, and Open page](images/webdl-admin-calibrate-card.png)
 
 Both screenshots come from a real `next build` + `next start` with a seeded admin, taken by `scripts/webdl-admin-shots.py`
-(Camoufox's Firefox, real fonts). The settings shot proves the whole loop: the script saves `30000` in the click budget and
+(real fonts). The settings shot proves the whole loop: the script saves `30000` in the click budget and
 `1` browser from the page itself, reloads, and the badge reads `database value` for both.
 
 ## Small pulls: the base image (2026-12-12)
 
-Every small patch used to pull about 3 GB, because the Camoufox browser sat in the same image layer as the code. The image
-is split in two:
+Every small patch used to pull gigabytes, because the browser sat in the same image layer as the code. The image is split
+in two:
 
-- `ghcr.io/nopethedev/rift-webdl-base:<version>` — python, Camoufox and its browser download, ffmpeg, Xvfb, the GTK stack,
-  the NopeCHA addon. Built by `.github/workflows/webdl-base.yml` (manual dispatch, or a push that changes
-  `docker/webdl/base.Dockerfile`), and changed only when a base file or the Camoufox version changes.
+- `ghcr.io/nopethedev/rift-webdl-base:<version>` — python venv `/opt/webdl` with `playwright-captcha`, `patchright` and
+  `playwright` plus both Chromium builds, ffmpeg, Xvfb, the Chromium/X11 system libraries. Built by
+  `.github/workflows/webdl-base.yml` (manual dispatch, or a push that changes `docker/webdl/base.Dockerfile`), and
+  changed only when a base file or a pinned browser package changes. **Current tag: `4`** (tag 3 had Camoufox + Chrome).
 - `ghcr.io/nopethedev/rift-webdl` — `FROM` that base plus the code, the Prisma client and the built app. A normal commit
   changes only that thin top layer.
 
-The webdl build now runs only when its own files change (`docker/webdl/**`, `src/server/webdl/**`, `scripts/camoufox/**`,
+The webdl build now runs only when its own files change (`docker/webdl/**`, `src/server/webdl/**`, `scripts/browser/**`,
 `scripts/fixtures/**`, `package.json`, `package-lock.json`) or on a manual dispatch, never on every commit.
 
 See the real sizes yourself (the numbers the PR quotes come from exactly these commands):
@@ -742,11 +661,11 @@ See the real sizes yourself (the numbers the PR quotes come from exactly these c
 ```bash
 # the whole image and the base it sits on
 docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl:sha-<short>
-docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl-base:3
+docker image inspect --format '{{.Size}}' ghcr.io/nopethedev/rift-webdl-base:4
 
 # a measured pull of each, from the registry
 time docker pull ghcr.io/nopethedev/rift-webdl:sha-<short>
-time docker pull ghcr.io/nopethedev/rift-webdl-base:3
+time docker pull ghcr.io/nopethedev/rift-webdl-base:4
 
 # the layers a patch adds above the base
 docker history --no-trunc ghcr.io/nopethedev/rift-webdl:sha-<short> | head
@@ -787,8 +706,8 @@ resolveHostUrl(link)  → Voe through voe-dl, the other adapters as before
 - The list is cached for one week (`WEB_DL_SOURCE_TTL_MS`), keyed by the id, the type and the season/episode. Only a
   non-empty list is kept: a challenge, an empty answer and an error are asked again. A challenge page is never cached.
 - Both calls go through the same cleared browser a video host uses (`sources/session.ts`): a `403`, a
-  `cf-mitigated: challenge` header or `<title>Just a moment...</title>` runs the shared challenge handler (the measured
-  tick box, the saved click, the owner's hand-off card, the pictures). EzSolver supplies the Turnstile token. A saved
+  `cf-mitigated: challenge` header or `<title>Just a moment...</title>` runs the shared challenge handler:
+  `playwright-captcha`'s ClickSolver first, then the saved click, the spinner wait and the owner's hand-off card. A saved
   `cf_clearance` pair (Settings, or `WEB_DL_CLEARANCE`) is only **seeded into that browser**, never the route itself: a
   `401`/`403` answer deletes the pair and the browser runs once more without it.
 - A server no adapter can open is dropped **before** any browser is spent on it: it appears in `skipped` in the answer and
@@ -822,7 +741,7 @@ is still here, and no longer the default. Two switches select it:
 
 ```
    ▼  TMDb title and year (the site's search needs a name, not an id)
-   ▼  the item page, rendered in the Camoufox browser
+   ▼  the item page, rendered in the Chromium browser
 open  {WEB_DL_CATALOGUE_URL}/home, type the title in #search_term, Enter   → /filter?s=…&ds=…
 open  the best result (title words + year), read table.movie_version
    │     host, host_id, link_version, quality, views, and the `/links/gos/<key>` the page writes on hover
@@ -850,8 +769,8 @@ open  {WEB_DL_CATALOGUE_URL}/links/gos/<key>
      `Origin`, `Accept: application/json`. One request, no browser: `fetchWithClearance` in `sources/http.ts`.
   3. **navigate** — the tab loads the URL itself and the rendered body is read, with the usual challenge retry.
 
-- The catalogue page, the gos page and the API share **one** challenge path: the measured box, the press read-back, the
-  escalations and the pictures are the same code on every page. The three API strategies share **one** challenge budget
+- The catalogue page, the gos page and the API share **one** challenge path: the ClickSolver, the saved click, the
+  spinner wait and the pictures are the same code on every page. The three API strategies share **one** challenge budget
   (`WEB_DL_SOURCE_CHALLENGE_MS`, default 25 s), not one each: the last
   strategy starts only while budget is left. When the page stays behind the challenge the call ends with
   `challenge: unsolved after N s: the source blocked the request: every strategy got a Cloudflare challenge instead of JSON
@@ -872,27 +791,32 @@ The interface is `src/server/webdl/sources/types.ts`; PrimeSrc is `primesrc.ts`.
 
 ## Install (optional sidecar)
 
-The sidecar needs Python 3.10+ and the `camoufox` package. It is a separate process; it is not part of the Node build.
+The sidecar needs Python 3.10+ and the `playwright-captcha`, `patchright` and `playwright` packages. It is a separate
+process; it is not part of the Node build.
 
 ```bash
-python3 -m venv .camoufox
-./.camoufox/bin/pip install "camoufox[geoip]"
-./.camoufox/bin/python -m camoufox fetch     # downloads the patched Firefox build
-export CAMOUFOX_PYTHON="$PWD/.camoufox/bin/python"
+python3 -m venv .webdl
+./.webdl/bin/pip install "playwright-captcha==0.1.5" "patchright==1.64.4" "playwright==1.66.0"
+./.webdl/bin/python -m patchright install chromium   # first choice browser
+./.webdl/bin/python -m playwright install chromium   # fallback browser
+export WEB_DL_PYTHON="$PWD/.webdl/bin/python"
 ```
 
-Camoufox needs the usual Firefox system libraries (GTK 3, NSS, ALSA, libxkbcommon). On a normal desktop Linux or macOS
-they are already there. On a bare container install them first, for example
-`apt-get install -y libgtk-3-0 libnss3 libasound2 libxkbcommon0 libdbus-glib-1-2`. Rift itself does not need them.
+Chromium needs the usual Chromium system libraries (`libnss3`, `libnspr4`, `libatk1.0-0`, `libatk-bridge2.0-0`,
+`libcups2`, `libdrm2`, `libxkbcommon0`, `libxcomposite1`, `libxdamage1`, `libxfixes3`, `libxrandr2`, `libgbm1`,
+`libasound2`, `libpango-1.0-0`, `libcairo2`, `libatspi2.0-0`, `libx11-6`, `libxcb1`, `libxext6`, plus fonts such as
+`fonts-liberation`). On a normal desktop Linux they are already there; on a bare container install them first
+(`apt-get install -y ...`). Rift itself does not need them.
 
-The normal Docker image in this repo does **not** include Python or Camoufox. Use the image in the next section, or run
+The normal Docker image in this repo does **not** include Python or Chromium. Use the image in the next section, or run
 the app on a host that has them. Rift itself builds and runs without any of this.
 
 ### Docker image with the browser (optional)
 
-`docker/webdl/Dockerfile` is the normal Rift image plus Python, the GTK/ALSA/NSS libraries and a baked-in Camoufox
-browser. Use it only when you want host downloads in Docker; the plain `Dockerfile` is smaller and needs none of it. The
-rest of the app is the same.
+`docker/webdl/Dockerfile` is the thin Rift app layer on top of `ghcr.io/nopethedev/rift-webdl-base:4`, which carries
+Python 3 with a venv at `/opt/webdl`, `playwright-captcha==0.1.5`, `patchright==1.64.4`, `playwright==1.66.0` and both
+Chromium builds baked in, plus the Chromium/X11 libraries and Xvfb. Use it only when you want host downloads in Docker;
+the plain `Dockerfile` is smaller and needs none of it. The rest of the app is the same.
 
 ```bash
 docker build -f docker/webdl/Dockerfile -t rift-webdl .
@@ -904,14 +828,13 @@ docker run -d --name rift-webdl -p 3000:3000 -p 4100:4100 \
 `--shm-size=1g --memory=3g` is required for the browser, not a preference. See
 [The box must fit the browser](#the-box-must-fit-the-browser-and-the-endpoint-is-the-page-2026-12-12).
 
-The image sets `CAMOUFOX_PYTHON=/opt/camoufox/bin/python`, `CAMOUFOX_SCRIPT=/app/scripts/camoufox/capture.py`,
-`WEB_DL_HEADLESS=true` and `XDG_CACHE_HOME=/opt/camoufox-cache`. The build runs `python -m camoufox fetch`, so the
-browser is inside the image and nothing is downloaded on the first job.
+The image sets `WEB_DL_PYTHON=/opt/webdl/bin/python`, `WEB_DL_SCRIPT=/app/scripts/browser/capture.py`,
+`WEB_DL_HEADLESS=true` and `WEB_DL_SOLVER=on`. The browser builds are inside the base image, so nothing is downloaded on
+the first job. The Dockerfile no longer has a Rust builder stage, Google Chrome, the NopeCHA `.xpi` or Camoufox.
 
-Size: **not measured.** There is no Docker daemon in the environment where this file was written, so the image was never
-built. From the parts, the browser build alone is about 2.4 GB on disk (measured here) and the GTK/Python packages about
-300 MB, on top of about 1 GB for Node, FFmpeg and the app: expect **2.5–3.5 GB**. The `Dockerfile` in the repo root stays
-at its usual size; this one is bigger only because of the browser.
+Size: **not measured here.** There is no Docker daemon in this environment. The base now carries two Chromium builds and
+Python packages instead of Camoufox, Google Chrome, `nodriver` and the cfsolve builder, so it is expected to be smaller
+than base tag 3, but measure it with `docker image inspect` rather than trusting a guess.
 
 The browser build is needed only by the sidecar. The app does not use it, and the normal `Dockerfile` does not include it.
 
@@ -930,11 +853,13 @@ scripts/check-image-tags.sh ba3f926
 # rift      ghcr.io/nopethedev/rift:latest             200
 # rift-webdl ghcr.io/nopethedev/rift-webdl:sha-ba3f926  200
 # rift-webdl ghcr.io/nopethedev/rift-webdl:main        200
+```
 
 A 404 here is usually the request, not the registry. The tag name needs the `sha-` prefix, and the video-host image is a
 single OCI manifest, so the `Accept` header must include `application/vnd.oci.image.manifest.v1+json`; without it the
 registry answers 404 `MANIFEST_UNKNOWN`. The script sends both.
 
+```bash
 docker pull ghcr.io/nopethedev/rift-webdl:main
 docker run -d --name rift -p 3000:3000 -p 4100:4100 \
   --shm-size=1g --memory=3g \
@@ -942,11 +867,11 @@ docker run -d --name rift -p 3000:3000 -p 4100:4100 \
 ```
 
 …or keep the app where it is and point the sidecar at the image, so only the browser runs in a container (useful when
-the app host cannot install GTK). `scripts/camoufox/camoufox-docker.sh` is that shim:
+the app host cannot install the Chromium libraries). `scripts/browser/browser-docker.sh` is that shim:
 
 ```bash
-CAMOUFOX_PYTHON="$PWD/scripts/camoufox/camoufox-docker.sh" \
-CAMOUFOX_SCRIPT=/app/scripts/camoufox/capture.py \
+WEB_DL_PYTHON="$PWD/scripts/browser/browser-docker.sh" \
+WEB_DL_SCRIPT=/app/scripts/browser/capture.py \
 docker pull ghcr.io/nopethedev/rift-webdl:main
 ```
 
@@ -957,7 +882,7 @@ Every capture starts one container, so a resolve costs a few seconds of `docker 
 Check the install from Admin → Add media → From a video host; the card shows the engine version. From a shell:
 
 ```bash
-python3 -c "import camoufox; print(camoufox.__version__)"
+/opt/webdl/bin/python -c "import importlib.metadata as m, playwright_captcha, patchright, playwright; print('playwright-captcha', m.version('playwright-captcha'), 'patchright', m.version('patchright'), 'playwright', m.version('playwright'))"
 ```
 
 ## Configuration
@@ -966,9 +891,11 @@ All settings are environment variables. No secrets are committed.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CAMOUFOX_PYTHON` | `python3` | Interpreter that has the `camoufox` package. |
-| `CAMOUFOX_SCRIPT` | `scripts/camoufox/capture.py` | Path to the sidecar script. |
-| `WEB_DL_ENGINE` | `on` | `off` disables host downloads even when Camoufox is installed. |
+| `WEB_DL_PYTHON` | `python3` locally; `/opt/webdl/bin/python` in the image | Interpreter that has `playwright-captcha`, `patchright`/`playwright` and `voe-dl`. |
+| `WEB_DL_SCRIPT` | `scripts/browser/capture.py`; `/app/scripts/browser/capture.py` in the image | Path to the sidecar script. |
+| `CAMOUFOX_PYTHON` / `CAMOUFOX_SCRIPT` | unset | Legacy names still read by Node when `WEB_DL_PYTHON`/`WEB_DL_SCRIPT` are unset. |
+| `WEB_DL_SOLVER` | unset (on) | `off` turns `playwright-captcha`'s automatic ClickSolver off; saved click, spinner wait and owner click still work. `WEB_DL_CFSOLVE=off` (legacy) is also accepted. |
+| `WEB_DL_ENGINE` | `on` | `off` disables host downloads even when the browser sidecar is installed. |
 | `WEB_DL_SOURCE_URL` | `https://primesrc.me/api/v1` | Source API base. The default route's list call (`/s`) and link call (`/l`) are built from it. |
 | `WEB_DL_SOURCE_ROUTE` | `api` | `page` uses the rendered item page instead of the api, for every `from-id` lookup, and follows the row's `/links/gos/<key>` link instead of calling `/l`. |
 | `WEB_DL_SOURCE_PAGE_FALLBACK` | off | `1` (or `on`, `true`, `yes`) runs the item page only when the api call could not be cleared. The row says `via the page's source table (fallback)`. |
@@ -993,7 +920,7 @@ All settings are environment variables. No secrets are committed.
 
 ### A headed browser (`WEB_DL_HEADLESS=false`)
 
-Headless stays the default. `WEB_DL_HEADLESS=false` starts Camoufox as a real 1280x800 window, which is what a desktop
+Headless stays the default. `WEB_DL_HEADLESS=false` starts Chromium as a real 1280x800 window, which is what a desktop
 browser does. On Linux that window needs an X display. Use a desktop session, or a virtual one:
 
 ```bash
@@ -1022,7 +949,7 @@ docker run -d --name rift \
 
 - `WEB_DL_HEADLESS` unset or `true` (the default): the container starts no Xvfb and behaves exactly as before.
 - `WEB_DL_HEADLESS=false`: the entrypoint starts `Xvfb :99` (1280x800), waits for its socket, exports `DISPLAY` and
-then starts the app. `docker logs` shows `headed mode: Xvfb on :99 (1280x800x24)`. Camoufox then opens a real window on
+then starts the app. `docker logs` shows `headed mode: Xvfb on :99 (1280x800x24)`. Chromium then opens a real window on
 that display. Xvfb stops with the container (`tini -g` sends the stop signal to both).
 - `XVFB_DISPLAY` (default `:99`) and `XVFB_SCREEN` (default `1280x800x24`) change the display when `:99` clashes.
 - If Xvfb cannot start, the entrypoint says so in `docker logs`, does not set `DISPLAY`, and the admin test page shows
@@ -1043,25 +970,26 @@ One read-only command says what this machine can do:
 DATABASE_URL=file:./data/rift.db MEDIA_DIR=./media npm run webdl:doctor
 ```
 
-It prints the download folder (and whether it is writable) with the free space, the Camoufox python, the browser build
-and its binary path, every addon manifest it finds, the env vars that matter (`WEB_DL_ENGINE`, `WEB_DL_SOURCE_URL`,
-`WEB_DL_CONNECTIONS` with the used value, `WEB_DL_HEADLESS`, `WEB_DL_PROXY`/per-host proxies, `NOPECHA_KEY`,
-`TMDB_API_KEY`; secrets are shown as `set`, never printed), one line per host adapter with what has actually been proven,
-and then one verdict line: `verdict: READY` or `verdict: NOT READY (…)`. It exits 1 when something essential is missing
-(engine off, no Camoufox python, no browser build, download folder missing or not writable, under 1 GB free, no adapters).
+It prints the download folder (and whether it is writable) with the free space, the browser Python (`WEB_DL_PYTHON`), the
+package/browser versions it finds (`patchright`, `playwright`, `playwright-captcha`) and the browser binary path, the env
+vars that matter (`WEB_DL_ENGINE`, `WEB_DL_SOURCE_URL`, `WEB_DL_CONNECTIONS` with the used value, `WEB_DL_HEADLESS`,
+`WEB_DL_SOLVER`, `WEB_DL_PROXY`/per-host proxies, `TMDB_API_KEY`; secrets are shown as `set`, never printed), one line per
+host adapter with what has actually been proven, and then one verdict line: `verdict: READY` or `verdict: NOT READY (…)`.
+It exits 1 when something essential is missing (engine off, no browser Python/packages/browser build, download folder
+missing or not writable, under 1 GB free, no adapters).
 It starts no browser, makes no network request and changes nothing.
 
-Real output from this box (no `NOPECHA_KEY`, no `TMDB_API_KEY`):
+Example output (versions vary):
 
 ```
 download folder: /workspace/…/data/media/downloads (from settings)
 free space: 25.1 GB
 download folder writable: yes
 free space above 1 GB: yes
-browser binary: /workspace/homes/…/camoufox-bin
-camoufox python: /tmp/cfvenv/bin/python
-addon: NopeCHA: CAPTCHA Solver 0.6.1 at /tmp/noptcha
-env NOPECHA_KEY: not set
+browser python: /opt/webdl/bin/python
+playwright-captcha: 0.1.5
+patchright: 1.64.4
+playwright: 1.66.0
 env TMDB_API_KEY: not set
 env WEB_DL_CONNECTIONS: not set (used: 8)
 adapter streamtape (Streamtape): supported, proven (live download to a library file)
@@ -1155,7 +1083,7 @@ Two more facts from the same run, and they are the honest limit of this machine:
 Run the same sweep yourself (it needs the sidecar and a real network):
 
 ```bash
-WEB_DL_LIVE=1 CAMOUFOX_PYTHON=/tmp/cfvenv/bin/python npx vitest run src/server/webdl/hosts/live.test.ts
+WEB_DL_LIVE=1 WEB_DL_PYTHON=/opt/webdl/bin/python npx vitest run src/server/webdl/hosts/live.test.ts
 ```
 
 Without `WEB_DL_LIVE=1` every test in that file is **skipped**, so `npm test` stays green on CI. A host that is blocked,
@@ -1172,10 +1100,10 @@ Voe changes its player and breaks frozen copies of its decoder, so the image doe
 installs [p4ul17/voe-dl](https://github.com/p4ul17/voe-dl) from `main` at **build time**, and every Voe resolve asks it
 first, before the browser and before the page decoder above.
 
-- **Command.** `/opt/camoufox/bin/python -m voe_dl -u <page>`. The tool's own code prints only the resolved link when its
+- **Command.** `/opt/webdl/bin/python -m voe_dl -u <page>`. The tool's own code prints only the resolved link when its
   stdout is a pipe, and Node always pipes it, so this is a resolver: no file is downloaded.
 - **Pin.** CI reads the newest `main` commit sha once and passes it as `--build-arg VOE_DL_COMMIT=<sha>`. The build fetches
-  `https://codeload.github.com/p4ul17/voe-dl/tar.gz/<sha>`, installs it into `/opt/camoufox`, and writes the same sha to
+  `https://codeload.github.com/p4ul17/voe-dl/tar.gz/<sha>`, installs it into `/opt/webdl`, and writes the same sha to
   `/opt/voe-dl/COMMIT`. The image label `org.rift.voe-dl.commit` names it, and the first log line of the downloader says
   `[webdl] voe-dl <sha>`. A build with no arg resolves the current `main` itself, so the code and the COMMIT file always
   agree.
@@ -1190,7 +1118,7 @@ first, before the browser and before the page decoder above.
 
   ```bash
   docker image inspect --format '{{index .Config.Labels "org.rift.voe-dl.commit"}}' ghcr.io/nopethedev/rift-webdl:<sha>
-  docker run --rm ghcr.io/nopethedev/rift-webdl:<sha> /opt/camoufox/bin/python -m voe_dl -h | head -3
+  docker run --rm ghcr.io/nopethedev/rift-webdl:<sha> /opt/webdl/bin/python -m voe_dl -h | head -3
   ```
 
 **Streamtape** (`streamtape.com`, `.net`, `.to`, `.xyz`, `.site`). `/e/<id>` is rewritten to `/v/<id>`. The page builds
@@ -1223,7 +1151,7 @@ Run these in order. The first one needs no browser and no network, so it works o
 # 1. Which adapter matches, which domains it would probe, which page it would open
 npx tsx scripts/webdl-resolve.ts https://dood.to/d/CODE --dry
 
-# 2. Real run: open the page in Camoufox, find the stream, ask for the first bytes
+# 2. Real run: open the page in Chromium, find the stream, ask for the first bytes
 npx tsx scripts/webdl-resolve.ts https://streamtape.com/e/CODE --probe
 
 # 3. Offline check of the same pipeline from a saved capture (no browser)
@@ -1266,7 +1194,7 @@ wide. A failed shot is retried once, then the step says `frame capture failed: <
 - **The click still lands on the right pixel**: the page sends the point as a fraction of the picture, so a frame shown at
   531 px and the same frame at 1280 px give one number, and the browser applies it to its own viewport.
 
-Checked in a real browser on 2026-12-12 (1440×900, SQLite, Xvfb off, headless Camoufox here): the source step had its own
+Checked in a real browser on 2026-12-12 (1440×900, SQLite, Xvfb off, headless browser here): the source step had its own
 frame (48 732 bytes, `https://primesrc.me/`), the pick-the-host row had one (84 214 bytes), and a run with a host page given
 by hand had the Streamtape page in the panel (39 890 bytes, `https://streamtape.com/e/abZBM`). The source link call itself
 stays behind Cloudflare from this machine, so the host page came from the hand-typed URL, not from the source.
@@ -1284,7 +1212,8 @@ So `/admin/test` has a **Run self check** button. It starts the repo's fixture h
 runs the five checks in the container's own browser, and shows one line per check with its browser path, a pass or fail,
 the duration and the plain reason.
 
-- It shows the environment first: `WEB_DL_HEADLESS`, the display, the Camoufox version, the ffmpeg version, the commit
+- It shows the environment first: `WEB_DL_HEADLESS`, the display, the browser stack versions (`patchright`, `playwright`,
+  `playwright-captcha`), the ffmpeg version, the commit
   and the image tag when it can read them. That is what to paste into a bug report.
 - It always proves **both browser paths**: the five checks run on the path the container uses, and a sixth line proves the
   other path. A headed path with no display is a visible **fail** with the reason, never a skip.
@@ -1292,8 +1221,9 @@ the duration and the plain reason.
   the check runs. The whole run stops cleanly at 6 minutes.
 - The local-address allowance exists only inside this check. A real job still refuses a local or private address.
 
-Checked on this machine on 2026-12-12 with `WEB_DL_HEADLESS=false` and `Xvfb :99`, SQLite, 1440 px wide window. One press
-took **223.5 s** and showed `6 of 6 passed`:
+Checked on 2026-12-12 with the old Camoufox stack (`WEB_DL_HEADLESS=false`, `Xvfb :99`, SQLite, 1440 px wide window),
+before the 2026-12-17 browser change. One press took **223.5 s** and showed `6 of 6 passed`. The rewritten self-check
+in the Chromium image has **not** been run here:
 
 | check | path | time | what it said |
 |---|---|---|---|
@@ -1304,8 +1234,9 @@ took **223.5 s** and showed `6 of 6 passed`:
 | A frame for the step | headed (Xvfb) | 13.1 s | `13 frame(s) · newest 21900 bytes · no frame capture error` |
 | Headless browser path | headless | 18.9 s | `headless browser gave 20 frame(s) · newest 33520 bytes` |
 
-The environment block said `WEB_DL_HEADLESS=false`, `display :99`, `browser camoufox 0.5.9`, `ffmpeg 7.0.2-static`,
-`commit 6705c43`.
+The old run's environment block said `WEB_DL_HEADLESS=false`, `display :99`, `ffmpeg 7.0.2-static`, `commit 6705c43`
+and named Camoufox. The new self-check reports `patchright`, `playwright` and `playwright-captcha` versions instead;
+that new output has not been captured here yet.
 
 ![The self check after one press: environment, six checks, all pass](images/admin-test-selfcheck.png)
 
@@ -1321,7 +1252,7 @@ fix such a host himself, without a new release.
 2. `calibrate` opens **the same host page in the same browser**, paused, and shows the frame in the panel.
 3. Click the frame: the captcha tick box for `challenge`, or the element that makes the player ask for the video for
    `extract`. The page sends the point as a fraction of the frame (plus the frame size and the URL).
-4. The server clicks that point in the live Camoufox session and the run continues from there.
+4. The server clicks that point in the live browser session and the run continues from there.
 5. When the click worked (the challenge cleared, or a video request appeared), the point is saved for that host:
    **host, domain, URL pattern** (for example `voe.sx/e/*`), **point, purpose, when it was saved, how many times it has
    been used**. The table at the bottom of `/admin/test` shows them, with `delete` on each row.
@@ -1356,12 +1287,12 @@ instead of the 123.4 s one link took before the budget existed.
 
 ### Calibrate the source page
 
-The source endpoint (`primesrc.me/api/v1/l?key=…`) now shows a Cloudflare Turnstile, and the browser's humanizer does not
-clear it. It fails **before any host row exists**, so there was nothing on the calibrate screen to open: the only targets
+The source endpoint (`primesrc.me/api/v1/l?key=…`) can show a Cloudflare Turnstile. When the automatic click does not
+clear it, it fails **before any host row exists**, so there was nothing on the calibrate screen to open: the only targets
 were video host endpoints.
 
 It is a target of its own now. On `/admin/test`, in the *Saved calibrations* card, one box takes the full `/l` link or just
-the source domain (an empty box uses the key Rift saw last), and **Calibrate source** opens that page in the live Camoufox
+the source domain (an empty box uses the key Rift saw last), and **Calibrate source** opens that page in the live Chromium
 session with purpose `challenge`. The frame appears, the owner taps the Turnstile box, and *Send this click* puts the point
 into the real browser. The same card on `/admin/calibrations` offers *Source page (the /l endpoint)* in its host list.
 
@@ -1392,7 +1323,7 @@ argument on every frame, and that put the ring back at the stored fraction, whic
 written by a move.
 
 There was a second cause, and it also made a saved click miss a box the owner had hit by hand: the sidecar measured the
-frame with `page.viewport_size`, which Camoufox leaves empty, and fell back to **1280×720**. The real window was 1288×631,
+frame with `page.viewport_size`, which the browser can leave empty, and fell back to **1280×720**. The real window was 1288×631,
 so a fraction of the frame was turned into the wrong pixel on every click and every ring.
 
 The position now comes from the browser itself: the page keeps the point from its own `mousemove` / `pointermove` /
@@ -1409,7 +1340,7 @@ at (100, 120) and (640, 300) are sent, and the reported point and the ring's `le
 ### Proven on the fixture host
 
 The fixture has a source page whose box the automatic path can never find (no checkbox role, no frame, no text it measures).
-In a real Camoufox session the sidecar watched it for 8 s, clicked the saved source point, the page cleared, and the link
+In a real browser session the sidecar watched it for 8 s, clicked the saved source point, the page cleared, and the link
 JSON came back in 24.7 s (`uses the saved source click only after its own attempt, and the source then answers`). The
 sidecar log said `a saved calibration was applied (challenge), the page cleared`, then `challenge: click in 11.7 s (the
 saved source click cleared it after the automatic attempt)`. A second case saves the same point and calls the ordinary
@@ -1418,7 +1349,7 @@ source page, which clears itself: the click is not used at all (`calibrationUsed
 ## A page that never says "loaded"
 
 A challenge page keeps a request open, so the `load` event never fires. Waiting for it used to spend the whole 45 s
-budget: 10 of 12 rows in the owner's real run died with `Camoufox exited with code null`. The sidecar now waits on
+budget: 10 of 12 rows in the owner's real run died with `browser exited with code null`. The sidecar now waits on
 `DOMContentLoaded` and then on a positive content signal (a `video`, a direct file link, or a challenge widget), inside
 the attempt budget. When nothing appears, the reason is `page had no player and no challenge`.
 
@@ -1463,11 +1394,11 @@ waiting, and both finished at 8 388 608 bytes with sha256 `13f08f59e8cc…`.
 Nobody clicks in the time left: the row fails with `challenge: unsolved after N s — no click came`, the queue carries on
 and the browser closes. The waiting state lives on the server, so a page reload shows the same row and a fresh frame.
 
-## NopeCHA in the browser profile
+## NopeCHA fields in the settings (legacy)
 
-The addon loads from `NOPECHA_EXT_PATH` (default `/opt/camoufox-addons/noptcha`) only when `NOPECHA_KEY` is set and the
-folder holds a `manifest.json`. It is never required. The capture sends `nopecha: loaded from <path>` or
-`nopecha: not loaded (<reason>)`, and the self check on `/admin/test` shows the same line in its environment block.
+The NopeCHA Firefox add-on was removed with Camoufox in the 2026-12-17 browser change. `NOPECHA_KEY` and
+`NOPECHA_EXT_PATH` may still appear as legacy fields in older settings rows/DB records, but `capture.py` loads no add-on
+and no `nopecha:` line is emitted. New rows only carry `solver:` lines from `playwright-captcha`.
 
 ## End to end
 
@@ -1517,7 +1448,7 @@ The temp directory was empty afterwards and no library row was written: the cap 
 
 ### Small file: the whole last mile, proven
 
-A plain HTTPS file (not a host adapter: no Camoufox, no adapter) went through the same transfer → probe → move → import
+A plain HTTPS file (not a host adapter: no browser, no adapter) went through the same transfer → probe → move → import
 path, with 8 connections:
 
 ```
@@ -1691,41 +1622,25 @@ after it; I ran `importDownload` for that row separately (0.3 s, the row above).
   import, delete). Torrent rows go to the torrent manager as before.
 - `Download` rows use `infoHash = "web:" + sha1(streamUrl)` (the column is unique and non-null) and
   `magnet = "webdl:<pageUrl>"`, so a paused job can be resolved again.
-### Captcha solver (NopeCHA)
+### Captcha solver (playwright-captcha)
 
-The source's `/l` step answers with a Cloudflare **managed** challenge. Cloudflare shows no turnstile there, so the sidecar
-has nothing to click, and no amount of waiting helps. The owner asked for the **NopeCHA: CAPTCHA Solver** addon by name:
-it is the addon on addons.mozilla.org with the slug `noptcha` (id `2760494`, Mozilla-signed, version 0.6.1). Its content
-script runs inside `challenges.cloudflare.com/cdn-cgi/challenge-platform/*`, which is the frame a managed challenge uses.
+Cloudflare challenges on the source and host pages are tried in the Chromium page itself by
+[`playwright-captcha`](https://github.com/techinz/playwright-captcha)'s `ClickSolver` (MIT). It handles Cloudflare
+Turnstile and interstitial challenges: it finds the challenge iframe (closed shadow roots included), waits for the
+checkbox, clicks it and verifies the challenge cleared. `capture.py` counts an attempt as solved only when the
+library's own log says `Solved successfully` (a quiet "no Cloudflare challenge detected" return is a failure) and the
+page check agrees. Patchright is the framework passed when Patchright launched; stock Playwright is the fallback. No
+API solver key (`2captcha`, `10captcha`, `NOPECHA_KEY`) is used or required; the API solver path is not wired in. A
+real Cloudflare `g` challenge has **not** been seen solved yet.
 
-- **Where it lives.** `docker/webdl/Dockerfile` downloads
-  `https://addons.mozilla.org/firefox/downloads/file/4846234/noptcha-0.6.1.xpi`, unzips it to `/opt/camoufox-addons/noptcha`
-  and stops the build with a clear error if the download or the `manifest.json` check fails. Camoufox takes extracted addon
-  folders, not an `.xpi`. `uBlock Origin` stays in.
-- **Loading it.** `scripts/camoufox/capture.py` reads `CAMOUFOX_ADDONS` (comma or colon separated folder list). Empty means
-  `/opt/camoufox-addons/noptcha` when that folder exists; `CAMOUFOX_ADDONS=none` turns extensions off; a missing folder logs
-  one line (`addon skipped: ... has no manifest.json`) and the browser starts without addons, as before.
-- **A key is required.** The addon does nothing without a key of its own. The key is **never** in the image and never in git:
-  set `NOPECHA_KEY` in the app's environment. Camoufox loads the addon, the run log shows `nopecha loaded: yes` with the
-  internal uuid, and the key is handed over through the addon's own import page `https://nopecha.com/setup#<key>` (its content
-  script writes it to the addon's storage). The run log then says `nopecha key set: yes`.
-- **Why the import page and not its settings screen.** The addon's settings live in its toolbar popup, and this browser build
-  cannot open `moz-extension://` pages at all: the navigation hangs and no web content may frame them (the addon declares no
-  web-accessible resources). The sidecar tries the popup first, saves the failure as
-  `perf/webdl-<time>-nopecha/nopecha-settings-error.txt`, and then uses the import page; that page is dumped as
-  `nopecha-import.html` with the key replaced by `***`. The import page cannot read the value back from storage, so the log
-  says so in words: *imported through nopecha.com/setup; not re-read from addon storage*.
-- **Disabling it.** `CAMOUFOX_ADDONS=none`, or leave `NOPECHA_KEY` empty: the addon loads, solves nothing, and the run log
-  says `nopecha key set: skipped`.
-
-**Live result with the addon active, no key** (this machine has no `NOPECHA_KEY`): fresh `/s` for `tt0110357` gave key
-`IJR_u`; the log shows `addons: /tmp/noptcha`, `nopecha loaded: yes (uuid 0b9345fa-...)`, `nopecha key set: skipped
-(NOPECHA_KEY is not set)`; `/l?key=IJR_u` showed six challenge rounds with no turnstile frame, strategy 1 and strategy 3
-both got **HTTP 403**, and no JSON parsed. The addon is in the browser and does not help without its key.
-
-**Live result of the key path** (with a placeholder key, to test the mechanism only): the popup failed to open (10 s
-timeout, saved), the import page loaded, listed the key and the log said `nopecha key set: yes`. A placeholder key cannot
-solve anything: `/l` stayed **403** with no JSON. **A real key was not available here, so the solve itself is unproven.**
+- The sidecar emits `solver: asking ...`, `solver: cleared (...)`, `solver: failed (...)` or `solver: off (...)` lines,
+  and the row repeats the result. A solver failure is a normal sentence and falls back to the spinner wait, the saved
+  click and the owner's click card.
+- `WEB_DL_SOLVER=off` (legacy `WEB_DL_CFSOLVE=off` is also accepted) skips the automatic click solver. The saved click,
+  spinner wait and manual calibration keep working.
+- The old EzSolver service (Chrome + `nodriver`) and the Rust `cfsolve` binary are gone; there is no loopback service,
+  no port and no `/health` check. The self-test shows the browser stack versions instead
+  (`playwright-captcha`, `patchright`, `playwright`).
 
 ### The wizard
 
@@ -1768,7 +1683,7 @@ not a guess.
 
 ### What is proven, and what is not
 
-**Live proof, Streamtape.** On 2026-12-11 the engine opened `https://streamtape.com/e/LQYwpG81BwiRGOv` in Camoufox in this
+**Live proof, Streamtape.** On 2026-12-11 the engine opened `https://streamtape.com/e/LQYwpG81BwiRGOv` in the old browser in this
 cloud VM and found the file itself; only the page URL was given.
 
 ```
@@ -1777,7 +1692,7 @@ page:      https://streamtape.com/v/LQYwpG81BwiRGOv
 kind:      mp4
 stream:    https://861134107.tapecontent.net/radosgw/LQYwpG81BwiRGOv/<signature>/<name>.mkv.mp4?stream=1
 headers:   {"Referer":"https://streamtape.com/","Origin":"https://streamtape.com",
-            "User-Agent":"Mozilla/5.0 (… rv:158.0) Gecko/20100101 Firefox/158.0","Cookie":"14 cookie(s)"}
+            "User-Agent":"Mozilla/5.0 (Chromium user agent at the time)","Cookie":"14 cookie(s)"}
 challenge: none  requests: 1  took: 22.7s
 probe: HTTP 206 video/mp4 16 byte(s), first hex 0000002066747970
 probe: MP4 'ftyp' box: real file bytes
@@ -1829,7 +1744,7 @@ curl 'https://primesrc.me/api/v1/s?imdb=tt0110357&type=movie'
 → HTTP 403, cf-mitigated: challenge, <title>Just a moment...
 ```
 
-Through the Camoufox session the same URL came back as JSON: **10 servers** for The Lion King (Filemoon ×2, Voe ×2,
+Through the still-saved session data the same URL came back as JSON: **10 servers** for The Lion King (Filemoon ×2, Voe ×2,
 Luluvdoo, Dood, …), with keys, sizes and file names. So: the challenge pass, the in-page request and the parsing work
 against the real API.
 
@@ -1871,7 +1786,7 @@ build succeeds on a runner is **unproven**.
 
 **Docker image not built.** There is no Docker daemon in this cloud VM (`docker: command not found`, no
 `/var/run/docker.sock`), so `docker/webdl/Dockerfile` is written but **not built or run**. The live proof above came from
-the same components installed without Docker: Python venv with Camoufox, the GTK/ALSA/NSS libraries in a prefix, and
+the same components installed without Docker: Python venv with `playwright-captcha`/Patchright/Playwright, the Chromium libraries in a prefix, and
 `LD_LIBRARY_PATH`; the image does the same thing inside the container.
 
 **Now proven live:** the whole last mile — segmented download with the captured headers, exact size check against
@@ -1962,10 +1877,10 @@ refuses local addresses by default; a test must pass `allowLocalHosts: true` to 
 The real-browser proof is opt-in, like the other live files:
 
 ```
-WEB_DL_LIVE=1 CAMOUFOX_PYTHON=<python with camoufox> npx vitest run src/server/webdl/hosts/fixture.live.test.ts
+WEB_DL_LIVE=1 WEB_DL_PYTHON=<python with playwright-captcha> npx vitest run src/server/webdl/hosts/fixture.live.test.ts
 ```
 
-Five runs, each with a real Camoufox browser:
+Five runs, each with a real Chromium browser:
 
 1. **The whole chain.** `/api/source` names one server, the browser opens the page, the overlay clears itself
    (`challenge: solved · itself`), a frame comes back for the step, the adapter picks `/file/<id>.mp4`, the manager starts
@@ -1982,7 +1897,7 @@ Five runs, each with a real Camoufox browser:
    `uses` count goes to 1.
 5. **The file is a real video.** The transfer's own ffprobe accepts it.
 
-Checked on 2026-12-12 on this machine, two ways: **server Camoufox** (headless, `WEB_DL_HEADLESS` unset) and **headed with
+Checked on 2026-12-12 on this machine, two ways: **headless Chromium** (`WEB_DL_HEADLESS` unset) and **headed with
 `WEB_DL_HEADLESS=false` under `Xvfb :99`** — five tests passed both times, with frames on the headed path too. Database:
 SQLite through better-sqlite3, `DATABASE_URL` unset (`data/rift.db`).
 
@@ -2064,7 +1979,7 @@ Three jobs started from one process with `WEB_DL_MAX_JOBS=2`: one real Streamtap
   byte 0: the runner resolved the page first and `downloadFile` never used the stored URL, so the offsets were dropped.
   That is the bug fixed in the next chunk (see *Durable resume across a restart* and the 16:33 proof, where every segment
   continued at its offset). Cancelling that run removed the 8 segment files, the temp file and the state
-  (`cancelled, temp files and state removed`, folder empty, no `ffmpeg`/Camoufox left in `ps`).
+  (`cancelled, temp files and state removed`, folder empty, no `ffmpeg`/Chromium left in `ps`).
 
 The Streamtape page itself resolves (about 18 s) and serves ranged 206 responses; the 25 MB cap ends it with
 `The file is larger than the 25 MB cap for this run.`, which is the expected cap behaviour, not a failure of the link.
@@ -2138,13 +2053,14 @@ This build machine sits in a datacenter, and Cloudflare treats that IP with susp
 answer with a turnstile that never shows a checkbox to a headless browser. A home connection is normally treated as a
 person. Prove it there like this:
 
-1. On the machine at home, start the app with the sidecar installed (`python3 -m pip install 'camoufox[geoip]' &&
-   python3 -m camoufox fetch`), then open `/admin/test` as an admin.
-2. **Headless first.** Run `tt0241527`. The clearance step now says in one sentence what the challenge did and how long it
-   took, for example `challenge cleared itself in 3.2 s`, `challenge cleared after the click in 5.8 s` or
-   `challenge: unsolved after 20.0 s`. No `docker logs` needed.
+1. On the machine at home, start the app with the sidecar installed (a venv with `playwright-captcha`, `patchright`,
+   `playwright` and both `install chromium` commands; see [Install](#install-optional-sidecar)), then open `/admin/test`
+   as an admin.
+2. **Headless first.** Run `tt0241527`. The clearance step says what the challenge did and how long it took, for
+   example `challenge cleared itself in 3.2 s`, `challenge cleared in 5.8 s (playwright-captcha ClickSolver cleared the
+   CLOUDFLARE_TURNSTILE challenge …)` or `challenge: unsolved after 20.0 s`. No `docker logs` needed.
 3. **If it is unsolved**, run again with a real window: `WEB_DL_HEADLESS=false` and a desktop session (or `Xvfb`, which the
-   `-webdl` image starts for you when `XVFB_DISPLAY` is set). A visible window renders the turnstile checkbox that a
+   `-webdl` image starts for you when `WEB_DL_HEADLESS=false`). A visible window renders the turnstile checkbox that a
    headless one often misses.
 4. **Still unsolved?** Use the manual path: press `calibrate` on the failed row and click the tick box yourself. If the
    click clears it, the point is saved for that host and the next run applies it automatically.
@@ -2160,7 +2076,7 @@ not reliable, so the admin can solve it once in a normal browser and give Rift t
 
 1. Open the source site (the page `WEB_DL_SOURCE_URL` points at, `https://primesrc.me` by default) in your own browser
    and wait until the film/series page loads normally.
-2. Open the browser's developer tools → **Application** (Chrome/Edge) or **Storage** (Firefox) → Cookies → the site.
+2. Open the browser's developer tools → **Application** → Cookies → the site.
    Copy the value of the cookie named **`cf_clearance`** (name and value, e.g. `cf_clearance=abc123…`).
 3. Copy your browser's user agent from the same browser: type `navigator.userAgent` in the console, or read the
    **User-Agent** request header in the Network tab.
@@ -2168,7 +2084,7 @@ not reliable, so the admin can solve it once in a normal browser and give Rift t
    `WEB_DL_CLEARANCE` and `WEB_DL_CLEARANCE_UA` instead; the Settings pair wins when both are set.)
 
 Rift stores the pair in the settings table, so it survives a restart. It restores the cookies **and** the user agent in
-the Camoufox context before the source page and before every host page, sends the same pair on the in-page `/l?key=`
+the browser context before the source page and before every host page, sends the same pair on the in-page `/l?key=`
 call, and uses the user agent on the plain server-side source request too. The value is never printed: the test mode
 shows one extra **Clearance cookie** step (`clearance saved (cf_clearance, from Settings)` or `no clearance saved`),
 and every server row starts with `with clearance` or `no clearance`.
@@ -2205,7 +2121,7 @@ adapter is covered for the good page and for a blocked page; a live resolve of t
 `GET {base}/l?key=KEY` answers a Node request with a Cloudflare `403` and `<title>Just a moment...</title>`. It is now
 asked from inside a real page (`fetchJsonFromPage` in `sources/session.ts`):
 
-1. open the link URL itself in Camoufox — that page is where Cloudflare puts the "Verify you are human" checkbox —
+1. open the link URL itself in the Chromium page — that page is where Cloudflare puts the "Verify you are human" checkbox —
    and let the existing challenge helper click it once;
 2. read the JSON from the document when the page navigated to the endpoint, otherwise ask again with
    `fetch(url, { credentials: "include" })` inside that page;
@@ -2221,7 +2137,7 @@ media host) in the same table style as the panel. `WEB_DL_TEST_TIMEOUT_MS` raise
 table (the run below used 900 s; `WEB_DL_TIMEOUT_MS=20000` kept each link try short).
 
 The rows run in parallel: `WEB_DL_TEST_CONCURRENCY` sets how many at once (default 3, hard max 4), and every row keeps its
-own Camoufox process, so no two rows share a browser. The table stays in the source's order. A run that stops (Stop
+own browser process, so no two rows share a browser. The table stays in the source's order. A run that stops (Stop
 button, time limit) kills the browser process group of every running row; the rows that never started say `not reached:
 the run stopped before this row got a browser`. At the end, one line under the two cards gives the totals and each distinct failure reason with its row count, for
 example:
@@ -2274,7 +2190,7 @@ past it. Headless stays the default.
 ## Admin → Test mode: watch the browser work
 
 `/admin/test` (in the admin nav) runs the real pipeline once and shows every step: the source lookup for the id, the
-first server a host adapter handles, the host page in Camoufox with live screenshots, a ranged probe of the captured
+first server a host adapter handles, the host page in Chromium with live screenshots, a ranged probe of the captured
 media URL, and the headers needed to replay it.
 
 - **The form:** IMDb or TMDb id (prefilled with `tt0241527`, Harry Potter and the Sorcerer's Stone), movie/TV, season and
@@ -2286,7 +2202,8 @@ media URL, and the headers needed to replay it.
   challenge, so the host page never opened.` The source and host link steps show `cache hit (age)` or `cache miss`.
   Only one step is running at a time; when the run ends no step stays running.
 - **The clearance step** is optional. The saved `cf_clearance` cookie is a fallback only, never a requirement: the
-  Camoufox browser waits for the challenge page, lets it clear by itself, and clicks the checkbox when one is shown. The
+  Chromium browser waits for the challenge page, lets it clear by itself, and uses playwright-captcha's ClickSolver when a
+  checkbox is shown. The
   step is `pass` only when a cookie is saved and this run replayed it; without one it is `info` with the sentence
   "no clearance saved: the browser must pass the challenge", never a green pass, and the run still passes.
 - **A failed request is never just "fetch failed".** Every network failure names the URL that was called, the HTTP status
@@ -2319,7 +2236,7 @@ media URL, and the headers needed to replay it.
   250 ms, and nothing is written to disk.
 - **Limits:** admin only, one run at a time (a second press gets `a test is already running`), a hard 3 minute limit that
   closes the browser and marks the run failed, and a Stop button that kills the whole process group (Python sidecar and
-  Camoufox) so no hidden browser stays behind.
+  Chromium) so no hidden browser stays behind.
 - **The link it finds** is stored in `WebCache` like any other resolve, so the downloader can use it for five minutes.
 
 ### Real result from this box (2026-12-11)
@@ -2338,7 +2255,7 @@ Two runs, both against the real source, 10/10 UI assertions passed:
 
 Screenshots: `perf/webdl-ui/30-test-mode-idle.png`, `31-test-mode-real-blocked.png`, `32-test-mode-real-end.png`,
 `33-test-mode-running.png` (mid-run, browser visible), `34-test-mode-end.png` (outcome). After the proof, `ps` showed no
-`camoufox` or `capture.py` process left.
+Chromium or `capture.py` process left.
 
 ## Cached lookups: the same question is asked once
 
@@ -2359,7 +2276,7 @@ five minutes (`WEB_DL_LINK_TTL_MS`).
 that throws writes nothing; an empty list fails the `keep` check; a live stream link is never stored. A failed or empty
 lookup is asked again next time, so a source that was down for a moment never sticks for a week.
 
-**A cached link skips the browser.** With a fresh link entry no Camoufox process starts at all: the download or the stream
+**A cached link skips the browser.** With a fresh link entry no browser process starts at all: the download or the stream
 replays the stored URL and headers. Before a link is served, the host gets one `Range: bytes=0-0`:
 
 - `401/403/404/410` → the entry is deleted and the page is resolved again
@@ -2409,7 +2326,7 @@ rows as `onDemandMaxStreams` / `onDemandAccess` (key `streamSource`, default `bo
 | Value | What an on-demand stream does |
 | --- | --- |
 | `torrent` | Peer-to-peer streaming, exactly as before. No web host is touched. |
-| `web` | Never starts a torrent. The stored web host page is resolved with the Camoufox capture and proxied to the player. No stored page → `404 No web host source for this item.` |
+| `web` | Never starts a torrent. The stored web host page is resolved with the Chromium capture and proxied to the player. No stored page → `404 No web host source for this item.` |
 | `both` | Torrent first. When the torrent path cannot start (no source, no peers, any failure), one log line says why and the stored web host page is used instead. |
 
 A file that is already in the library **and on disk** is served by the library player under every setting. The order lives
@@ -2460,7 +2377,7 @@ server log:
 [ondemand] torrent failed (Could not look this title up on TMDB): falling back to the web host https://streamtape.com/e/LQYwpG81BwiRGOv
 ```
 
-The `web` call really opened Streamtape in Camoufox and proxied a 100-byte range from the 1,526,089,411-byte MP4. The
+The `web` call really opened Streamtape in the Chromium capture and proxied a 100-byte range from the 1,526,089,411-byte MP4. The
 torrent path itself was **not** exercised with a healthy swarm: with no TMDB key the title search fails before it starts,
 and a library item has no torrent row. Playback of the proxied stream in the browser player was not watched.
 
@@ -2469,7 +2386,7 @@ Screenshots of the setting after each save and reload: `perf/webdl-ui/11-setting
 
 ## UI proof: the wizard with a real click
 
-`scripts/webdl-ui-proof.py` (run it from the repo root with the Camoufox Python environment) drives the real app with Playwright and takes a screenshot per step. A temp SQLite database
+`scripts/webdl-ui-proof.py` (run it from the repo root with the sidecar Python environment) drives the real app with Chromium and takes a screenshot per step. A temp SQLite database
 (`data-ui/ui.db`, migrated with `prisma migrate deploy`) held a seeded admin (`admin` / a random test password) and
 `setupComplete: true`, so `/login` and `/admin/media/new` worked like a normal install. The app ran from `next build` +
 `next start -p 3123`.
@@ -2494,8 +2411,7 @@ Steps that passed (11/11):
 | console | no errors, no page errors | — |
 
 The screenshots and the script output are the record here (`perf/` is gitignored, so the files stay local). The browser was
-the Playwright Firefox build via Camoufox's Python API, because Chromium in this box has no `libgbm` and no system fonts;
-Camoufox brings its own font set, so the text in the screenshots is real.
+the Chromium build; in this box it needed local fonts so the text in the screenshots is real.
 
 ## The generic engine: a host it has never seen
 

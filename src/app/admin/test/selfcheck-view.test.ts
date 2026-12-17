@@ -17,10 +17,10 @@ const view = (patch: Partial<SelfCheckView> = {}): SelfCheckView => ({
   env: {
     headless: "false",
     display: ":99",
-    browser: "camoufox 0.4.11",
+    browser: "playwright-captcha 0.1.5 · patchright 1.64.4 · playwright 1.66.0",
     ffmpeg: "ffmpeg version 7.0.2-static",
-    nopecha: "not loaded · NOPECHA_KEY is not set",
-    solver: "solver: healthy (0 solving, 0 queued) at http://127.0.0.1:8191",
+    nopecha: "not loaded · not used (Chromium loads no browser addon; playwright-captcha handles challenges)",
+    solver: "solver: playwright-captcha 0.1.5 · patchright 1.64.4 · playwright 1.66.0",
     commit: "ed00038",
     image: "ghcr.io/nopethedev/rift-webdl:sha-ed00038",
     node: "v22.14.0",
@@ -40,7 +40,7 @@ const html = (v: SelfCheckView | null) => renderToStaticMarkup(createElement(Sel
 describe("the self check block", () => {
   it("shows the environment the container reported", () => {
     const out = html(view());
-    for (const text of ["Environment", "WEB_DL_HEADLESS", "false", "display", ":99", "camoufox 0.4.11", "ffmpeg version 7.0.2-static", "not loaded · NOPECHA_KEY is not set", "ed00038", "sha-ed00038", "v22.14.0"]) {
+    for (const text of ["Environment", "WEB_DL_HEADLESS", "false", "display", ":99", "playwright-captcha 0.1.5 · patchright 1.64.4 · playwright 1.66.0", "ffmpeg version 7.0.2-static", "not loaded · not used (Chromium loads no browser addon; playwright-captcha handles challenges)", "ed00038", "sha-ed00038", "v22.14.0"]) {
       expect(out).toContain(text);
     }
     expect(envRows(view().env).map((r) => r.label)).toEqual(["WEB_DL_HEADLESS", "display", "browser", "ffmpeg", "nopecha", "solver", "commit", "image", "node"]);

@@ -5,8 +5,9 @@
  *
  *   npm run webdl:doctor
  *
- * Prints the download folder and free space, the Camoufox python and browser, the addons on disk, the environment
- * variables that matter, one line per host adapter, and a verdict line. Exits 1 when something essential is missing.
+ * Prints the download folder and free space, the browser Python with playwright-captcha/patchright/playwright, the
+ * environment variables that matter, one line per host adapter, and a verdict line. Exits 1 when something essential is
+ * missing.
  */
 import { access, readFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
@@ -31,20 +32,15 @@ const add = (ok: boolean, text: string, why?: string) => {
 };
 
 const PY_PROBE = `
-import json, sys
-out = {"package": None, "browser": None, "error": None}
-try:
-    import camoufox
-    from camoufox import __version__ as _v
-    out["package"] = getattr(_v, "__version__", None) or str(_v)
-except Exception as e:
-    out["error"] = "package: " + str(e)
-try:
-    from camoufox import pkgman
-    out["browser"] = pkgman.installed_verstr()
-    out["path"] = str(pkgman.launch_path())
-except Exception as e:
-    out["error"] = (out["error"] or "") + " browser: " + str(e)
+import json
+out = {"packages": {}, "error": None}
+for name in ("playwright-captcha", "patchright", "playwright"):
+    try:
+        mod = __import__(name.replace("-", "_"))
+        import importlib.metadata as m
+        out["packages"][name] = m.version(name)
+    except Exception as e:
+        out["error"] = (out["error"] or "") + f" {name}: {e}"
 print(json.dumps(out))
 `;
 
@@ -92,40 +88,31 @@ async function main(): Promise<void> {
   add(!small, `box for one ${headless ? "headless" : "headed"} browser: ${small ?? "big enough"}`, small ?? undefined);
   console.log(`browsers at once: ${browserConcurrencyFrom()} (WEB_DL_BROWSER_CONCURRENCY)`);
 
-  // Camoufox: the python package and the browser build it fetched.
-  const python = process.env.CAMOUFOX_PYTHON || "python3";
+  // The browser stack: the python venv with playwright-captcha, Patchright and (fallback) Playwright.
+  const python = process.env.WEB_DL_PYTHON || process.env.CAMOUFOX_PYTHON || "python3";
   const probe = spawnSync(python, ["-c", PY_PROBE], { encoding: "utf8", timeout: 60_000 });
-  let pkg: string | null = null;
-  let browser: string | null = null;
+  let packages: Record<string, string> = {};
   let pyError = probe.error ? String(probe.error.message) : probe.status === 0 ? null : (probe.stderr || "python exited non-zero").trim().split("\n").pop() ?? null;
   if (probe.status === 0) {
     try {
-      const data = JSON.parse(probe.stdout.trim().split("\n").pop() ?? "{}") as { package?: string; browser?: string; error?: string; path?: string };
-      pkg = data.package ?? null;
-      browser = data.browser ?? null;
+      const data = JSON.parse(probe.stdout.trim().split("\n").pop() ?? "{}") as { packages?: Record<string, string>; error?: string };
+      packages = data.packages ?? {};
       pyError = data.error ?? null;
-      if (data.path) console.log(`browser binary: ${data.path}`);
     } catch {
       pyError = "the probe printed no JSON";
     }
   }
-  console.log(`camoufox python: ${python}`);
-  add(!!pkg, `camoufox package: ${pkg ?? "not found"}`, "the Camoufox python package is not importable");
-  add(!!browser, `camoufox browser: ${browser ?? "not installed"}`, "the Camoufox browser build is not installed (python -m camoufox fetch)");
-  if (pyError) console.log(`camoufox note: ${pyError}`);
-
-  // Addons on disk: the same list capture.py builds.
-  const raw = (process.env.CAMOUFOX_ADDONS || "").trim();
-  const wanted = raw.toLowerCase() === "none" || raw.toLowerCase() === "off" ? [] : raw ? raw.split(/[:,]/).map((p) => p.trim()) : ["/opt/camoufox-addons/noptcha"];
-  if (!wanted.length) console.log("addons: disabled with CAMOUFOX_ADDONS=none");
-  for (const dir of wanted.filter(Boolean)) {
-    try {
-      const manifest = JSON.parse(await readFile(path.join(dir, "manifest.json"), "utf8")) as { name?: string; version?: string };
-      console.log(`addon: ${manifest.name ?? path.basename(dir)} ${manifest.version ?? "?"} at ${dir}`);
-    } catch {
-      console.log(`addon: none at ${dir} (no manifest.json: the browser starts without addons)`);
-    }
-  }
+  console.log(`browser python: ${python}`);
+  const solverPkg = packages["playwright-captcha"] ?? null;
+  const patchrightPkg = packages["patchright"] ?? null;
+  const playwrightPkg = packages["playwright"] ?? null;
+  add(!!solverPkg, `playwright-captcha: ${solverPkg ?? "not found"}`, "the playwright-captcha package is not importable");
+  add(
+    !!(patchrightPkg || playwrightPkg),
+    `chromium driver: ${[patchrightPkg ? `patchright ${patchrightPkg}` : null, playwrightPkg ? `playwright ${playwrightPkg}` : null].filter(Boolean).join(" · ") || "not found"}`,
+    "neither patchright nor playwright is importable",
+  );
+  if (pyError) console.log(`browser note: ${pyError.trim()}`);
 
   // Environment.
   const show = (name: string, value: string | undefined, secret = false) => {
@@ -142,10 +129,10 @@ async function main(): Promise<void> {
   console.log(`env WEB_DL_HEADLESS: ${process.env.WEB_DL_HEADLESS ?? "true (default)"}`);
   const proxies = Object.keys(process.env).filter((k) => k === "WEB_DL_PROXY" || /^WEB_DL_PROXY_/.test(k));
   console.log(`env WEB_DL_PROXY: ${proxies.length ? proxies.map((k) => `${k} set`).join(", ") : "not set (direct)"}`);
-  if (!show("NOPECHA_KEY", process.env.NOPECHA_KEY, true)) console.log("  (the captcha addon loads but cannot solve without a key)");
   if (!show("TMDB_API_KEY", process.env.TMDB_API_KEY, true)) console.log("  (imports land as unmatched: no title, year or type)");
-  if (!process.env.CAMOUFOX_PYTHON) console.log("env CAMOUFOX_PYTHON: not set (using python3)");
-  if (!process.env.CAMOUFOX_SCRIPT) console.log("env CAMOUFOX_SCRIPT: not set (scripts/camoufox/capture.py)");
+  console.log(`env WEB_DL_SOLVER: ${process.env.WEB_DL_SOLVER ?? "on (default)"}${process.env.WEB_DL_CFSOLVE ? ` · WEB_DL_CFSOLVE=${process.env.WEB_DL_CFSOLVE}` : ""}`);
+  if (!process.env.WEB_DL_PYTHON) console.log("env WEB_DL_PYTHON: not set (using python3)");
+  if (!process.env.WEB_DL_SCRIPT) console.log("env WEB_DL_SCRIPT: not set (scripts/browser/capture.py)");
 
   // Adapters: what has actually been proven, per docs/DOWNLOADER.md.
   const proven: Record<string, string> = {

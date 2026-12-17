@@ -11,7 +11,7 @@ export const maxJobsFrom = (raw: string | undefined = process.env.WEB_DL_MAX_JOB
 
 /**
  * `WEB_DL_BROWSER_CONCURRENCY`, default 1, never above 4. How many rows may hold a browser at the same time: a second
- * Camoufox on a small box is the fastest way to get both killed for memory.
+ * A headed Chromium browser on a small box is the fastest way to get both killed for memory.
  */
 export const browserConcurrencyFrom = (raw: string | undefined = process.env.WEB_DL_BROWSER_CONCURRENCY): number => {
   const n = Math.floor(Number(raw));

@@ -4,10 +4,10 @@ player and no challenge must say exactly that.
 
 Plain python, no test runner needed:
 
-    CAMOUFOX_PYTHON=/path/to/python CAMOUFOX_PYTHON=$CAMOUFOX_PYTHON python3 scripts/camoufox/test_nav.py
+    WEB_DL_PYTHON=/path/to/python python3 scripts/browser/test_nav.py
 
 It starts its own tiny server on 127.0.0.1, so it needs no fixture host and no internet. The sidecar under test is
-`scripts/camoufox/capture.py`, driven the same way Node drives it: one JSON job on stdin, JSON events on stdout.
+`scripts/browser/capture.py`, driven the same way Node drives it: one JSON job on stdin, JSON events on stdout.
 """
 import json
 import os
@@ -88,7 +88,7 @@ def run_capture(url: str, seconds: int) -> dict:
     }
     env = dict(os.environ)
     proc = subprocess.run(
-        [os.environ.get("CAMOUFOX_PYTHON") or sys.executable, CAPTURE],
+        [os.environ.get("WEB_DL_PYTHON") or os.environ.get("CAMOUFOX_PYTHON") or sys.executable, CAPTURE],
         input=(json.dumps(job) + "\n").encode(),
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,

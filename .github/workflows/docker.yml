@@ -122,7 +122,7 @@ jobs:
         run: docker buildx imagetools inspect "${IMAGE}:${{ steps.meta.outputs.version }}"
 
   # Which files changed, so the video-host image is rebuilt only when its own files change. A commit that never touches
-  # the downloader must not push a new image, and must not make the owner pull 3 GB for nothing.
+  # the downloader must not push a new image, and must not make the owner pull the heavy base for nothing.
   changes:
     name: What changed
     runs-on: ubuntu-latest
@@ -143,17 +143,17 @@ jobs:
             webdl:
               - 'docker/webdl/**'
               - 'src/server/webdl/**'
-              - 'scripts/camoufox/**'
-              - 'scripts/ezsolver/**'
+              - 'scripts/browser/**'
               - 'scripts/fixtures/**'
               - 'package.json'
               - 'package-lock.json'
               - '.github/workflows/docker.yml'
               - '.github/workflows/webdl-base.yml'
 
-  # The video-host downloader needs Python + GTK + a Camoufox browser, none of which belong in the app image. The heavy
-  # half of that is the base image (workflow "Video-host base image", docker/webdl/base.Dockerfile). This job adds the
-  # code on top of it, so pulling `rift-webdl:<sha>` after a normal commit fetches only the thin layers above the base.
+  # The video-host downloader needs Python + Chromium (Patchright/Playwright) + playwright-captcha, none of which belong
+  # in the app image. The heavy half of that is the base image (workflow "Video-host base image",
+  # docker/webdl/base.Dockerfile). This job adds the code on top of it, so pulling `rift-webdl:<sha>` after a normal
+  # commit fetches only the thin layers above the base.
   # amd64 only: the browser is big and an arm64 copy would double the CI time.
   webdl:
     name: Build video-host image (amd64)
@@ -177,7 +177,7 @@ jobs:
           echo "SHORT_SHA=sha-$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           # The base the code image starts FROM. Set the repository variable WEB_DL_BASE_VERSION to move it; the default
           # must match the ARG default in docker/webdl/Dockerfile.
-          echo "BASE_VERSION=${{ vars.WEB_DL_BASE_VERSION || '3' }}" >> "$GITHUB_ENV"
+          echo "BASE_VERSION=${{ vars.WEB_DL_BASE_VERSION || '4' }}" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -199,7 +199,6 @@ jobs:
           docker buildx build \
             --file docker/webdl/base.Dockerfile \
             --platform linux/amd64 \
-            --secret id=github_token,env=GITHUB_TOKEN \
             --provenance=false --sbom=false \
             --cache-from type=gha,scope=webdl-base \
             --cache-to type=gha,mode=max,scope=webdl-base \

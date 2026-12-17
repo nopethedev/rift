@@ -1,7 +1,7 @@
 /**
  * The admin "Test mode" run: ask the real source for Harry Potter (or whatever id is given), pick the first server a host
- * adapter handles, open that host page in Camoufox while streaming frames to the admin, capture the real media URL, probe
- * it with a ranged request, and show the headers needed to replay it.
+ * adapter handles, open that host page in the Chromium browser while streaming frames to the admin, capture the real media
+ * URL, probe it with a ranged request, and show the headers needed to replay it.
  *
  * One run at a time, admin only, 3 minute hard limit, and every step has its own state and a plain reason when it fails.
  * Frames live in memory only and are dropped when the run ends (the last one stays on screen).
@@ -25,7 +25,6 @@ import {
 } from "./concurrency";
 import { primesrcLinkUrl, primesrcProvider, primesrcSearchUrl } from "./sources/primesrc";
 import { describeRequestFailure } from "./sources/errors";
-import { cfsolveStatusLine } from "./sources/cfsolve";
 import { lookupRouteLabel, lookupServers, SOURCE_ROUTES, type SourceServer } from "./sources/types";
 import {
   WebdlError,
@@ -144,7 +143,7 @@ export interface SelfTestDeps {
 const STEP_TITLES: Array<[string, string]> = [
   ["source", "Source lookup"],
   ["adapter", "Pick the host"],
-  ["capture", "Open the host page (Camoufox)"],
+  ["capture", "Open the host page (Chromium)"],
   ["probe", "Probe the media URL"],
   ["headers", "Headers for replay"],
   ["clearance", "Clearance cookie"],
@@ -387,7 +386,7 @@ export function unsolvedSentence(message: string): string | null {
 const keepsChallengeStop = (reason: string | null | undefined): boolean =>
   !!reason && reason.includes("could not pass the challenge");
 
-/** The source solver's result a failed source call carries (`cfsolve: failed (...)`), or "" when it did not run. */
+/** The optional source solver note a failed source call carries, or "" when it did not run. */
 function solverFromError(e: unknown): string {
   const value = (e as { solver?: unknown } | null | undefined)?.solver;
   return typeof value === "string" ? value.trim() : "";
@@ -411,8 +410,6 @@ export function plainReason(message: string): string {
 }
 
 async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
-  // Name the Rust Cloudflare solver in the container log before any source call: the test image must be recognizable.
-  console.log(`[webdl] source: solver: ${cfsolveStatusLine()}`);
   const store = deps.store ?? defaultStore();
   // Frames go to the step that is running: the source step owns the source browser, the adapter step the host pages.
   const sink: FrameSink = {};
@@ -545,7 +542,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
   >;
   let sourceProbe: SourceProbe | null = null;
 
-  // One browser per row. The pool only caps how many rows are in flight; no two rows share a Camoufox process.
+  // One browser per row. The pool only caps how many rows are in flight; no two rows share a browser process.
   const settled = await runWithConcurrency(queue, limit, async (row, index) => {
     const adapter = adapterOf(row);
     if (!adapter) {
@@ -611,7 +608,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
         }
       }
       noteChallenge(state, sourceLink?.challenge);
-      // The row names the source solver that cleared `/l` (or failed before the browser fallback), in its own words.
+      // An old cached source answer may still carry a cfsolve note; the row names it when it is there.
       const sourceSummary = sourceLink?.challenge?.summary?.trim() ?? "";
       const sourceSolver =
         sourceLink?.solver?.trim() ||
@@ -711,7 +708,7 @@ async function execute(state: RunState, deps: SelfTestDeps): Promise<void> {
       // A failure the owner can fix with a click offers `calibrate` on the page: the challenge stayed up, or no link came.
       const suggest = (e as { calibration?: "challenge" | "extract" }).calibration ?? null;
       const solver = solverFromError(e);
-      // A source challenge that failed after cfsolve: the clearance step shows the solver's own result too.
+      // A source challenge that failed with a solver note: the clearance step shows that note too.
       if (solver && stage === "source") {
         const secs = Number(/challenge: unsolved after ([\d.]+) s/i.exec(message)?.[1] ?? 0);
         noteChallenge(state, { state: "unsolved", how: "unsolved", seconds: secs, summary: solver });

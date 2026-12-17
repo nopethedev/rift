@@ -6,7 +6,7 @@
  * humanizer puts the pointer in random spots, moves about, clicks the tick box a few times, moves again and watches, and
  * the row says so. No waiting card is opened, because the browser cleared the page on its own.
  *
- * Opt-in only: `WEB_DL_LIVE=1 CAMOUFOX_PYTHON=… npx vitest run src/server/webdl/source-row.live.test.ts`.
+ * Opt-in only: `WEB_DL_LIVE=1 WEB_DL_PYTHON=… npx vitest run src/server/webdl/source-row.live.test.ts`.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db } from "@/server/db";

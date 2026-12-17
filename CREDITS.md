@@ -7,10 +7,9 @@ licence. The same list is in the `## Credits` section of [README.md](README.md).
 | Project | Author / org | Licence | What Rift uses it for |
 | --- | --- | --- | --- |
 | [voE-dl](https://github.com/p4ul17/voe-dl) | p4ul17 | GPL-3.0 | The VoE extractor: the video-host image builds it from a pinned commit and Rift runs `python -m voe_dl` to resolve a VoE link and fetch the file. |
-| [EzSolver](https://github.com/ismoiloffS/EzSolver) | ismoiloff | MIT | The Cloudflare Turnstile solver: a real Chrome over `nodriver` answers a token for a sitekey. Vendored at `scripts/ezsolver/` from commit `5eefb00`, with its licence in `scripts/ezsolver/LICENSE`; see `scripts/ezsolver/VENDORED.md`. |
-| [cfsolve](https://github.com/chris124567/cfsolve) | Christopher Tarry (chris124567) | MIT | The Rust Cloudflare solver: the video-host image builds the `challenge` CLI from pinned commit `044267b` and installs it as `/usr/local/bin/cfsolve`. Rift runs it for a 403 challenge on the source `/l` call to get `cf_clearance` (or a Turnstile token), with the browser + EzSolver path as fallback. Its licence ships at `/opt/cfsolve/LICENSE`; the vendored crates under `vendor/` keep their own licences (MIT/Apache-2.0, BoringSSL's licence included). |
-| [Camoufox](https://camoufox.com/python) | daijro | MPL-2.0 | The patched Firefox that opens the video-host and source pages (fingerprint, humanized pointer, frames). |
-| [nodriver](https://github.com/UltrafunkAmsterdam/nodriver) | UltrafunkAmsterdam | AGPL-3.0 | The Chrome driver EzSolver drives to get a token. Pinned in `docker/webdl/base.Dockerfile`. |
+| [playwright-captcha](https://github.com/techinz/playwright-captcha) | techinz | MIT | The click solver for Cloudflare Turnstile and interstitial challenges in the video-host browser (`ClickSolver`). Pinned in `docker/webdl/base.Dockerfile`; it pulls `2captcha-python-async` as a dependency (its API solver is not used). |
+| [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright) | Kaliiiiiiiiii-Vinyzu | Apache-2.0 | The stealth-patched Playwright that drives Chromium for the video-host and source pages (first choice). Pinned in `docker/webdl/base.Dockerfile`. |
+| [Playwright](https://playwright.dev/python) | Microsoft | Apache-2.0 | The browser automation layer and the stock Chromium fallback when Patchright cannot start. Pinned in `docker/webdl/base.Dockerfile`. |
 | [Next.js](https://github.com/vercel/next.js) | Vercel | MIT | The app: pages, routes and the API. |
 | [React](https://github.com/react/react) | Meta and the React contributors | MIT | The interface. |
 | [Prisma](https://github.com/prisma/orm) | Prisma | Apache-2.0 | The database client, the schema and the migrations (SQLite, PostgreSQL, MySQL/MariaDB). |
@@ -34,13 +33,10 @@ licence. The same list is in the `## Credits` section of [README.md](README.md).
 
 - **voe-dl is GPL-3.0.** If you redistribute the video-host image, the GPL-3.0
   notice that comes with voe-dl goes with it.
-- **EzSolver is MIT.** Its licence ships in `scripts/ezsolver/LICENSE` and goes
-  with any copy of Rift.
-- **cfsolve is MIT.** The video-host image copies its licence to
-  `/opt/cfsolve/LICENSE` (with the commit in `/opt/cfsolve/COMMIT`); the source
-  is public at the link above.
-- **nodriver is AGPL-3.0** and runs as part of the EzSolver service in the
-  video-host image. Its source is public at the link above.
+- **playwright-captcha is MIT.** Its package metadata declares MIT and the
+  package is installed from PyPI into the video-host base image.
+- **Patchright and Playwright are Apache-2.0.** Their source is public at the
+  links above; the video-host base image installs both from PyPI.
 
 Thank you to every author above, and to the contributors who keep these projects
 working as the sites and formats they handle change.

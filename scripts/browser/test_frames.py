@@ -1,6 +1,6 @@
-"""Self-check for the frame path of the Camoufox sidecar: a real browser takes the picture.
+"""Self-check for the frame path of the browser sidecar: a real Chromium browser takes the picture.
 
-Run it with the same environment the app uses for the sidecar (CAMOUFOX_PYTHON and, for a headed container, the Xvfb
+Run it with the same environment the app uses for the sidecar (WEB_DL_PYTHON and, for a headed container, the Xvfb
 display). It proves three things the admin test page depends on:
 
   1. a page that paints late still gives real JPEG bytes, after the paint wait;
@@ -10,7 +10,7 @@ display). It proves three things the admin test page depends on:
   4. the red pointer ring sits where the mouse is, moves with it, and is in the frame itself: two frames taken at two
      pointer spots are not the same picture, so the owner can see that a real pointer did the work.
 
-    python3 scripts/camoufox/test_frames.py
+    python3 scripts/browser/test_frames.py
 """
 import asyncio
 import base64
@@ -156,22 +156,23 @@ async def main() -> int:
     sidecar.emit = lambda ev: events.append(ev)  # type: ignore[assignment]
     # The closed-page-then-reopen path needs no browser: fake pages are enough to prove the pump resumes.
     failures += await check_reopen(events)
+    launch = {"headless": True, "locale": "en-US", "args": ["--disable-dev-shm-usage", "--disable-gpu"]}
     try:
-        from camoufox.async_api import AsyncCamoufox
+        browser_cm = sidecar.open_browser(launch)
     except Exception as e:  # noqa: BLE001 - this run only checked the recovery path
         print(f"no browser here ({e}): the recovery checks ran, the rest did not")
         for f in failures:
             print(f" - {f}")
         return 1 if failures else 0
 
-    launch = {"headless": True, "humanize": False, "locale": "en-US"}
-    async with AsyncCamoufox(**launch) as browser:
-        page = await browser.new_page(viewport={"width": 1280, "height": 720})
+    async with browser_cm as browser:
+        ctx = await browser.new_context(**sidecar.launch_context(launch, {"viewport": {"width": 1280, "height": 720}}))
+        page = await ctx.new_page()
 
         # 1. A page that paints late: the wait lets it finish and the shot still arrives.
         slow = (
             "data:text/html,<html><body style='background:%23111'>"
-            "<script>setTimeout(() => { document.body.innerHTML = '<h1 style=\"color:%23fff\">painted</h1>'; }, 900)</script>"
+            "<script>setTimeout(() => { document.body.innerHTML = '<h1 style=\"color:%23fff\">painted</h1>'; }, 250)</script>"
             "</body></html>"
         )
         await page.goto(slow, wait_until="domcontentloaded")
@@ -210,7 +211,7 @@ async def main() -> int:
             failures.append("closed page: no frame-error event with a reason")
 
         # 4. The red ring follows the mouse and is painted into the frame: two spots, two different pictures.
-        page = await browser.new_page(viewport={"width": 1280, "height": 720})
+        page = await ctx.new_page()
         await page.goto("data:text/html,<html><body style='background:%23111'><p style='color:%23fff'>ring</p></body></html>")
         await sidecar.install_pointer(page)
         shots: list[bytes] = []

@@ -8,7 +8,7 @@ import { registerFixtureForTests } from "@/server/webdl/hosts";
 /**
  * Video-host downloads (Voe / Streamtape / DoodStream / Mixdrop / Vidhide). Admin only, like the rest of the downloads API.
  *
- * - `resolve` opens a pasted page URL in Camoufox and returns the stream it found.
+ * - `resolve` opens a pasted page URL in Chromium and returns the stream it found.
  * - `from-id` asks the source (PrimeSrc) for the servers of a movie/episode by id, and resolves the picked host. The
  *   operator does not need a URL at all.
  * - `start` copies a resolved stream into the library.

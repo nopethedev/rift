@@ -2,7 +2,7 @@
  * A live calibration session: the same host page in the same browser, paused, with a frame for the admin.
  *
  * The owner clicks the caption tick box (purpose `challenge`) or the element that makes the player ask for the video
- * (purpose `extract`). The page sends the point as a fraction of the frame; the server clicks it in the live Camoufox
+ * (purpose `extract`). The page sends the point as a fraction of the frame; the server clicks it in the live Chromium
  * session and the run continues. When the click worked, the point is saved for that host and page pattern, and later runs
  * apply it automatically.
  *

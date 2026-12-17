@@ -1,4 +1,4 @@
-"""Click-through of the From-an-ID wizard against a real local server with Playwright (Camoufox build, Firefox engine).
+"""Click-through of the From-an-ID wizard against a real local server with Patchright Chromium.
 
 The source lookup, the TMDB search and the start call are stubbed: no challenge is involved and no download is started.
 Every step asserts an element, screenshots it to perf/webdl-ui/, and the console is checked for errors at the end.
@@ -9,7 +9,7 @@ import os
 import sys
 import time
 
-from camoufox.sync_api import Camoufox
+from patchright.sync_api import sync_playwright
 
 BASE = os.environ.get("UI_URL", "http://127.0.0.1:3123")
 OUT = os.environ.get("UI_OUT", "perf/webdl-ui")
@@ -229,7 +229,7 @@ def test_proof(page):
     record("the frame is visible in the page while the browser works", dom_seen, "img[alt='Live browser frame'] present")
     record("the first frame arrives within the run", first_at is not None and first_at < 200, f"{first_at:.1f} s after Run test" if first_at else "no frame")
     steps = {s["id"]: s for s in host.get("steps", [])}
-    record("step 3 opened the host page in Camoufox", steps.get("capture", {}).get("state") == "pass", steps.get("capture", {}).get("detail", "")[:120])
+    record("step 3 opened the host page in Chromium", steps.get("capture", {}).get("state") == "pass", steps.get("capture", {}).get("detail", "")[:120])
     record("step 4 proved the media URL with a ranged request", "HTTP" in steps.get("probe", {}).get("detail", ""), steps.get("probe", {}).get("detail", "")[:180])
     record("step 5 shows the replay headers with the cookie redacted", "redacted" in steps.get("headers", {}).get("detail", "").lower() or steps.get("headers", {}).get("state") == "pass",
            steps.get("headers", {}).get("detail", "")[:120])
@@ -258,8 +258,10 @@ def downloads_interrupted(page):
     record("Cancel removes the row (temp files and state deleted)", page.get_by_text(RUNNING_NAME).count() == 0)
 
 
-with Camoufox(headless=True, i_know_what_im_doing=True) as browser:
-    page = browser.new_page(viewport={"width": 1280, "height": 900})
+with sync_playwright() as p, p.chromium.launch(
+    headless=True, channel="chromium", args=["--disable-dev-shm-usage", "--disable-gpu"]
+) as browser:
+    page = browser.new_page(viewport={"width": 1280, "height": 900}, locale="en-US")
     page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
     page.on("pageerror", lambda e: page_errors.append(str(e)))
     page.route("**/api/admin/tmdb/search**", on_tmdb)

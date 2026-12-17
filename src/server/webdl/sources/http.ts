@@ -2,7 +2,7 @@
  * Strategy 2: ask for the source JSON with the browser's own clearance as a plain HTTP request.
  *
  * Cloudflare checks the `cf_clearance` cookie together with the user agent and a plausible set of browser headers. The
- * cookies come straight from the Camoufox context (never typed by a human), and the headers copy what a same-origin XHR
+ * cookies come straight from the browser context (never typed by a human), and the headers copy what a same-origin XHR
  * from that page sends. This is much cheaper than another browser: one request, no GTK, no challenge.
  */
 import { mkdir, writeFile } from "node:fs/promises";

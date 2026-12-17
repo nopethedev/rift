@@ -6,7 +6,7 @@
  * after about 900 ms, then the link JSON. The owner's saved click goes down first when there is one, a challenge is never
  * parsed as JSON, and the cleared answer is kept for the TTL.
  *
- * Opt-in only: `WEB_DL_LIVE=1 CAMOUFOX_PYTHON=… npx vitest run src/server/webdl/sources/source-challenge.live.test.ts`.
+ * Opt-in only: `WEB_DL_LIVE=1 WEB_DL_PYTHON=… npx vitest run src/server/webdl/sources/source-challenge.live.test.ts`.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fetchJsonFromPage, forgetSourceSessions } from "./session";

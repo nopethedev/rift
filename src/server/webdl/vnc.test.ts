@@ -71,7 +71,7 @@ describe("the image carries the screen sharing", () => {
 
 describe("a click on the shared screen is kept as the spot", () => {
   it("reads the real press the page saw and names it in the row", async () => {
-    const py = await read("scripts/camoufox/capture.py");
+    const py = await read("scripts/browser/capture.py");
     expect(py).toContain("async def human_press() -> tuple[str, dict | None]");
     expect(py).toContain("a trusted press reached the challenge frame");
     expect(py).toContain("no trusted press reached the challenge frame");

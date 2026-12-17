@@ -5,7 +5,7 @@
  * real ending in the sentence: exit code, signal (137 = out of memory, 134 = a crash), the stage, the display, whether a
  * browser started, and the last 20 stderr lines. One test kills a real sidecar with SIGKILL and reads the sentence.
  */
-import { chmodSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -27,16 +27,15 @@ const ending = (over: Partial<SidecarEnding> = {}): SidecarEnding => ({
 describe("a failed capture names the real ending", () => {
   it("says the exit code, the stage and the stderr, and never says 'without a result'", () => {
     const text = sidecarFailureText({
-      ending: ending({ code: 1, stage: "extraction", stderr: ["Traceback (most recent call last):", "ModuleNotFoundError: No module named 'camoufox'"] }),
+      ending: ending({ code: 1, stage: "extraction", stderr: ["Traceback (most recent call last):", "ModuleNotFoundError: No module named 'playwright_captcha'"] }),
       url: PAGE,
       stageReason: "page had no player and no challenge",
     });
     expect(text).toContain(`sidecar exited 1 before stage extraction at ${PAGE}: page had no player and no challenge`);
     expect(text).toContain("display: not set (headless)");
     expect(text).toContain("the browser did not start");
-    expect(text).toContain("stderr: Traceback (most recent call last): | ModuleNotFoundError: No module named 'camoufox'");
+    expect(text).toContain("stderr: Traceback (most recent call last): | ModuleNotFoundError: No module named 'playwright_captcha'");
     expect(text).not.toMatch(/without a result/i);
-    expect(text).not.toContain("Camoufox exited with code");
   });
 
   it("says out of memory by name for 137, and a crash for 134", () => {
@@ -75,12 +74,12 @@ describe("a failed capture names the real ending", () => {
     const script = path.join(dir, "fake-sidecar.sh");
     writeFileSync(
       script,
-      ["#!/bin/sh", "head -n 1 >/dev/null", 'echo "sidecar: loading camoufox" >&2', 'echo "Killed" >&2', "kill -9 $$", ""].join("\n"),
+      ["#!/bin/sh", "head -n 1 >/dev/null", 'echo "sidecar: loading browser" >&2', 'echo "Killed" >&2', "kill -9 $$", ""].join("\n"),
       "utf8",
     );
     chmodSync(script, 0o755);
-    const before = { py: process.env.CAMOUFOX_PYTHON, engine: process.env.WEB_DL_ENGINE, fixture: process.env.WEB_DL_FIXTURE };
-    process.env.CAMOUFOX_PYTHON = script;
+    const before = { py: process.env.WEB_DL_PYTHON, engine: process.env.WEB_DL_ENGINE, fixture: process.env.WEB_DL_FIXTURE };
+    process.env.WEB_DL_PYTHON = script;
     delete process.env.WEB_DL_ENGINE;
     delete process.env.WEB_DL_FIXTURE;
     try {
@@ -88,13 +87,13 @@ describe("a failed capture names the real ending", () => {
       const message = (error as Error).message;
       expect(message).toMatch(/sidecar exited (137|no code) \(SIGKILL — likely out of memory/);
       expect(message).toContain("before stage nav at");
-      expect(message).toContain("stderr: sidecar: loading camoufox | Killed");
+      expect(message).toContain("stderr: sidecar: loading browser | Killed");
       expect(message).not.toMatch(/without a result/i);
       // The row note keeps the same tail.
       expect((error as Error & { ending?: SidecarEnding }).ending?.stderr).toContain("Killed");
     } finally {
-      if (before.py === undefined) delete process.env.CAMOUFOX_PYTHON;
-      else process.env.CAMOUFOX_PYTHON = before.py;
+      if (before.py === undefined) delete process.env.WEB_DL_PYTHON;
+      else process.env.WEB_DL_PYTHON = before.py;
       if (before.engine === undefined) delete process.env.WEB_DL_ENGINE;
       else process.env.WEB_DL_ENGINE = before.engine;
       if (before.fixture === undefined) delete process.env.WEB_DL_FIXTURE;
@@ -118,8 +117,8 @@ describe("a failed capture names the real ending", () => {
       "utf8",
     );
     chmodSync(script, 0o755);
-    const before = { py: process.env.CAMOUFOX_PYTHON, engine: process.env.WEB_DL_ENGINE, fixture: process.env.WEB_DL_FIXTURE };
-    process.env.CAMOUFOX_PYTHON = script;
+    const before = { py: process.env.WEB_DL_PYTHON, engine: process.env.WEB_DL_ENGINE, fixture: process.env.WEB_DL_FIXTURE };
+    process.env.WEB_DL_PYTHON = script;
     delete process.env.WEB_DL_ENGINE;
     delete process.env.WEB_DL_FIXTURE;
     try {
@@ -127,8 +126,8 @@ describe("a failed capture names the real ending", () => {
       expect(cap.log).toContain("solver: asking (sitekey from the challenge frame URL)");
       expect(cap.log).toContain("solver: token (512 characters in 4.2 s, sitekey from the challenge frame URL)");
     } finally {
-      if (before.py === undefined) delete process.env.CAMOUFOX_PYTHON;
-      else process.env.CAMOUFOX_PYTHON = before.py;
+      if (before.py === undefined) delete process.env.WEB_DL_PYTHON;
+      else process.env.WEB_DL_PYTHON = before.py;
       if (before.engine === undefined) delete process.env.WEB_DL_ENGINE;
       else process.env.WEB_DL_ENGINE = before.engine;
       if (before.fixture === undefined) delete process.env.WEB_DL_FIXTURE;
@@ -159,17 +158,16 @@ describe("nopechaStatus", () => {
     }
   };
 
-  it("says why it is not loaded, and only says loaded when the key and the addon folder are both there", () => {
+  it("always says not used: Chromium loads no NopeCHA addon even when legacy settings are set", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "nopecha-"));
+    writeFileSync(path.join(dir, "manifest.json"), "{}");
     withEnv({ NOPECHA_KEY: undefined, NOPECHA_EXT_PATH: dir }, () => {
-      expect(nopechaStatus()).toMatchObject({ loaded: false });
-      expect(nopechaStatus().detail).toContain("NOPECHA_KEY is not set");
+      expect(nopechaStatus().loaded).toBe(false);
+      expect(nopechaStatus().detail).toContain("not used");
     });
     withEnv({ NOPECHA_KEY: "sk-test", NOPECHA_EXT_PATH: dir }, () => {
-      expect(nopechaStatus()).toEqual({ loaded: false, detail: `not loaded (no manifest.json in ${dir})` });
-      mkdirSync(path.join(dir, "assets"), { recursive: true });
-      writeFileSync(path.join(dir, "manifest.json"), "{}");
-      expect(nopechaStatus()).toEqual({ loaded: true, detail: `loaded from ${dir}` });
+      expect(nopechaStatus().loaded).toBe(false);
+      expect(nopechaStatus().detail).toContain("playwright-captcha");
     });
   });
 });

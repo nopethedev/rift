@@ -6,7 +6,7 @@
  * box, the browser's humanizer clicks it, and the row asks the ENDPOINT again (never the root) and carries on to the host
  * page. The row note shows the endpoint with the key masked.
  *
- * Opt-in only: `WEB_DL_LIVE=1 CAMOUFOX_PYTHON=… npx vitest run src/server/webdl/source-endpoint.live.test.ts`.
+ * Opt-in only: `WEB_DL_LIVE=1 WEB_DL_PYTHON=… npx vitest run src/server/webdl/source-endpoint.live.test.ts`.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db } from "@/server/db";

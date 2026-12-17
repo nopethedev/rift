@@ -1,6 +1,6 @@
 /**
  * Frames for the admin test page: every step that opens a browser leaves a picture, and a shot that fails leaves the
- * reason. The sidecar and the engine are faked here; the real screenshot call is covered by `scripts/camoufox/test_frames.py`.
+ * reason. The sidecar and the engine are faked here; the real screenshot call is covered by `scripts/browser/test_frames.py`.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { selfTestSettled, selfTestView, startSelfTest, stopSelfTest, type SelfTestDeps } from "./selftest";

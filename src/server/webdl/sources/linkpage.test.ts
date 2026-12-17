@@ -114,7 +114,7 @@ describe("the challenge sentence a row shows", () => {
     ).toBe("challenge: waiting for cloudflare to clear itself (no checkbox on the page) — cleared after 8.4 s");
     expect(
       challengeSentence({ state: "solved", how: "click", seconds: 3.2, kind: "widget", note: "a tick box is on the page" }),
-    ).toBe("challenge: a tick box is on the page — the browser's humanizer clicked it, cleared after 3.2 s");
+    ).toBe("challenge: a tick box is on the page — the click solver or a saved click cleared it after 3.2 s");
     // Several clicks in two rounds: the row says how much work the humanizer did.
     expect(
       challengeSentence({
@@ -126,7 +126,7 @@ describe("the challenge sentence a row shows", () => {
         clicks: 5,
         rounds: 2,
       }),
-    ).toBe("challenge: a tick box is on the page — the browser's humanizer clicked it 5 time(s) in 2 round(s), cleared after 12.4 s");
+    ).toBe("challenge: a tick box is on the page — the browser clicked it 5 time(s) in 2 round(s), cleared after 12.4 s");
     expect(
       challengeSentence({
         state: "unsolved",
@@ -146,14 +146,14 @@ describe("the challenge sentence a row shows", () => {
     // The Rust solver's clearance names itself in the row.
     expect(
       challengeSentence({ state: "solved", how: "cfsolve", seconds: 1.2, summary: "cfsolve: clearance ok" }),
-    ).toBe("challenge cleared by cfsolve in 1.2 s · cfsolve: clearance ok");
+    ).toBe("challenge cleared by cfsolve (old row) in 1.2 s · cfsolve: clearance ok");
   });
 
   it("says whether NopeCHA is in the browser, in plain words", () => {
     expect(nopechaLine({ loaded: true })).toBe("nopecha: loaded");
     expect(nopechaLine({ loaded: false, detail: "NOPECHA_KEY is not set" })).toBe("nopecha: not loaded (NOPECHA_KEY is not set)");
-    expect(nopechaLine({ loaded: false, detail: "not loaded (no manifest.json in /opt/camoufox-addons/noptcha)" })).toBe(
-      "nopecha: not loaded (no manifest.json in /opt/camoufox-addons/noptcha)",
+    expect(nopechaLine({ loaded: false, detail: "not loaded (no manifest.json in /opt/nopecha)" })).toBe(
+      "nopecha: not loaded (no manifest.json in /opt/nopecha)",
     );
     // The source endpoint's Cloudflare challenge belongs to the humanizer: the line says "not used", not "missing".
     expect(

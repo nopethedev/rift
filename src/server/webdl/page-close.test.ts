@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
-const py = readFileSync(path.join(process.cwd(), "scripts", "camoufox", "capture.py"), "utf8");
+const py = readFileSync(path.join(process.cwd(), "scripts", "browser", "capture.py"), "utf8");
 
 describe("a click never runs against a closed page", () => {
   it("checks the page before every click, and names a close instead of throwing Mouse.click", () => {
@@ -35,8 +35,8 @@ describe("a click never runs against a closed page", () => {
 
   it("ends the wait with the reason instead of clicking a page that is gone", () => {
     // A closed page has no title and no widget, which would read as "cleared": liveness is checked first, and again after
-    // the solver's token, so a close during the wait ends the run with the close and not with a quiet pass.
-    expect(py).toContain('log(f"challenge: {reason}; the token path stops")');
+    // the solver's click, so a close during the wait ends the run with the close and not with a quiet pass.
+    expect(py).toContain('log(f"challenge: {reason}; the solver stops")');
     expect(py).toContain("raise PageClosed(reason)");
     // The live wait for the admin's click ends with the same sentence.
     expect(py).toContain("        if not page_alive(page):\n            raise PageClosed(page_gone_reason())");
@@ -63,12 +63,15 @@ describe("a run that captured no page says it failed", () => {
   });
 });
 
-describe("the browser identity is the machine's own", () => {
-  it("keeps the canvas readback stock and does not claim another OS", () => {
-    expect(py).toContain('launch["canvas_noise"] = False');
-    expect(py).toContain('launch["os"] = host_os');
-    expect(py).toContain('{"linux": "linux", "windows": "windows", "darwin": "macos"}');
-    // The rest of the launch is untouched: the humanizer, the locale and the memory limits stay as they were.
-    expect(py).toContain('launch: dict = {"headless": headless, "humanize": humanize, "locale": locale}');
+describe("the browser is Chromium: Patchright first, Playwright as the fallback", () => {
+  it("launches Chromium and leaves no Camoufox/EzSolver launch or token code behind", () => {
+    expect(py).not.toMatch(/camoufox|firefox|ezsolver/i);
+    expect(py).toContain('for kind in ("patchright", "playwright"):');
+    expect(py).toContain("from patchright.async_api import async_playwright");
+    expect(py).toContain("from playwright.async_api import async_playwright");
+    expect(py).toContain('options["channel"] = "chromium"');
+    expect(py).toContain('launch: dict = {"headless": headless, "locale": locale}');
+    expect(py).toContain('launch["args"] = ["--disable-dev-shm-usage", "--disable-gpu"]');
+    expect(py).toContain('if not headless:\n        launch["args"].append("--window-size=1280,800")');
   });
 });

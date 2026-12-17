@@ -89,7 +89,7 @@ describe("test mode without a clearance cookie", () => {
     expect(run.servers[0].reason).toMatch(/^no clearance · /);
   });
 
-  it("shows cfsolve in the clearance step and the row when it cleared the source link", async () => {
+  it("shows a legacy cfsolve row in the clearance step and the row", async () => {
     startSelfTest(
       { id: "tt0241527", type: "movie" },
       deps({
@@ -102,20 +102,20 @@ describe("test mode without a clearance cookie", () => {
     await selfTestSettled();
     const run = selfTestView(0).run!;
     const clearance = run.steps.find((s) => s.id === "clearance")!;
-    expect(clearance.detail).toContain("challenge cleared by cfsolve in 1.2 s");
+    expect(clearance.detail).toContain("challenge cleared by cfsolve (old row) in 1.2 s");
     expect(clearance.detail).toContain("cfsolve: clearance ok");
     expect(run.servers[0].outcome).toBe("resolved");
     expect(run.servers[0].reason).toContain("cfsolve: clearance ok");
     expect(run.outcome).toBe("passed");
   });
 
-  it("keeps cfsolve's failure in the row, the clearance step, and the stopped rows", async () => {
+  it("keeps a legacy solver note in the row, the clearance step, and the stopped rows", async () => {
     const note = "cfsolve: failed (exit 1: boom)";
     const error = Object.assign(
       new WebdlError(
         "challenge: unsolved after 51.2 s — cfsolve: failed (exit 1: boom) — cloudflare challenge on the source endpoint — " +
           "waiting for cloudflare to clear itself (no checkbox on the page) · still spinning when the budget ran out " +
-          "(EzSolver was not asked: no Turnstile sitekey was found on the spinner page) · https://primesrc.me/api/v1/l?key=*** · " +
+          "(the click solver failed: no cloudflare challenge was detected) · https://primesrc.me/api/v1/l?key=*** · " +
           "HTTP 403 · text/html · Performing security verification",
         502,
         "source-challenge",

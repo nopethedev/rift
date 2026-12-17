@@ -1,14 +1,14 @@
 /**
- * Camoufox sidecar driver.
+ * Browser sidecar driver.
  *
- * Node spawns `scripts/camoufox/capture.py` with a JSON job on stdin. The script opens the page in Camoufox (patched
- * Firefox with a realistic fingerprint and humanized input), waits for the challenge, clicks the turnstile when it is
- * there, and streams one NDJSON line per event on stdout. We keep every media request with the headers needed to replay
- * it. Nothing else in the app depends on Python: without the sidecar the rest of Rift builds and runs, and this module
- * throws a clear "engine unavailable" error.
+ * Node spawns `scripts/browser/capture.py` with a JSON job on stdin. The script opens the page in Chromium through
+ * Patchright (a stealth-patched Playwright) with stock Playwright Chromium as the fallback, waits for the challenge,
+ * clears Cloudflare Turnstile or interstitial pages with playwright-captcha's ClickSolver when it can, and streams one
+ * NDJSON line per event on stdout. We keep every media request with the headers needed to replay it. Nothing else in the
+ * app depends on Python: without the sidecar the rest of Rift builds and runs, and this module throws a clear "engine
+ * unavailable" error.
  */
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { CapturedRequest, ChallengeInfo } from "./types";
@@ -349,7 +349,7 @@ export interface CaptureResult {
   log: string[];
   /** API mode only: the bodies of the requested URLs. */
   json: CapturedJson[];
-  /** NopeCHA addon state: was it in the browser, and did it take the key. `skipped` = the humanizer has this page. */
+  /** Legacy NopeCHA state. The Chromium browser loads no addons, so this is normally absent or not loaded. */
   nopecha?: { loaded: boolean; keySet: string; detail?: string; skipped?: boolean };
   /** Why the last screenshot failed (null = the shots worked or none were asked for). */
   frameError?: string | null;
@@ -427,8 +427,10 @@ export function headedDisplayError(
   return "A headed browser needs a display: set DISPLAY (a desktop session or Xvfb) or run with WEB_DL_HEADLESS=true.";
 }
 
-export const camoufoxPython = () => process.env.CAMOUFOX_PYTHON || "python3";
-export const camoufoxScript = () => process.env.CAMOUFOX_SCRIPT || path.join(process.cwd(), "scripts", "camoufox", "capture.py");
+/** The Python that has playwright-captcha, patchright and playwright. `WEB_DL_PYTHON` wins; the old `CAMOUFOX_*` names still work. */
+export const browserPython = () => process.env.WEB_DL_PYTHON || process.env.CAMOUFOX_PYTHON || "python3";
+export const browserScript = () =>
+  process.env.WEB_DL_SCRIPT || process.env.CAMOUFOX_SCRIPT || path.join(process.cwd(), "scripts", "browser", "capture.py");
 
 /** A running capture: its result, and the way to send a click into the same browser. */
 export interface CaptureSession {
@@ -504,10 +506,10 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
     locale: process.env.WEB_DL_LOCALE || "en-US",
   };
 
-  // Own process group: a stop must kill the Python sidecar *and* the Camoufox browser it started, never leave one behind.
-  // The sidecar reads NOPECHA_KEY and NOPECHA_EXT_PATH from its environment: they come from the resolved settings, so a
-  // key saved on the admin page reaches the browser. `webdlSidecarEnv` never puts the key anywhere else.
-  const child = spawn(camoufoxPython(), [camoufoxScript()], {
+  // Own process group: a stop must kill the Python sidecar *and* the Chromium browser it started, never leave one behind.
+  // The sidecar reads NOPECHA_KEY and NOPECHA_EXT_PATH from its environment (legacy fields; Chromium loads no addon).
+  // `webdlSidecarEnv` never puts the key anywhere else.
+  const child = spawn(browserPython(), [browserScript()], {
     stdio: ["pipe", "pipe", "pipe"],
     detached: true,
     env: webdlSidecarEnv(process.env, webdlConfig()),
@@ -586,7 +588,7 @@ function runCapture(opts: CaptureOptions): { result: Promise<CaptureResult>; sen
       reject(
         e.code === "ENOENT"
           ? new WebdlError(
-              `The Camoufox sidecar is not installed (tried "${camoufoxPython()} ${camoufoxScript()}"). See docs/DOWNLOADER.md; everything else in Rift works without it.`,
+              `The browser sidecar is not installed (tried "${browserPython()} ${browserScript()}"). See docs/DOWNLOADER.md; everything else in Rift works without it.`,
               503,
               "engine-unavailable",
             )
@@ -966,34 +968,47 @@ async function readFixture(file: string): Promise<CaptureResult> {
   };
 }
 
-/** Is the sidecar installed? (One short Python import check.) */
 /**
- * Is the NopeCHA addon usable here? No browser needed: the key and the unpacked addon folder are enough. The self-check
- * environment block prints this, because a missing addon is a common reason an image challenge stays unsolved.
+ * The old NopeCHA Firefox addon fields still exist in settings for compatibility, but the Chromium browser loads no
+ * addons: playwright-captcha's ClickSolver handles Cloudflare challenges instead. Never claims an addon is loaded.
  */
 export function nopechaStatus(): { loaded: boolean; detail: string } {
   const config = webdlConfig();
-  const path = (config.nopechaExtPath || "/opt/camoufox-addons/noptcha").trim();
-  // The key itself is never returned: only whether there is one, and where it came from.
-  if (!config.nopechaKey.trim()) return { loaded: false, detail: `not loaded (NOPECHA_KEY is not set) · addon folder ${path}` };
-  if (!existsSync(`${path}/manifest.json`)) return { loaded: false, detail: `not loaded (no manifest.json in ${path})` };
-  return { loaded: true, detail: `loaded from ${path}` };
+  if (!config.nopechaKey.trim()) return { loaded: false, detail: "not used (Chromium loads no browser addon; playwright-captcha handles challenges)" };
+  return { loaded: false, detail: "not used (the NopeCHA addon is not part of this image; playwright-captcha handles challenges)" };
 }
+
+/** The package versions the browser sidecar reports, or why the browser cannot run. */
+export const BROWSER_PROBE_SCRIPT =
+  "import importlib.metadata as m, sys\n" +
+  "out = []\n" +
+  "for name in ('playwright-captcha', 'patchright', 'playwright'):\n" +
+  "    try:\n" +
+  "        import importlib\n" +
+  "        importlib.import_module(name.replace('-', '_'))\n" +
+  "        out.append(f'{name} {m.version(name)}')\n" +
+  "    except Exception:\n" +
+  "        pass\n" +
+  "if not any(x.startswith('playwright-captcha ') for x in out):\n" +
+  "    print('playwright-captcha is not installed')\n" +
+  "    sys.exit(1)\n" +
+  "print(' · '.join(out))\n";
 
 export async function engineStatus(): Promise<{ available: boolean; detail: string }> {
   if (process.env.WEB_DL_FIXTURE) return { available: true, detail: `fixture mode: ${process.env.WEB_DL_FIXTURE}` };
   if (process.env.WEB_DL_ENGINE === "off") return { available: false, detail: "turned off with WEB_DL_ENGINE=off" };
   return new Promise((resolve) => {
-    const child = spawn(camoufoxPython(), ["-c", "import camoufox; print(camoufox.__version__)"], { stdio: ["ignore", "pipe", "ignore"] });
+    const child = spawn(browserPython(), ["-c", BROWSER_PROBE_SCRIPT], { stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
+    let err = "";
     child.stdout.on("data", (c: Buffer) => (out += c.toString()));
-    child.once("error", () => resolve({ available: false, detail: `python not found (${camoufoxPython()})` }));
-    child.once("close", (code) =>
-      resolve(
-        code === 0
-          ? { available: true, detail: `camoufox ${out.trim()}` }
-          : { available: false, detail: "the camoufox Python package is not installed" },
-      ),
-    );
+    child.stderr.on("data", (c: Buffer) => (err += c.toString()));
+    child.once("error", () => resolve({ available: false, detail: `python not found (${browserPython()})` }));
+    child.once("close", (code) => {
+      const line = out.trim().split("\n")[0]?.trim() ?? "";
+      if (code === 0 && line) return resolve({ available: true, detail: line });
+      const why = line || err.trim().split("\n").slice(-1)[0]?.trim() || "the browser Python packages are not installed";
+      resolve({ available: false, detail: why });
+    });
   });
 }

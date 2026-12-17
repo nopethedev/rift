@@ -36,7 +36,7 @@ describe("a saved click that matches", () => {
 });
 
 describe("the sidecar uses the saved click before any hand-off", () => {
-  const source = readFileSync(path.join(process.cwd(), "scripts/camoufox/capture.py"), "utf8");
+  const source = readFileSync(path.join(process.cwd(), "scripts", "browser", "capture.py"), "utf8");
   const watch = source.slice(source.indexOf("async def watch_page("), source.indexOf("async def attempt_page("));
 
   it("puts the saved click down before it waits for a content signal", () => {

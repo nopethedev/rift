@@ -5,7 +5,7 @@ import "server-only";
  * The owner has no terminal on the server, so he cannot run the opt-in live tests. This module runs the same five checks
  * from `hosts/fixture.live.test.ts` — the full job, a seek, a page that never clears, a saved click saved then applied, and
  * a frame for the step — plus one short check on the *other* browser path, so both paths are labelled in one press. It
- * uses the repo's fixture host (`scripts/fixtures/host-server.mjs`) and the real Camoufox engine: no stub anywhere.
+ * uses the repo's fixture host (`scripts/fixtures/host-server.mjs`) and the real Chromium browser engine: no stub anywhere.
  *
  * One run at a time, results appear as each check finishes, and a 6 minute cap ends the run cleanly. Everything that
  * touches another table or a temp folder is removed afterwards. The local-address allowance and the fixture adapter are
@@ -21,10 +21,9 @@ import { pathToFileURL } from "node:url";
 import { HttpError } from "@/server/api";
 import { db } from "@/server/db";
 import { webdlConfig } from "./config";
-import { camoufoxPython, capturePage, engineStatus, nopechaStatus } from "./engine";
+import { BROWSER_PROBE_SCRIPT, browserPython, capturePage, engineStatus, nopechaStatus } from "./engine";
 import { boxSummary, readBoxSize } from "./resources";
 import { solverHealth, solverLine } from "./solver";
-import { cfsolveStatusLine } from "./sources/cfsolve";
 import { resolveHostUrl } from "./resolve";
 import { downloadFile } from "./transfer";
 import { startHostDownload } from "./manager";
@@ -40,16 +39,16 @@ export interface SelfCheckEnv {
   headless: string;
   /** DISPLAY, when the container has one (Xvfb sets it). */
   display: string | null;
-  /** For example "camoufox 0.4.11", or the reason it is unknown. */
+  /** For example "playwright-captcha 0.1.5 · patchright 1.64.4 · playwright 1.66.0", or the reason it is unknown. */
   browser: string;
   /** The first line of `ffmpeg -version`, or "not found". */
   ffmpeg: string;
-  /** Is the NopeCHA addon in the browser profile: "loaded from <path>" or "not loaded (<why>)". */
+  /** Legacy NopeCHA state. The Chromium browser loads no addon, so this says "not used". */
   nopecha: string;
   /**
-   * The token and Cloudflare-solver paths: `solver: healthy (0 solving, 0 queued) at http://127.0.0.1:8191 · cfsolve:
-   * installed (…)`, or why one is not there (`solver: not answering at …`, `cfsolve: not installed (…)`). Read before a
-   * row needs a token or clearance.
+   * The click solver's package check: `solver: playwright-captcha 0.1.5 · patchright 1.64.4 · playwright 1.66.0`, or why
+   * it is not available (`solver: not available (playwright-captcha is not installed (…))`). Read before a row meets a
+   * Cloudflare challenge.
    */
   solver: string;
   /** The container's memory and /dev/shm, and the one sentence when it cannot hold a browser. */
@@ -140,12 +139,8 @@ export function selfCheckPath(): SelfCheckPath {
 export async function detectEnvironment(): Promise<SelfCheckEnv> {
   let browser = "unknown";
   try {
-    // `camoufox.__version__` prints a module repr, not a version: ask the package metadata instead.
-    const version = spawnSync(
-      camoufoxPython(),
-      ["-c", "import importlib.metadata as m; print('camoufox', m.version('camoufox'))"],
-      { encoding: "utf8", timeout: 15_000 },
-    );
+    // Ask the sidecar's Python for the browser packages it really has (playwright-captcha, patchright, playwright).
+    const version = spawnSync(browserPython(), ["-c", BROWSER_PROBE_SCRIPT], { encoding: "utf8", timeout: 15_000 });
     const line = (version.stdout ?? "").trim().split("\n")[0]?.trim();
     if (version.status === 0 && line) {
       browser = line;
@@ -177,10 +172,9 @@ export async function detectEnvironment(): Promise<SelfCheckEnv> {
       const st = nopechaStatus();
       return st.loaded ? `loaded · ${st.detail}` : `not loaded · ${st.detail}`;
     })(),
-    // The token the downloader needs when a page shows a Turnstile comes from the EzSolver service in this container;
-    // the source `/l` challenge is tried first with the Rust solver cfsolve. One line, so a row that failed on a challenge
-    // can be read against whether each solver was there at all.
-    solver: `${solverLine(await solverHealth())} · ${cfsolveStatusLine()}`,
+    // Cloudflare challenges are cleared in the page by playwright-captcha's ClickSolver. One line, so a row that failed
+    // on a challenge can be read against whether the solver packages were there at all.
+    solver: solverLine(await solverHealth()),
     // The same guard the browser start uses: a small box is named here, before a check wastes a browser on it.
     box: boxSummary(readBoxSize(), selfCheckPath() !== "headed"),
     commit,
@@ -626,8 +620,8 @@ function realChecks(browserPath: SelfCheckPath, state: RunState): SelfCheckCheck
         });
         const info = capture.challengeInfo;
         if (info?.kind !== "widget") throw new Error(`the page was reported as ${info?.kind ?? "no kind"}, not a tick box`);
-        // The box is no longer clicked by this browser: a token from the solver service clears it. This check proves the
-        // page is still classified as a tick box and the row still carries a sentence for it, whatever the answer was.
+        // playwright-captcha's ClickSolver is asked to clear the box. This check proves the page is still classified as a
+        // tick box and the row still carries a sentence for it, whatever the answer was.
         if (capture.challenge === "none") throw new Error(`the challenge page was not seen as one: ${challengeSentence(info)}`);
         if (!info?.how) throw new Error(`the row has no challenge sentence: ${challengeSentence(info)}`);
         return `${challengeSentence(info)} · the page was classified and the row names the path`;
@@ -652,8 +646,8 @@ function realChecks(browserPath: SelfCheckPath, state: RunState): SelfCheckCheck
           signal,
         });
         const info = capture.challengeInfo;
-        // The 403 is caught first and runs the shared challenge path, before any extraction. The token path (or the
-        // owner's click) is what clears it; this browser no longer presses the box itself.
+        // The 403 is caught first and runs the shared challenge path, before any extraction. The click solver (or the
+        // owner's saved/manual click) is what clears it.
         if (capture.challenge === "none") throw new Error(`the 403 block was not seen as a challenge: ${challengeSentence(info)}`);
         if (info?.kind !== "widget") throw new Error(`the 403 page was reported as ${info?.kind ?? "no kind"}, not a tick box`);
         if (!info?.how) throw new Error(`the row has no challenge sentence: ${challengeSentence(info)}`);

@@ -4,7 +4,7 @@
  * The two challenge checks are the point here: one page shows only a spinner (nothing to click), the other a real tick box.
  * Each check must name its case in plain words, so the page tells the two Cloudflare pages apart without a container log.
  *
- * Opt-in only (`WEB_DL_LIVE=1 CAMOUFOX_PYTHON=… npx vitest run src/server/webdl/selfcheck.live.test.ts`): it starts real
+ * Opt-in only (`WEB_DL_LIVE=1 WEB_DL_PYTHON=… npx vitest run src/server/webdl/selfcheck.live.test.ts`): it starts real
  * browsers, downloads the fixture's 8 MB file and takes the whole six-minute cap when a check stalls.
  */
 import { afterAll, describe, expect, it } from "vitest";

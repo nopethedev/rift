@@ -110,8 +110,8 @@ export const WEBDL_SETTINGS: WebdlSettingMeta[] = [
     key: "nopechaKey",
     field: "nopechaKey",
     env: "NOPECHA_KEY",
-    label: "NopeCHA key",
-    hint: "For the video-host captchas (hCaptcha, reCAPTCHA, Turnstile). Never shown after saving.",
+    label: "NopeCHA key (legacy)",
+    hint: "Legacy field kept for compatibility. The Chromium browser loads no NopeCHA addon; playwright-captcha handles Cloudflare challenges.",
     kind: "secret",
     secret: true,
   },
@@ -119,8 +119,8 @@ export const WEBDL_SETTINGS: WebdlSettingMeta[] = [
     key: "nopechaExtPath",
     field: "nopechaExtPath",
     env: "NOPECHA_EXT_PATH",
-    label: "NopeCHA addon folder",
-    hint: "Where the unpacked addon sits. The image default is /opt/camoufox-addons/noptcha.",
+    label: "NopeCHA addon folder (legacy)",
+    hint: "Legacy field kept for compatibility. The image no longer ships a browser addon folder.",
     kind: "text",
   },
 ];
@@ -135,7 +135,7 @@ export const WEBDL_DEFAULTS: Record<WebdlSettingKey, string> = {
   sourceTtlMs: "604800000",
   proxy: "",
   nopechaKey: "",
-  nopechaExtPath: "/opt/camoufox-addons/noptcha",
+  nopechaExtPath: "",
 };
 
 const META = new Map(WEBDL_SETTINGS.map((m) => [m.key, m]));
@@ -213,7 +213,7 @@ export function resolveWebdlConfig(
     sourceTtlMs: ttl,
     proxy: raw("proxy"),
     nopechaKey: raw("nopechaKey"),
-    nopechaExtPath: raw("nopechaExtPath") || WEBDL_DEFAULTS.nopechaExtPath,
+    nopechaExtPath: raw("nopechaExtPath"),
     sources,
   };
 }

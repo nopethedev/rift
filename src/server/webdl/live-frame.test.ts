@@ -98,7 +98,7 @@ describe("the row error a challenge leaves", () => {
 
 /** The sidecar itself: the ring the owner must see, the watch during the source call, and the two start events. */
 describe("the sidecar draws and reports", () => {
-  const py = readFileSync(path.join(ROOT, "camoufox", "capture.py"), "utf8");
+  const py = readFileSync(path.join(ROOT, "browser", "capture.py"), "utf8");
 
   it("draws a red ring of about 18 px radius and 3 px stroke around the pointer", () => {
     expect(py).toContain("POINTER_RADIUS = 18");
@@ -135,7 +135,7 @@ describe("the sidecar draws and reports", () => {
   });
 
   it("opens the endpoint before an in-page fetch, never fetches from about:blank", () => {
-    // A fetch from about:blank has no origin: Firefox refuses it with "TypeError: Network error when attempting to
+    // A fetch from about:blank has no origin: the browser refuses it with "TypeError: Network error when attempting to
     // fetch resource." (status 0, no content type). The same-context strategy must open the endpoint first.
     expect(py).toContain("def same_origin(");
     const start = py.indexOf('elif name == "same-context":');
@@ -240,18 +240,12 @@ describe("the sidecar draws and reports", () => {
     expect(goto).toBeGreaterThan(solved);
   });
 
-  it("reads the Turnstile sitekey inside Cloudflare's closed shadow root", () => {
-    const constant = (name: string): string => {
-      const start = py.indexOf(`${name} = `);
-      expect(start).toBeGreaterThan(-1);
-      const bodyStart = py.indexOf('"""', start) + 3;
-      const end = py.indexOf('"""', bodyStart);
-      expect(bodyStart).toBeGreaterThan(3);
-      expect(end).toBeGreaterThan(bodyStart);
-      return py.slice(bodyStart, end);
-    };
-    const hook = constant("SHADOW_HOOK_JS");
-    const sitekeyScript = constant("TURNSTILE_SITEKEY_JS");
+  it("keeps closed shadow roots reachable for the click solver", () => {
+    const start = py.indexOf("SHADOW_HOOK_JS = ");
+    expect(start).toBeGreaterThan(-1);
+    const bodyStart = py.indexOf('"""', start) + 3;
+    const bodyEnd = py.indexOf('"""', bodyStart);
+    const hook = py.slice(bodyStart, bodyEnd);
     const iframe = {
       src: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/f/ov2/av0/rch/0x4AAAAAAABkMYinukE8n7X-/auto/fbE/new/normal?lang=auto",
     };
@@ -270,131 +264,43 @@ describe("the sidecar draws and reports", () => {
     const created = new Element().attachShadow({ mode: "closed" });
     expect(created).toBe(root);
     expect(win.__riftShadowRoots as unknown[]).toContain(root);
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval -- the sidecar's own script, run as it is written there
-    const found = new Function("window", "document", `return (${sitekeyScript})()`)(win, doc) as {
-      sitekey?: string;
-      from?: string;
-    };
-    expect(found.sitekey).toBe("0x4AAAAAAABkMYinukE8n7X-");
-    expect(found.from).toBe("the challenge frame URL");
+    expect(win.__riftDeepAll).toBeTypeOf("function");
   });
 
-  it("asks EzSolver on the source page and respects WEB_DL_SOLVER=off", () => {
+  it("asks playwright-captcha's ClickSolver for Turnstile and interstitial pages and respects the solver switches", () => {
     expect(py).toContain("SHADOW_HOOK_JS");
     expect(py).toContain("async def install_shadow_hook(page)");
     expect(py).toContain("window.__riftDeepAll");
     expect(py).toContain("def solver_off()");
-    expect(py).toContain('os.environ.get("WEB_DL_SOLVER")');
+    const off = py.slice(py.indexOf("def solver_off()"), py.indexOf("class _SolverLogHandler"));
+    expect(off).toContain('"WEB_DL_SOLVER"');
+    expect(off).toContain('"WEB_DL_CFSOLVE"');
+    expect(py).toContain("from playwright_captcha import CaptchaType, ClickSolver, FrameworkType");
+    expect(py).toContain("CaptchaType.CLOUDFLARE_TURNSTILE");
+    expect(py).toContain("CaptchaType.CLOUDFLARE_INTERSTITIAL");
+    expect(py).toContain("FrameworkType.PATCHRIGHT if BROWSER_KIND[0] == \"patchright\" else FrameworkType.PLAYWRIGHT");
+    expect(py).toContain("async with ClickSolver(framework=framework, page=page, max_attempts=1, attempt_delay=1) as solver:");
+    expect(py).toContain("solver.solve_captcha(");
     const api = py.slice(py.indexOf("async def run_api_main"));
     expect(api).toContain("install_shadow_hook(page)");
     const solve = py.slice(py.indexOf("async def solve_challenge("));
     expect(solve).toContain("if await challenge_present(page):");
     expect(solve).not.toContain("if await challenge_present(page) and not await has_clearance(page):");
-    expect(solve).toContain("await asyncio.to_thread(ezsolver.solve");
+    expect(solve).toContain("await click_solve(page, deadline)");
     expect(solve).toContain("solver_off()");
-    // The sitekey reader reads the Turnstile frame path, where Cloudflare puts its sitekey.
-    expect(py).toContain("0x4[A-Za-z0-9_-]");
+    expect(solve).not.toContain("ezsolver.solve");
+    // The click solver runs after the saved/live click paths and before the spinner wait, so a failed click still
+    // falls back to the saved click and the owner's own click card.
+    expect(solve.indexOf("await click_solve(page, deadline)")).toBeLessThan(solve.indexOf("watch_spinner_clear(page, rng, deadline, started"));
+    // Patchright's evaluate must run in the page's main world, and its init scripts go through CDP.
+    expect(py).toContain("def patchright_main_world() -> None:");
+    expect(py).toContain("Page.addScriptToEvaluateOnNewDocument");
   });
 
-  it("keeps the challenge tab in front and stops Firefox from throttling its timers", () => {
+  it("keeps the challenge tab in front and gives Chromium a small memory footprint", () => {
     expect(py).toContain("await page.bring_to_front()");
-    expect(py).toContain('"dom.min_background_timeout_value": 10');
-    expect(py).toContain('"dom.timeout.enable_budget_timer_throttling": False');
-  });
-
-  it("hooks turnstile.render and delivers the solver token through the widget callback", () => {
-    const constant = (name: string): string => {
-      const start = py.indexOf(`${name} = `);
-      expect(start).toBeGreaterThan(-1);
-      const bodyStart = py.indexOf('"""', start) + 3;
-      const end = py.indexOf('"""', bodyStart);
-      return py.slice(bodyStart, end);
-    };
-    const hook = constant("TURNSTILE_HOOK_JS");
-    const inject = constant("INJECT_TOKEN_JS").replace("__TOKEN__", JSON.stringify("TOKEN-123"));
-    const doc = { querySelectorAll: () => [] };
-    class FakeObserver {
-      observe() {}
-      disconnect() {}
-    }
-    let tick: (() => void) | null = null;
-    const win: Record<string, unknown> = {
-      turnstile: { render: () => "widget" },
-    };
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval -- the sidecar's own script, run as it is written there
-    new Function("window", "document", "MutationObserver", "setInterval", "clearInterval", hook)(
-      win,
-      doc,
-      FakeObserver,
-      (fn: () => void) => {
-        tick = fn;
-        return 1;
-      },
-      () => {},
-    );
-    expect(tick).toBeTypeOf("function");
-    tick!();
-    const fired: string[] = [];
-    const opts = {
-      sitekey: "0x4AAAAAAADnPIDROrmt1Wwj",
-      action: "managed",
-      cData: "ray-123",
-      callback: (token: string) => fired.push(token),
-    };
-    (win.turnstile as { render: (target: string, options: unknown) => void }).render("#_ts_box", opts);
-    expect((win.__riftTsRenders as Array<{ opts: unknown }>)).toHaveLength(1);
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval -- the sidecar's own script, run as it is written there
-    const wrote = new Function("window", "document", `return (${inject})()`)(win, doc) as {
-      fields: number;
-      callbacks: string[];
-      submitted: boolean;
-      widgets: number;
-    };
-    expect(wrote.widgets).toBe(1);
-    expect(wrote.fields).toBe(0);
-    expect(wrote.submitted).toBe(false);
-    expect(wrote.callbacks).toContain("the Turnstile widget callback");
-    expect(fired).toEqual(["TOKEN-123"]);
-  });
-
-  it("reads the sitekey, action and cData from the render options and from a child frame URL", () => {
-    const constant = (name: string): string => {
-      const start = py.indexOf(`${name} = `);
-      expect(start).toBeGreaterThan(-1);
-      const bodyStart = py.indexOf('"""', start) + 3;
-      const end = py.indexOf('"""', bodyStart);
-      return py.slice(bodyStart, end);
-    };
-    const sitekeyScript = constant("TURNSTILE_SITEKEY_JS");
-    const win = {
-      __riftTsRenders: [
-        { opts: { sitekey: "0x4AAAAAAADnPIDROrmt1Wwj", action: "managed", cData: "ray-123" } },
-      ],
-    };
-    const doc = { querySelectorAll: () => [] };
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval -- the sidecar's own script, run as it is written there
-    const found = new Function("window", "document", `return (${sitekeyScript})()`)(win, doc) as {
-      sitekey?: string;
-      from?: string;
-      action?: string;
-      cdata?: string;
-    };
-    expect(found.sitekey).toBe("0x4AAAAAAADnPIDROrmt1Wwj");
-    expect(found.from).toBe("the Turnstile widget's own render options");
-    expect(found.action).toBe("managed");
-    expect(found.cdata).toBe("ray-123");
-    // The hooks are installed on the context (every document/frame), the page, and every open child frame.
-    expect(py).toContain("async def install_shadow_hook(page)");
-    expect(py).toContain("await context.add_init_script(script)");
-    expect(py).toContain("for place in [page] + _child_frames(page):");
-    expect(py).toContain("async def turnstile_sitekey(page) -> tuple[str, str, str, str]");
-    expect(py).toContain("for frame in _child_frames(page):");
-    expect(py).toContain("sitekey_from_url(frame.url or \"\")");
-    expect(py).toContain("await install_shadow_hook(self.page)");
-    // The solver gets the widget's own action and cData, and its failures are named EzSolver in the row.
-    expect(py).toContain("action=action, cdata=cdata");
-    expect(py).toContain("EzSolver returned a token in {spent} s, but the challenge stayed up");
-    expect(py).toContain("EzSolver is not answering");
-    expect(py).toContain("EzSolver was not asked: no Turnstile sitekey was found");
+    expect(py).toContain('launch["args"] = ["--disable-dev-shm-usage", "--disable-gpu"]');
+    expect(py).toContain('if not headless:\n        launch["args"].append("--window-size=1280,800")');
+    expect(py).not.toContain("firefox_user_prefs");
   });
 });

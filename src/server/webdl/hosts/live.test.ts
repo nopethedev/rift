@@ -1,8 +1,8 @@
 /**
- * Live host adapters: the real source link, the real Camoufox browser, the real host page, the real adapter, and the first
+ * Live host adapters: the real source link, the real Chromium browser, the real host page, the real adapter, and the first
  * 64 KB of the media it found.
  *
- * Opt-in only: `WEB_DL_LIVE=1 CAMOUFOX_PYTHON=… npx vitest run src/server/webdl/hosts/live.test.ts`. Without WEB_DL_LIVE every
+ * Opt-in only: `WEB_DL_LIVE=1 WEB_DL_PYTHON=… npx vitest run src/server/webdl/hosts/live.test.ts`. Without WEB_DL_LIVE every
  * test is skipped, so `npm test` stays green on CI, where there is no browser and no host access.
  *
  * A host that is blocked or unreachable is reported as skipped with its reason, never as a pass: this file proves what it

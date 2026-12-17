@@ -1,7 +1,7 @@
 /**
  * The size of the box the browser must fit in, checked before the first browser starts.
  *
- * A headed Camoufox under Xvfb dies with SIGKILL on a small container: either the memory limit is too low for one browser,
+ * A headed Chromium browser under Xvfb dies with SIGKILL on a small container: either the memory limit is too low for one browser,
  * or `/dev/shm` is the Docker default of 64 MB. Both look the same from the outside ("the browser did not finish", "exited
  * without a result"), so the downloader reads the real numbers first and fails the row at once with the fix.
  */
@@ -54,7 +54,7 @@ export interface BrowserNeed {
 }
 
 /**
- * What one browser needs: a headed Camoufox about 1.5 GB and 512 MB of shm, a headless one less. Only the headed browser
+ * What one browser needs: a headed Chromium browser about 1.2 GB and 512 MB of shm, a headless one less. Only the headed browser
  * needs the large `/dev/shm`: that is the case the owner hit, and a headless browser in a 64 MB shm still runs.
  */
 export const browserNeed = (headless: boolean): BrowserNeed =>
