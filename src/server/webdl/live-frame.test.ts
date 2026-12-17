@@ -240,49 +240,40 @@ describe("the sidecar draws and reports", () => {
     expect(goto).toBeGreaterThan(solved);
   });
 
-  it("keeps closed shadow roots reachable for the click solver", () => {
-    const start = py.indexOf("SHADOW_HOOK_JS = ");
-    expect(start).toBeGreaterThan(-1);
-    const bodyStart = py.indexOf('"""', start) + 3;
-    const bodyEnd = py.indexOf('"""', bodyStart);
-    const hook = py.slice(bodyStart, bodyEnd);
-    const iframe = {
-      src: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/f/ov2/av0/rch/0x4AAAAAAABkMYinukE8n7X-/auto/fbE/new/normal?lang=auto",
-    };
-    const root = {
-      querySelectorAll: (selector: string) => (selector === "iframe" ? [iframe] : []),
-    };
-    const win: Record<string, unknown> = {};
-    const doc = { querySelectorAll: () => [] };
-    const Element = function () {} as unknown as {
-      new (): { attachShadow: (init: { mode: string }) => unknown };
-      prototype: { attachShadow: (init: { mode: string }) => unknown };
-    };
-    Element.prototype.attachShadow = () => root;
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval -- the sidecar's own script, run as it is written there
-    new Function("window", "document", "Element", hook)(win, doc, Element);
-    const created = new Element().attachShadow({ mode: "closed" });
-    expect(created).toBe(root);
-    expect(win.__riftShadowRoots as unknown[]).toContain(root);
-    expect(win.__riftDeepAll).toBeTypeOf("function");
+  it("does not patch page DOM from init scripts (no unlockShadowRoot, attachShadow or turnstile.render hook)", () => {
+    // Playwright's locators and querySelectorAll pierce closed shadow roots, so the finder needs no page hook.
+    // Forcing closed shadow roots open or wrapping attachShadow/turnstile.render is visible to Cloudflare.
+    expect(py).not.toContain("SHADOW_HOOK_JS");
+    expect(py).not.toContain("TURNSTILE_HOOK_JS");
+    expect(py).not.toContain("Element.prototype.attachShadow");
+    expect(py).not.toContain("__riftShadowHook");
+    expect(py).not.toContain("__riftTurnstileHook");
+    expect(py).not.toContain('load_js_script("patches/unlockShadowRoot.js")');
+    expect(py).not.toContain("install_shadow_hook(");
+    expect(py).toContain("class RiftClickSolver(ClickSolver)");
+    expect(py).toContain("self._prepare_called = True");
+    expect(py).toContain("await checkbox_in_place(frame)");
+    expect(py).toContain(`search_shadow_root_elements(framework, frame, 'input[type="checkbox"]', timeout=0.5)`);
   });
 
   it("asks playwright-captcha's ClickSolver for Turnstile and interstitial pages and respects the solver switches", () => {
-    expect(py).toContain("SHADOW_HOOK_JS");
-    expect(py).toContain("async def install_shadow_hook(page)");
-    expect(py).toContain("window.__riftDeepAll");
     expect(py).toContain("def solver_off()");
     const off = py.slice(py.indexOf("def solver_off()"), py.indexOf("class _SolverLogHandler"));
     expect(off).toContain('"WEB_DL_SOLVER"');
     expect(off).toContain('"WEB_DL_CFSOLVE"');
-    expect(py).toContain("from playwright_captcha import CaptchaType, ClickSolver, FrameworkType");
+    expect(py).toContain("from playwright_captcha import CaptchaType, FrameworkType");
+    expect(py).toContain("from playwright_captcha import ClickSolver");
     expect(py).toContain("CaptchaType.CLOUDFLARE_TURNSTILE");
     expect(py).toContain("CaptchaType.CLOUDFLARE_INTERSTITIAL");
     expect(py).toContain("FrameworkType.PATCHRIGHT if BROWSER_KIND[0] == \"patchright\" else FrameworkType.PLAYWRIGHT");
-    expect(py).toContain("async with ClickSolver(framework=framework, page=page, max_attempts=1, attempt_delay=1) as solver:");
+    expect(py).toContain("async with Solver(framework=framework, page=page, max_attempts=1, attempt_delay=1) as solver:");
+    expect(py).toContain("checkbox_click_attempts=1");
+    expect(py).not.toContain("checkbox_click_attempts=2");
     expect(py).toContain("solver.solve_captcha(");
     const api = py.slice(py.indexOf("async def run_api_main"));
-    expect(api).toContain("install_shadow_hook(page)");
+    expect(api).toContain("prepare_click_solver(page)");
+    expect(api).toContain("open_solver_context(launch, profile_dir, api_context)");
+    expect(api).toContain("log_solver_browser(page, launch, profile_dir)");
     const solve = py.slice(py.indexOf("async def solve_challenge("));
     expect(solve).toContain("if await challenge_present(page):");
     expect(solve).not.toContain("if await challenge_present(page) and not await has_clearance(page):");
@@ -295,6 +286,37 @@ describe("the sidecar draws and reports", () => {
     // Patchright's evaluate must run in the page's main world, and its init scripts go through CDP.
     expect(py).toContain("def patchright_main_world() -> None:");
     expect(py).toContain("Page.addScriptToEvaluateOnNewDocument");
+  });
+
+  it("clicks the tick box once per challenge, only while the checkbox is shown, and stops on a respawn", () => {
+    expect(py).toContain("WIDGET_READY_WAIT_S = 12.0");
+    expect(py).toContain("WIDGET_STUCK_TEXT = \"stuck looping\"");
+    expect(py).toContain("WIDGET_CHECKBOX_TEXT = \"verify you are human\"");
+    expect(py).toContain("class WidgetWatcher");
+    expect(py).toContain("widget respawned after the click");
+    expect(py).toContain("failed verification; not clicking again");
+    expect(py).toContain("post-click spinner");
+    expect(py).toContain("Stuck looping?");
+    expect(py).toContain("def widget_click_record(page)");
+    expect(py).toContain("reset_widget_click_record(page)");
+    const loop = py.slice(py.indexOf("async def click_tick_box_until_cleared("), py.indexOf("async def click_solve("));
+    expect(loop).toContain("at most once");
+    expect(loop).toContain("watcher.clicked and watcher.respawned()");
+    expect(loop).not.toContain("TICK_BOX_RETRY_S");
+    expect(loop).not.toContain("next_click_at");
+  });
+
+  it("uses a per-host profile, logs browser facts and checks the host clock", () => {
+    expect(py).toContain("WEB_DL_PROFILE_DIR");
+    expect(py).toContain("webdl-profiles");
+    expect(py).toContain("def solver_profile_dir(origin_url: str)");
+    expect(py).toContain("launch_persistent_context(user_data_dir");
+    expect(py).toContain("not shared with VNC calibration");
+    expect(py).toContain("navigator.webdriver");
+    expect(py).toContain("HeadlessChrome");
+    expect(py).toContain("def check_clock_skew(response)");
+    expect(py).toContain("host clock is");
+    expect(py).toContain("WEB_DL_HEADLESS=false");
   });
 
   it("keeps the challenge tab in front and gives Chromium a small memory footprint", () => {

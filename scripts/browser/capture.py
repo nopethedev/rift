@@ -22,8 +22,10 @@ is reported.
   {"type":"calibrate","phase":"waiting|clicked|rejected|timeout|browser","url":...}   (live calibration session)
   {"type":"calibration","used":"challenge|extract","url":...}                 (a saved click was applied)
 
-The browser is never given the user's real identity: this is a fresh, throwaway profile per run. Exit code 0 means the
-capture finished (a stream may still be missing); anything else is a sidecar failure.
+The browser is never given the user's real identity. The source API solver reuses one Chromium profile per source host
+(under DATA_DIR/webdl-profiles by default, or WEB_DL_PROFILE_DIR) so clearance cookies and the fingerprint stay stable
+between tries; all other flows use a fresh context. Exit code 0 means the capture finished (a stream may still be
+missing); anything else is a sidecar failure.
 
 Install (optional, see docs/DOWNLOADER.md):
   python3 -m pip install playwright-captcha patchright playwright
@@ -44,6 +46,8 @@ import sys
 import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
 
 # Query names that carry a credential. A source URL is shown to the owner (row, frame label, error, log), so the value
@@ -355,118 +359,9 @@ POINTER_JS = """
 """.replace("__R__", str(POINTER_RADIUS)).replace("__S__", str(POINTER_STROKE))
 
 
-# Cloudflare's managed challenge draws its Turnstile widget inside a closed shadow root: the page's light DOM then has no
-# iframe and no `cf-turnstile-response` field. This hook runs before any page script and keeps a reference to every
-# shadow root the page creates (closed ones included), plus a deep query helper the other scripts use. It does not
-# change the mode the page asked for.
-SHADOW_HOOK_JS = """
-(() => {
-  if (window.__riftShadowHook) return;
-  window.__riftShadowHook = true;
-  const roots = [];
-  window.__riftShadowRoots = roots;
-  const orig = Element.prototype.attachShadow;
-  if (typeof orig === 'function') {
-    Element.prototype.attachShadow = function(init) {
-      const root = orig.call(this, init);
-      try { if (root && roots.indexOf(root) < 0) roots.push(root); } catch (e) {}
-      return root;
-    };
-  }
-  window.__riftDeepAll = (selector, start) => {
-    const out = [];
-    const seen = new Set();
-    const visit = (root) => {
-      if (!root || seen.has(root)) return;
-      seen.add(root);
-      try {
-        for (const el of root.querySelectorAll(selector)) out.push(el);
-      } catch (e) {}
-      let all = [];
-      try { all = root.querySelectorAll('*'); } catch (e) {}
-      for (const el of all) {
-        if (el && el.shadowRoot) visit(el.shadowRoot);
-      }
-    };
-    visit(start || document);
-    for (const root of roots) {
-      // A shadow root whose host was removed from the page is gone: its old iframe must not keep a challenge alive.
-      try { if (root && root.host && root.host.isConnected === false) continue; } catch (e) {}
-      visit(root);
-    }
-    return out;
-  };
-})();
-"""
-
-# Cloudflare's managed challenge submits the token through the callback passed to `window.turnstile.render()`; the hidden
-# `cf-turnstile-response` field is never read and there is no form or `data-callback` attribute. This hook runs before any
-# page script, catches the Turnstile SDK's `api.js?onload=<name>` callback, and wraps `turnstile.render` so every render
-# call (with its callback, sitekey, action and cData) is kept for the token injector and the sitekey reader.
-TURNSTILE_HOOK_JS = r"""
-(() => {
-  if (window.__riftTurnstileHook) return;
-  window.__riftTurnstileHook = true;
-  window.__riftTsRenders = window.__riftTsRenders || [];
-  const wrapRender = () => {
-    try {
-      const t = window.turnstile;
-      if (!t || typeof t.render !== 'function' || t.render.__riftWrapped) return false;
-      const orig = t.render;
-      t.render = function(target, opts) {
-        try { window.__riftTsRenders.push({ target: String(target), opts: opts || null }); } catch (e) {}
-        return orig.apply(this, arguments);
-      };
-      t.render.__riftWrapped = true;
-      return true;
-    } catch (e) { return false; }
-  };
-  const seen = new Set();
-  const hookScript = (el) => {
-    try {
-      if (!el || el.tagName !== 'SCRIPT') return;
-      const src = String(el.src || (el.getAttribute ? el.getAttribute('src') : '') || '');
-      if (!/challenges\.cloudflare\.com\/turnstile\/v0\//.test(src) || !/[?&]onload=/.test(src)) return;
-      if (seen.has(src)) return;
-      seen.add(src);
-      const m = /[?&]onload=([^&#]+)/.exec(src);
-      const name = m ? decodeURIComponent(m[1]) : '';
-      if (name && typeof window[name] === 'function' && !window[name].__riftWrapped) {
-        const orig = window[name];
-        const wrapped = function() {
-          wrapRender();
-          return orig.apply(this, arguments);
-        };
-        wrapped.__riftWrapped = true;
-        try { window[name] = wrapped; } catch (e) {}
-      }
-    } catch (e) {}
-  };
-  try {
-    const scan = (root) => {
-      try { if (root && root.querySelectorAll) root.querySelectorAll('script').forEach(hookScript); } catch (e) {}
-    };
-    scan(document);
-    const mo = new MutationObserver((muts) => {
-      for (const m of muts) {
-        for (const n of m.addedNodes || []) {
-          if (n && n.nodeType === 1) {
-            if (n.tagName === 'SCRIPT') hookScript(n);
-            scan(n);
-          }
-        }
-        if (m.type === 'attributes' && m.target && m.target.tagName === 'SCRIPT') hookScript(m.target);
-      }
-    });
-    mo.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
-  } catch (e) {}
-  let tries = 0;
-  const timer = setInterval(() => {
-    tries += 1;
-    if (wrapRender() || tries > 240) clearInterval(timer);
-  }, 250);
-})();
-"""
+# No page-script hooks are installed: playwright's own locators and querySelectorAll pierce closed shadow roots, so
+# forcing shadow roots open (the library's unlockShadowRoot.js) or wrapping attachShadow / turnstile.render is not
+# needed and is visible to Cloudflare's anti-bot checks.
 
 
 async def add_init_script(page, script: str) -> None:
@@ -498,58 +393,6 @@ async def install_pointer(page) -> None:
         await page.evaluate(POINTER_JS)
     except Exception:  # noqa: BLE001 - a missing ring must never stop a capture
         pass
-
-
-_SHADOW_SCRIPTS: tuple[str, ...] | None = None
-
-
-async def shadow_scripts() -> tuple[str, ...]:
-    """The scripts a document gets before its own code where page init scripts apply: the library's unlock plus our hooks."""
-    global _SHADOW_SCRIPTS
-    if _SHADOW_SCRIPTS is not None:
-        return _SHADOW_SCRIPTS
-    scripts: list[str] = []
-    try:
-        from playwright_captcha.utils.js_script import load_js_script
-
-        unlock = await load_js_script("patches/unlockShadowRoot.js")
-        if unlock:
-            scripts.append(unlock)
-    except Exception:  # noqa: BLE001 - the package may be missing; our own hook still runs
-        pass
-    scripts.extend((SHADOW_HOOK_JS, TURNSTILE_HOOK_JS))
-    _SHADOW_SCRIPTS = tuple(scripts)
-    return _SHADOW_SCRIPTS
-
-
-async def install_frame_hooks(page) -> None:
-    """Run the shadow-root and Turnstile hooks in the page and every child frame that is open now."""
-    scripts = await shadow_scripts()
-    for place in [page] + _child_frames(page):
-        for script in scripts:
-            try:
-                await place.evaluate(script)
-            except Exception:  # noqa: BLE001 - a frame mid-navigation has no document yet
-                pass
-
-
-async def install_shadow_hook(page) -> None:
-    """Install the shadow-root and Turnstile hooks in the page context and every child frame.
-
-    A page-level init script runs in the page and its same-site frames before their own scripts. A cross-site challenge
-    frame (an out-of-process iframe) can miss the page CDP script, so the tick-box finder also uses the library's own
-    search_shadow_root_elements path. The immediate evaluate covers documents already open. playwright-captcha's own
-    unlockShadowRoot.js is installed here too: its Patchright prepare() adds that script through a CDP session and
-    detaches the session at once, which removes the script, so the library's own closed-shadow-root unlock never
-    reaches the challenge document.
-    """
-    scripts = await shadow_scripts()
-    for script in scripts:
-        try:
-            await add_init_script(page, script)
-        except Exception:  # noqa: BLE001 - a page that refuses the hook still runs the light-DOM path
-            pass
-    await install_frame_hooks(page)
 
 
 # Where the ring last sat, as a fraction of the frame. It is only ever written from a position the browser itself
@@ -777,6 +620,148 @@ def launch_context(launch: dict, extra: dict | None = None) -> dict:
     return options
 
 
+async def log_solver_browser(page, launch: dict, profile_dir: str = "") -> None:
+    """One line per browser start: headed/headless, engine, launch args, the real user agent and navigator.webdriver.
+
+    Cloudflare sees all of these. The line makes the difference between a headed Patchright browser and a headless
+    Playwright fallback (HeadlessChrome in the UA, webdriver true) visible in the row's log.
+    """
+    headless = bool((launch or {}).get("headless", True))
+    args = list((launch or {}).get("args") or [])
+    channel = "chromium" if BROWSER_KIND[0] == "patchright" and headless else "default"
+    try:
+        facts = await page.evaluate(
+            "() => ({ua: navigator.userAgent, webdriver: navigator.webdriver, platform: navigator.platform, "
+            "languages: (navigator.languages || []).slice(0, 3), "
+            "timezone: (Intl.DateTimeFormat().resolvedOptions().timeZone || '')})"
+        )
+    except Exception:  # noqa: BLE001 - a page mid-navigation still logs the launch facts
+        facts = {}
+    facts = facts if isinstance(facts, dict) else {}
+    ua = str(facts.get("ua") or "")
+    webdriver = facts.get("webdriver")
+    mode = "headed" if not headless else "headless"
+    log(
+        f"solver: browser start: {BROWSER_NOTE[0]} ({mode}), channel={channel}, args={args}, "
+        f"locale={(launch or {}).get('locale') or JOB.get('locale') or 'en-US'}, ua=\"{ua}\", "
+        f"webdriver={webdriver}, platform={facts.get('platform') or '?'}, timezone={facts.get('timezone') or '?'}"
+    )
+    if headless:
+        log(
+            "solver: browser is headless; Cloudflare often ignores tick-box clicks from a headless browser "
+            "(set WEB_DL_HEADLESS=false for a headed browser)"
+        )
+    else:
+        log("solver: browser is headed (WEB_DL_HEADLESS=false)")
+    if "HeadlessChrome" in ua:
+        log(
+            "solver: warning: the user agent contains HeadlessChrome; run headed (WEB_DL_HEADLESS=false) "
+            "so Cloudflare does not see a headless browser"
+        )
+    if BROWSER_KIND[0] == "playwright" or webdriver is True:
+        log(
+            f"solver: warning: stock Playwright fallback or navigator.webdriver={webdriver} is visible; "
+            "Patchright hides navigator.webdriver, stock Playwright does not"
+        )
+    if profile_dir:
+        log(f"solver: profile {profile_dir} (stable per host; reused between tries, not shared with VNC calibration)")
+
+
+def solver_profile_root() -> str:
+    """The folder that holds per-host solver profiles (WEB_DL_PROFILE_DIR wins, else DATA_DIR/webdl-profiles)."""
+    raw = (os.environ.get("WEB_DL_PROFILE_DIR") or "").strip()
+    if raw:
+        return os.path.abspath(raw)
+    data = (os.environ.get("DATA_DIR") or "").strip()
+    if data:
+        return os.path.join(os.path.abspath(data), "webdl-profiles")
+    return os.path.abspath(os.path.join(os.getcwd(), "data", "webdl-profiles"))
+
+
+def solver_profile_dir(origin_url: str) -> str:
+    """A stable Chromium profile directory for one source host (not shared with the VNC calibration browser)."""
+    host = (urlsplit(str(origin_url or "")).hostname or "default").lower()
+    safe = re.sub(r"[^a-z0-9._-]", "_", host) or "default"
+    return os.path.join(solver_profile_root(), safe)
+
+
+@asynccontextmanager
+async def open_solver_context(launch: dict, user_data_dir: str, context_options: dict):
+    """A browser context for the source API solver, with a stable per-host profile when Chromium can open it.
+
+    Patchright first, stock Playwright as the fallback (same order as open_browser). The persistent profile keeps
+    Cloudflare's clearance cookies and the browser fingerprint stable between tries. If the profile directory is
+    locked or Chromium refuses it, the run says so and falls back to a fresh context instead of failing the attempt.
+    """
+    headless = bool(launch.get("headless", True))
+    args = list(launch.get("args") or [])
+    proxy = proxy_settings(launch.get("proxy"))
+    options = dict(context_options)
+    options.update({"headless": headless, "args": args})
+    if proxy:
+        options["proxy"] = proxy
+    errors: list[str] = []
+    if user_data_dir:
+        try:
+            os.makedirs(user_data_dir, exist_ok=True)
+        except Exception as e:  # noqa: BLE001 - a read-only profile dir falls back to a fresh context
+            errors.append(f"profile dir {user_data_dir}: {type(e).__name__}: {str(e).splitlines()[0][:120]}")
+    if user_data_dir and not errors:
+        for kind in ("patchright", "playwright"):
+            try:
+                if kind == "patchright":
+                    from patchright.async_api import async_playwright
+                else:
+                    from playwright.async_api import async_playwright
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{kind} import failed: {type(e).__name__}: {e}")
+                continue
+            driver = await async_playwright().start()
+            engine_options = dict(options)
+            # Patchright in headless mode uses the full Chromium build (new headless), as in open_browser.
+            if kind == "patchright" and headless:
+                engine_options["channel"] = "chromium"
+            try:
+                context = await driver.chromium.launch_persistent_context(user_data_dir, **engine_options)
+            except Exception as e:  # noqa: BLE001 - a locked or broken profile falls through to a fresh context
+                errors.append(f"{kind} profile launch failed: {type(e).__name__}: {str(e).splitlines()[0][:160]}")
+                try:
+                    await driver.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            BROWSER_KIND[0] = kind
+            BROWSER_NOTE[0] = f"{kind} chromium"
+            if kind == "patchright":
+                patchright_main_world()
+            note = f" after a fallback ({'; '.join(errors)})" if errors else ""
+            log(f"browser: {kind} chromium started with the persistent profile{note}")
+            try:
+                yield context
+            finally:
+                try:
+                    await context.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    await driver.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        log("browser: the persistent profile could not be opened; using a fresh context: " + "; ".join(errors))
+    elif errors:
+        log("browser: no persistent profile; using a fresh context: " + "; ".join(errors))
+    async with open_browser(launch) as browser:
+        context = await browser.new_context(**context_options)
+        try:
+            yield context
+        finally:
+            try:
+                await context.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 # No browser addon is loaded: the Chromium browser uses playwright-captcha's ClickSolver instead.
 
 
@@ -948,7 +933,7 @@ async def challenge_kind(page) -> str:
             continue
     for frame in _child_frames(page):
         url = (frame.url or "").lower()
-        if "challenges.cloudflare.com" in url or "turnstile" in url or "hcaptcha.com" in url:
+        if "challenges.cloudflare.com" in url or "/cdn-cgi/challenge-platform/" in url or "turnstile" in url or "hcaptcha.com" in url:
             return "widget"
     # A widget inside a closed shadow root is invisible to the light-DOM selectors above.
     try:
@@ -1699,9 +1684,6 @@ async def tick_present(page) -> bool:
 TURNSTILE_PENDING_JS = """
 () => {
   const deep = (selector) => {
-    try {
-      if (typeof window.__riftDeepAll === 'function') return window.__riftDeepAll(selector);
-    } catch (e) {}
     try { return [...document.querySelectorAll(selector)]; } catch (e) { return []; }
   };
   const fields = deep("input[name='cf-turnstile-response'], textarea[name='cf-turnstile-response']");
@@ -1861,23 +1843,36 @@ class _SolverLogHandler(logging.Handler):
             pass
 
 
-# The ClickSolver prepared before the page navigates, keyed by page. The library's prepare() installs its
-# closed-shadow-root init script; creating the solver after the challenge page has loaded means that script never ran
-# on that document. The API flow creates it before page.goto and keeps it open for the whole page.
+# The ClickSolver prepared before the page navigates, keyed by page. It lives for the whole page, but its prepare()
+# is overridden: the stock prepare() injects unlockShadowRoot.js, which forces every closed shadow root open and is
+# visible to Cloudflare. Playwright's locators and query_selector_all already reach the checkbox inside closed shadow
+# roots, so the library works without that script. One prepared solver makes at most one click.
 PAGE_SOLVERS: dict[int, object] = {}
 
 
+def click_solver_class():
+    """The ClickSolver class used here: same solver, but prepare() installs no DOM patch."""
+    from playwright_captcha import ClickSolver
+
+    class RiftClickSolver(ClickSolver):
+        async def prepare(self) -> None:
+            self._prepare_called = True
+
+    return RiftClickSolver
+
+
 async def prepare_click_solver(page) -> object | None:
-    """Create and enter playwright-captcha's ClickSolver before the page starts navigating."""
+    """Create and enter the click solver before the page starts navigating."""
     if solver_off():
         return None
     try:
-        from playwright_captcha import ClickSolver, FrameworkType
+        from playwright_captcha import FrameworkType
+        Solver = click_solver_class()
     except Exception as e:  # noqa: BLE001 - a missing package is a sentence in the row
         log(f"solver: playwright-captcha is not installed ({type(e).__name__}: {str(e).splitlines()[0][:160]})")
         return None
     framework = FrameworkType.PATCHRIGHT if BROWSER_KIND[0] == "patchright" else FrameworkType.PLAYWRIGHT
-    solver = ClickSolver(framework=framework, page=page, max_attempts=1, attempt_delay=1)
+    solver = Solver(framework=framework, page=page, max_attempts=1, attempt_delay=1)
     try:
         await solver.__aenter__()
     except Exception as e:  # noqa: BLE001 - a solver that cannot prepare leaves the real-mouse loop
@@ -1890,12 +1885,13 @@ async def prepare_click_solver(page) -> object | None:
         except Exception:  # noqa: BLE001
             pass
     PAGE_SOLVERS[id(page)] = solver
-    log(f"solver: prepared before navigation ({framework.value}, {BROWSER_NOTE[0]}, {browser_mode()})")
+    log(f"solver: prepared before navigation ({framework.value}, {BROWSER_NOTE[0]}, {browser_mode()}; no shadow-root DOM patch)")
     return solver
 
 
 async def close_click_solver(page) -> None:
     """Close the prepared ClickSolver for this page, if one is open."""
+    reset_widget_click_record(page)
     solver = PAGE_SOLVERS.pop(id(page), None)
     if solver is None:
         return
@@ -1905,35 +1901,300 @@ async def close_click_solver(page) -> None:
         pass
 
 
-# The real-mouse loop that follows playwright-captcha's ClickSolver on a Cloudflare interstitial with a tick box.
-# A tick box that mounts late is looked for every half second; after each press the page gets a few seconds to clear.
-TICK_BOX_FIRST_WAIT_S = 0.8
-TICK_BOX_RETRY_S = 3.0
-TICK_BOX_POLL_S = 0.35
+# The tick-box widget watcher. A Cloudflare managed challenge shows a spinner, then the tick box, then (after a click)
+# another spinner. A click is sent only while the checkbox is actually shown (never on the spinner), at most once per
+# challenge. A respawn (new iframe/document, fresh spinner then checkbox) after the click is a failed verification:
+# it is logged and never clicked again.
+WIDGET_POLL_S = 0.35
+WIDGET_READY_WAIT_S = 12.0
+WIDGET_STUCK_TEXT = "stuck looping"
+WIDGET_CHECKBOX_TEXT = "verify you are human"
 
-# The tick box itself, read through closed shadow roots when the page has them: a checkbox or a role=checkbox, in
-# frame-local CSS pixels. The frame helpers later map this point onto the page.
-TICK_BOX_JS = r"""
-() => {
-  const deep = (selector) => {
-    try { if (typeof window.__riftDeepAll === 'function') return window.__riftDeepAll(selector); } catch (e) {}
-    try { return [...document.querySelectorAll(selector)]; } catch (e) { return []; }
-  };
-  const shown = (el) => {
-    const r = el.getBoundingClientRect();
-    const s = window.getComputedStyle(el);
-    return r.width >= 4 && r.height >= 4 && s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
-  };
-  for (const selector of ["input[type='checkbox']", "[role='checkbox']"]) {
-    for (const el of deep(selector)) {
-      if (!shown(el)) continue;
-      const r = el.getBoundingClientRect();
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, tag: el.tagName.toLowerCase(), id: el.id || '', cls: String(el.className || '').slice(0, 80) };
-    }
+CHECKBOX_VISIBLE_JS = """
+el => {
+  let opacity = 1;
+  let node = el;
+  for (let i = 0; node && i < 30; i++) {
+    const s = getComputedStyle(node);
+    opacity *= parseFloat(s.opacity || '1');
+    if (s.display === 'none' || s.visibility === 'hidden') return {hidden: true, opacity};
+    node = node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
   }
-  return null;
+  const r = el.getBoundingClientRect();
+  return {hidden: false, opacity, w: r.width, h: r.height};
 }
 """
+
+
+def _checkbox_label(info: dict | None) -> str:
+    """A short name for the checkbox element in the log."""
+    info = info if isinstance(info, dict) else {}
+    tag = str(info.get("tag") or "checkbox")
+    ident = str(info.get("id") or "")
+    return f"{tag}#{ident}" if ident else tag
+
+
+async def checkbox_in_place(place) -> dict | None:
+    """The checkbox actually shown in a frame or page, or None. Locators pierce closed shadow roots: no page hook."""
+    for selector in ("input[type='checkbox']", "[role='checkbox']"):
+        try:
+            locator = place.locator(selector).first
+            if await locator.count() == 0 or not await locator.is_visible():
+                continue
+            box = await locator.bounding_box()
+            if not box or box["width"] < 4 or box["height"] < 4:
+                continue
+            style = await locator.evaluate(CHECKBOX_VISIBLE_JS)
+            if not isinstance(style, dict) or style.get("hidden") or float(style.get("opacity", 1.0)) <= 0.01:
+                continue
+            info = await locator.evaluate("el => ({tag: el.tagName.toLowerCase(), id: el.id || ''})")
+            return {
+                "x": float(box["x"]) + float(box["width"]) / 2,
+                "y": float(box["y"]) + float(box["height"]) / 2,
+                "frame": place,
+                "element": _checkbox_label(info),
+                "box": box,
+            }
+        except Exception:  # noqa: BLE001 - a frame mid-navigation or a detached checkbox
+            continue
+    return None
+
+
+async def text_visible(place, needle: str) -> bool:
+    """True when the text is visible in this page/frame (Playwright text locators pierce closed shadow roots)."""
+    try:
+        locator = place.get_by_text(needle, exact=False).first
+        return await locator.count() > 0 and await locator.is_visible()
+    except Exception:  # noqa: BLE001 - a frame mid-navigation has no text
+        return False
+
+
+def widget_frames(page) -> list:
+    """Child frames that hold a Cloudflare Turnstile/challenge widget."""
+    out = []
+    for frame in _child_frames(page):
+        url = (frame.url or "").lower()
+        if "challenges.cloudflare.com" in url or "/cdn-cgi/challenge-platform/" in url or "turnstile" in url:
+            out.append(frame)
+    return out
+
+
+async def frame_doc_origin(frame) -> float | None:
+    """The document's own start time, read only. A new value means a new document (a widget respawn or navigation)."""
+    try:
+        value = await frame.evaluate("() => performance.timeOrigin")
+        return float(value) if value else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def running_animations(place) -> int:
+    try:
+        value = await place.evaluate(
+            "() => (document.getAnimations ? document.getAnimations().filter((a) => a.playState === 'running').length : 0)"
+        )
+        return int(value or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+async def widget_snapshot(page) -> dict:
+    """What the challenge widget shows now: spinner, checkbox, stuck or none. Read-only; injects no page scripts."""
+    raw_frames = widget_frames(page)[:4]
+    frames = []
+    for frame in raw_frames:
+        try:
+            if frame.is_detached():
+                continue
+        except Exception:  # noqa: BLE001
+            pass
+        frames.append(frame)
+    entries = []
+    widget_keys = []
+    checkbox = None
+    stuck = await text_visible(page, WIDGET_STUCK_TEXT)
+    for frame in frames:
+        label = await text_visible(frame, WIDGET_CHECKBOX_TEXT)
+        stuck = stuck or await text_visible(frame, WIDGET_STUCK_TEXT)
+        target = await checkbox_in_place(frame)
+        anims = await running_animations(frame) if target is not None and not label else 0
+        if target is not None and (label or anims <= 0):
+            state = "checkbox"
+            if checkbox is None:
+                checkbox = target
+        else:
+            state = "spinner"
+        origin = await frame_doc_origin(frame)
+        key = (id(frame), origin)
+        if origin is not None:
+            widget_keys.append(key)
+        entries.append({"key": key, "state": state, "label": label, "anims": anims})
+    if not raw_frames:
+        main_label = await text_visible(page, WIDGET_CHECKBOX_TEXT)
+        stuck = stuck or await text_visible(page, WIDGET_STUCK_TEXT)
+        target = await checkbox_in_place(page.main_frame)
+        anims = await running_animations(page.main_frame) if target is not None and not main_label else 0
+        if target is not None and (main_label or anims <= 0):
+            checkbox = target
+            state = "checkbox"
+        elif target is not None:
+            state = "spinner"
+        else:
+            state = "none"
+            try:
+                current = await page_state(page)
+                if current is not None and (challenge_words(current) or blocked_page_mark(current)):
+                    state = "spinner"
+            except Exception:  # noqa: BLE001 - a page mid-navigation has no state
+                state = "none"
+        entries.append(
+            {
+                "key": (id(page.main_frame), await frame_doc_origin(page.main_frame)),
+                "state": state,
+                "label": main_label,
+                "anims": anims,
+            }
+        )
+    if stuck:
+        overall = "stuck"
+    elif checkbox is not None:
+        overall = "checkbox"
+    elif entries or raw_frames:
+        overall = "spinner"
+    else:
+        overall = "none"
+    return {
+        "state": overall,
+        "keys": tuple(entry["key"] for entry in entries if entry["key"][1] is not None),
+        "widget_keys": tuple(widget_keys),
+        "entries": entries,
+        "checkbox": checkbox,
+        "stuck": stuck,
+    }
+
+
+def widget_click_record(page) -> dict:
+    """How many clicks this page's current challenge has already had (kept across solve_challenge calls on the page)."""
+    record = getattr(page, "_rift_widget_clicks", None)
+    if record is None:
+        record = {"clicks": 0, "respawns": 0}
+        try:
+            setattr(page, "_rift_widget_clicks", record)
+        except Exception:  # noqa: BLE001 - a page that drops attributes still shares this dict
+            pass
+    return record
+
+
+def reset_widget_click_record(page) -> None:
+    try:
+        delattr(page, "_rift_widget_clicks")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class WidgetWatcher:
+    """Watch one challenge widget and log every state change; one click per challenge, never after a respawn."""
+
+    def __init__(self, page, rng: random.Random):
+        self.page = page
+        self.rng = rng
+        self.state = ""
+        self.last_label = ""
+        self.keys: tuple = ()
+        self.checkbox: dict | None = None
+        self.respawns = 0
+        self.clicked = False
+        self.click_pending = False
+        self.click_keys: tuple = ()
+        self.saw_widget = False
+        self.stuck_logged = False
+        self.record = widget_click_record(page)
+
+    async def poll(self) -> dict:
+        snap = await widget_snapshot(self.page)
+        self._note(snap)
+        return snap
+
+    def _note(self, snap: dict) -> None:
+        self.state = str(snap.get("state") or "")
+        self.checkbox = snap.get("checkbox")
+        widget_keys = tuple(snap.get("widget_keys") or ())
+        if widget_keys:
+            self.saw_widget = True
+        # A widget challenge is identified by its own frames. Once one was seen, a main-frame key is not a new
+        # generation: a cleared page (the endpoint's JSON) is not a respawn, and an iframe gap is not one either.
+        keys = widget_keys if self.saw_widget else tuple(snap.get("keys") or ())
+        post_click = self.clicked or self.click_pending
+        if post_click and keys:
+            if not self.click_keys:
+                self.click_keys = keys
+            elif keys != self.click_keys:
+                # A respawn is a new frame/document key that was not there at click time. A frame leaving the tuple
+                # (old iframe removed after the new one mounted) only updates the baseline and is not a new respawn.
+                if set(keys) - set(self.click_keys):
+                    self.respawns += 1
+                    self.record["respawns"] = int(self.record.get("respawns", 0)) + 1
+                    log(
+                        f"solver: widget respawned after the click (respawn {self.respawns}: new challenge frame/document) — "
+                        "failed verification; not clicking again"
+                    )
+                self.click_keys = keys
+        self.keys = keys
+        state = self.state
+        if state == "stuck" and not self.stuck_logged:
+            self.stuck_logged = True
+            log('solver: widget shows "Stuck looping?" text — Cloudflare rejected the browser')
+        if state == "none":
+            self.last_label = ""
+            return
+        if state == "stuck":
+            label = 'stuck looping "Stuck looping?" text'
+        elif state == "checkbox":
+            if not self.clicked:
+                label = "checkbox shown"
+            elif self.respawns:
+                label = "checkbox shown again after the click (not clicked again)"
+            else:
+                label = "checkbox still shown after the click (not clicked again)"
+        else:
+            label = "post-click spinner" if post_click else "spinner"
+        if label != self.last_label:
+            self.last_label = label
+            extra = ""
+            if state == "checkbox" and self.checkbox is not None:
+                where = ""
+                frame = self.checkbox.get("frame")
+                if frame is not None and frame != self.page.main_frame:
+                    path = urlparse(getattr(frame, "url", "") or "").path[:70]
+                    where = f" in the challenge frame {path}" if path else " in the challenge frame"
+                extra = f" ({self.checkbox.get('element') or 'checkbox'}{where})"
+            elif state == "spinner":
+                extra = " (challenge widget present, checkbox not shown)"
+            log(f"solver: widget state: {label}{extra}")
+
+    def mark_click(self, keys: tuple | None = None) -> None:
+        self.clicked = True
+        self.click_pending = False
+        self.click_keys = tuple(keys) if keys is not None else self.keys
+        self.record["clicks"] = int(self.record.get("clicks", 0)) + 1
+
+    def respawned(self) -> bool:
+        return self.respawns > 0
+
+
+async def _widget_watch_loop(watcher: WidgetWatcher, stop: asyncio.Event) -> None:
+    """Poll the widget while the library call runs, so post-click spinner and respawn are logged as they happen."""
+    while not stop.is_set():
+        try:
+            await watcher.poll()
+        except Exception:  # noqa: BLE001 - a poll during navigation must never stop the solver
+            pass
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=WIDGET_POLL_S)
+        except asyncio.TimeoutError:
+            pass
+        except Exception:  # noqa: BLE001
+            await asyncio.sleep(WIDGET_POLL_S)
 
 
 async def challenge_frame_present(page) -> bool:
@@ -2045,53 +2306,17 @@ def challenge_platform_frames(page) -> list:
     return out
 
 
-def _checkbox_label(info: dict | None) -> str:
-    """A short name for the checkbox element in the log."""
-    info = info if isinstance(info, dict) else {}
-    tag = str(info.get("tag") or "checkbox")
-    ident = str(info.get("id") or "")
-    return f"{tag}#{ident}" if ident else tag
-
-
 async def frame_checkbox_target(frame) -> dict | None:
     """The visible checkbox in one frame, mapped to page CSS pixels.
 
-    First use our deep shadow-root query. A cross-site iframe can miss the page's CDP init script, so the second path
-    is playwright-captcha's own `search_shadow_root_elements` (the finder `get_ready_checkbox` uses) with a short
-    timeout; its direct query fallback reaches the checkbox inside the closed shadow roots. Playwright's locator is
-    the last quick look.
+    Playwright locators pierce closed shadow roots with no page script (checked in local tests: both Patchright and
+    stock Playwright find a checkbox inside nested closed shadow roots). The second path is playwright-captcha's own
+    `search_shadow_root_elements` (the finder `get_ready_checkbox` uses), also through the library's direct-query
+    fallback, so the finder stays aligned with the library when a locator misses.
     """
-    try:
-        if not await frame.evaluate("() => typeof window.__riftDeepAll === 'function'"):
-            await frame.evaluate(SHADOW_HOOK_JS)
-    except Exception:  # noqa: BLE001 - a frame mid-navigation has no document yet
-        pass
-    try:
-        found = await frame.evaluate(TICK_BOX_JS)
-    except Exception:  # noqa: BLE001
-        found = None
-    if isinstance(found, dict):
-        try:
-            rect = await frame_rect(frame)
-            if rect is not None:
-                x, y = map_frame_point(rect, rect["inner"], (float(found["x"]), float(found["y"])))
-                return {"x": x, "y": y, "frame": frame, "element": _checkbox_label(found)}
-        except Exception:  # noqa: BLE001
-            pass
-    try:
-        locator = frame.locator("input[type='checkbox']").first
-        if await locator.count() > 0 and await locator.is_visible():
-            box = await locator.bounding_box()
-            if box and box["width"] >= 4 and box["height"] >= 4:
-                info = await locator.evaluate("el => ({tag: el.tagName.toLowerCase(), id: el.id || ''})")
-                return {
-                    "x": float(box["x"]) + float(box["width"]) / 2,
-                    "y": float(box["y"]) + float(box["height"]) / 2,
-                    "frame": frame,
-                    "element": _checkbox_label(info),
-                }
-    except Exception:  # noqa: BLE001
-        pass
+    found = await checkbox_in_place(frame)
+    if found is not None:
+        return found
     try:
         from playwright_captcha import FrameworkType
         from playwright_captcha.solvers.click.common.shadow_root import search_shadow_root_elements
@@ -2113,12 +2338,16 @@ async def frame_checkbox_target(frame) -> dict | None:
                 box = await element.bounding_box()
                 if not box or box["width"] < 4 or box["height"] < 4:
                     continue
+                style = await element.evaluate(CHECKBOX_VISIBLE_JS)
+                if not isinstance(style, dict) or style.get("hidden") or float(style.get("opacity", 1.0)) <= 0.01:
+                    continue
                 info = await element.evaluate("el => ({tag: el.tagName.toLowerCase(), id: el.id || ''})")
                 return {
                     "x": float(box["x"]) + float(box["width"]) / 2,
                     "y": float(box["y"]) + float(box["height"]) / 2,
                     "frame": frame,
                     "element": _checkbox_label(info),
+                    "box": box,
                 }
             except Exception:  # noqa: BLE001 - a detached checkbox is skipped
                 continue
@@ -2132,29 +2361,21 @@ async def tick_box_target(page) -> dict | None:
 
     The library finds the challenge iframe by src filter `https://challenges.cloudflare.com/cdn-cgi/challenge-platform/`
     and searches inside it for a visible `input[type="checkbox"]` through the shadow roots. This finder prefers the same
-    frame and only falls back to the page's own checkbox when no challenge-platform frame exists, so a decoy checkbox on
+    frame and only falls back to the page's own checkbox when no challenge widget frame exists, so a decoy checkbox on
     the page is never clicked while the real challenge frame is up.
     """
     frames = challenge_platform_frames(page)
+    if not frames:
+        frames = [f for f in widget_frames(page) if f not in frames]
+    for frame in frames[:8]:
+        found = await frame_checkbox_target(frame)
+        if found is not None:
+            return found
     if frames:
-        for frame in frames[:8]:
-            found = await frame_checkbox_target(frame)
-            if found is not None:
-                return found
         return None
-    try:
-        found = await page.evaluate(TICK_BOX_JS)
-        if isinstance(found, dict):
-            tag = str(found.get("tag") or "checkbox")
-            ident = str(found.get("id") or "")
-            return {
-                "x": float(found["x"]),
-                "y": float(found["y"]),
-                "frame": page.main_frame,
-                "element": f"{tag}#{ident}" if ident else tag,
-            }
-    except Exception:  # noqa: BLE001 - a page mid-navigation has no DOM
-        pass
+    found = await frame_checkbox_target(page.main_frame)
+    if found is not None:
+        return found
     for frame in _child_frames(page)[:8]:
         try:
             if not await frame_is_widget(frame):
@@ -2181,92 +2402,120 @@ async def tick_box_point(page) -> tuple[float, float] | None:
     return float(target["x"]), float(target["y"])
 
 
-async def click_tick_box_until_cleared(page, rng: random.Random, deadline: float, started: float) -> tuple[bool, str, int]:
-    """Click the tick box with the real mouse until the API answers JSON or the challenge iframe goes away.
+async def click_tick_box_until_cleared(
+    page, rng: random.Random, deadline: float, started: float, watcher: WidgetWatcher | None = None
+) -> tuple[bool, str, int]:
+    """Watch the tick-box widget and click its checkbox at most once, only while the checkbox is really shown.
 
-    Runs after playwright-captcha's ClickSolver: an exception from the library is not fatal when the challenge
-    really cleared, and a tick box that is still clickable, or that shows up late, is clicked here with the
-    browser's own mouse (Patchright) until the challenge clears or the budget runs out.
+    A click while the spinner is up is wasted, and a respawn after a click (new iframe/document, fresh spinner then
+    checkbox) is a failed verification, not a cue to click again. Runs after the optional ClickSolver attempt: it
+    watches for the clear, clicks once with the browser's own mouse only if no click happened yet, and stops at the
+    first respawn after a click.
     """
+    watcher = watcher or WidgetWatcher(page, rng)
     clicks = 0
-    try:
-        await install_frame_hooks(page)
-    except Exception:  # noqa: BLE001 - a page mid-navigation has no document yet
-        pass
-    next_click_at = time.monotonic() + TICK_BOX_FIRST_WAIT_S
+    log("solver: watching the cloudflare tick box (at most one click, and only while the checkbox is shown)")
     while True:
         if not page_alive(page):
-            return False, "the page closed while the tick box was being clicked", clicks
+            return False, "the page closed while the tick box was being watched", clicks
         cleared, why = await solver_clear_result(page)
         if cleared:
-            if clicks:
+            who = "real mouse" if clicks else "ClickSolver"
+            if watcher.clicked or clicks:
                 detail = (
-                    f"real mouse clicks cleared the challenge ({clicks} click(s) in "
-                    f"{round(time.monotonic() - started, 1)} s): {why}"
+                    f"clicked the tick box once ({who}) and the challenge cleared in "
+                    f"{round(time.monotonic() - started, 1)} s: {why}"
                 )
             else:
                 detail = f"the challenge cleared: {why}"
             return True, detail, clicks
+        try:
+            snap = await watcher.poll()
+        except Exception:  # noqa: BLE001 - a page mid-navigation has no widget to read yet
+            snap = {"state": watcher.state, "checkbox": None}
+        state = str(snap.get("state") or watcher.state)
+        if state == "stuck" or watcher.stuck_logged:
+            if watcher.clicked:
+                return False, 'clicked the tick box once, then cloudflare showed "Stuck looping?" (not clicking again)', clicks
+            return False, 'cloudflare shows "Stuck looping?" before any click was made (not clicking)', clicks
+        if watcher.clicked and watcher.respawned():
+            return (
+                False,
+                f"clicked the tick box once; the widget respawned (respawn {watcher.respawns}: failed verification; "
+                "not clicking again)",
+                clicks,
+            )
         now = time.monotonic()
         if now >= deadline:
-            if clicks:
-                return False, f"clicked the tick box {clicks} time(s) with the real mouse, but the challenge stayed up", clicks
+            if watcher.clicked:
+                who = "with the real mouse" if clicks else "by ClickSolver"
+                return (
+                    False,
+                    f"clicked the tick box once {who}, but the challenge stayed up (widget state: {state})",
+                    clicks,
+                )
+            if state == "spinner":
+                return False, "the checkbox was not shown (the widget stayed on its spinner); no click was sent", clicks
             return False, "", clicks
-        state = await page_state(page)
-        if state is not None:
-            mark = blocked_page_mark(state)
-            if mark:
-                return False, f"the page is a cloudflare block page ({mark})", clicks
-        if now >= next_click_at:
-            target = await tick_box_target(page)
-            if target is not None:
+        blocked = None
+        try:
+            current = await page_state(page)
+            if current is not None:
+                blocked = blocked_page_mark(current)
+        except Exception:  # noqa: BLE001
+            blocked = None
+        if blocked:
+            return False, f"the page is a cloudflare block page ({blocked})", clicks
+        if not watcher.clicked and state == "checkbox" and snap.get("checkbox") is not None:
+            # Look once more right before the click: the checkbox must still be shown, not a spinner.
+            fresh = await widget_snapshot(page)
+            if fresh.get("state") == "checkbox" and fresh.get("checkbox") is not None:
+                target = fresh["checkbox"]
                 point = (float(target["x"]), float(target["y"]))
                 try:
                     await send_click(page, point[0], point[1], rng)
-                    clicks += 1
-                    next_click_at = time.monotonic() + TICK_BOX_RETRY_S
-                    where = ""
-                    frame = target.get("frame")
-                    if frame is not None and frame != page.main_frame:
-                        path = urlparse(frame.url or "").path[:90]
-                        where = f" in the challenge frame {path}" if path else " in the challenge frame"
-                    log(
-                        f"solver: real mouse click {clicks} on the tick box ({target.get('element') or 'checkbox'}) at "
-                        f"{int(point[0])} x, {int(point[1])} y{where}"
-                    )
                 except PageClosed:
                     return False, "the page closed while the tick box was being clicked", clicks
                 except Exception as e:  # noqa: BLE001 - a click that fails is a sentence, not a crash
-                    next_click_at = time.monotonic() + TICK_BOX_RETRY_S
                     log(
-                        f"solver: real mouse click {clicks + 1} on the tick box failed: "
+                        f"solver: real mouse click on the tick box failed: "
                         f"{type(e).__name__}: {str(e).splitlines()[0][:160]}"
                     )
-            else:
-                # No tick box yet: a box that mounts late is still clicked when it appears.
-                next_click_at = time.monotonic() + 0.5
-                try:
-                    await drift(page, rng)
-                except Exception:  # noqa: BLE001 - a page mid-navigation has no pointer target
-                    pass
-        await asyncio.sleep(min(TICK_BOX_POLL_S, max(0.0, deadline - time.monotonic())))
+                    return False, "the real mouse click on the tick box failed", clicks
+                clicks += 1
+                watcher.mark_click(fresh.get("keys") or ())
+                where = ""
+                frame = target.get("frame")
+                if frame is not None and frame != page.main_frame:
+                    path = urlparse(getattr(frame, "url", "") or "").path[:90]
+                    where = f" in the challenge frame {path}" if path else " in the challenge frame"
+                log(
+                    f"solver: real mouse click {clicks} on the tick box ({target.get('element') or 'checkbox'}) at "
+                    f"{int(point[0])} x, {int(point[1])} y{where}"
+                )
+        else:
+            try:
+                await drift(page, rng)
+            except Exception:  # noqa: BLE001 - a page mid-navigation has no pointer target
+                pass
+        await asyncio.sleep(min(WIDGET_POLL_S, max(0.0, deadline - time.monotonic())))
 
 
 async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
-    """Clear a Cloudflare challenge with playwright-captcha's ClickSolver, then the browser's own real-mouse loop.
+    """Clear a Cloudflare challenge with the widget watcher and one gated ClickSolver attempt.
 
-    Returns (solved, detail, captcha_type, seconds). The challenge kind the page's own markup names is tried first
-    (interstitial for a challenge page, Turnstile for an embedded response input). An exception from the library is
-    not the final word: the page itself is checked after every attempt (real JSON from the API, a Turnstile token,
-    or the challenge iframe gone), and while a tick box is still clickable the browser keeps clicking it with the
-    real mouse until the challenge clears or the budget runs out. Never raises: every failure is a sentence.
+    Returns (solved, detail, captcha_type, seconds). No click is sent while the widget shows its spinner. The library
+    gets one attempt, only once the checkbox is shown, and clicks at most once. After a click the widget is only
+    watched: a respawn (new iframe/document, fresh spinner then checkbox) is a failed verification and is never clicked
+    again. If the library could not click, the browser's real mouse clicks once when the checkbox is shown. Never
+    raises: every failure is a sentence.
     """
     started = time.monotonic()
     left = deadline - started
     if left <= 1.0:
         return False, "the click budget ran out before the solver could start", "", 0.0
     try:
-        from playwright_captcha import CaptchaType, ClickSolver, FrameworkType
+        from playwright_captcha import CaptchaType, FrameworkType
     except Exception as e:  # noqa: BLE001 - a missing package is a sentence in the row
         detail = f"playwright-captcha is not installed ({type(e).__name__}: {str(e).splitlines()[0][:160]})"
         SOLVER_LAST.update({"state": "missing", "detail": detail})
@@ -2274,17 +2523,6 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
 
     framework = FrameworkType.PATCHRIGHT if BROWSER_KIND[0] == "patchright" else FrameworkType.PLAYWRIGHT
     mode = browser_mode()
-    if mode == "headless":
-        log(
-            "solver: browser is headless; Cloudflare often ignores tick-box clicks from a headless browser "
-            "(set WEB_DL_HEADLESS=false for a headed browser)"
-        )
-    else:
-        log("solver: browser is headed (WEB_DL_HEADLESS=false)")
-    try:
-        await install_frame_hooks(page)
-    except Exception:  # noqa: BLE001 - a page mid-navigation has no document yet
-        pass
     try:
         html = (await page.content())[:400_000].lower()
     except Exception:  # noqa: BLE001 - a page mid-navigation has no markup to read
@@ -2305,7 +2543,7 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
     has_cf_frame = bool(challenge_platform_frames(page))
     # A challenge page (interstitial/managed) mounts its tick box in the challenge iframe and has no Turnstile
     # `div#success`. The library's Turnstile branch raises CaptchaDetectionError after the click on that page, so
-    # only the interstitial branch is asked there; anything the library cannot prove is left to the real-mouse loop.
+    # only the interstitial branch is asked there; anything the library cannot prove is left to the widget watcher.
     if has_interstitial or has_cf_frame or full_page or not has_turnstile:
         order = [CaptchaType.CLOUDFLARE_INTERSTITIAL]
     else:
@@ -2320,133 +2558,191 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
     detail = "no cloudflare challenge was detected"
     kind_name = ""
     solved = False
+    watcher = WidgetWatcher(page, random.Random())
+    record = watcher.record
     try:
-        for captcha_type in order:
-            if time.monotonic() >= deadline or not page_alive(page):
-                break
-            remaining = max(1.0, deadline - time.monotonic())
-            # Keep each attempt inside the caller's budget: wait for the checkbox at 1.5 s steps, then click and
-            # give the page a few seconds to accept it. `wait_for` is the hard stop for anything the library waits on.
-            wait_attempts = max(1, min(8, int(remaining / 2.0) or 1))
-            solve_delay = max(3, min(10, int(max(3.0, remaining - wait_attempts * 1.5))))
-            kind_name = str(getattr(captcha_type, "value", captcha_type))
-            handler.lines = []
-            log(
-                f"solver: asking playwright-captcha ClickSolver for {kind_name} "
-                f"({BROWSER_NOTE[0]}, {mode}, up to {int(remaining)} s)"
-            )
-            emit({"type": "solver", "state": "asking", "detail": f"playwright-captcha {kind_name} ({BROWSER_NOTE[0]}, {mode})"})
-            solver_error = ""
-            library_solved = False
-            try:
-                if prepared is not None:
-                    await asyncio.wait_for(
-                        prepared.solve_captcha(
-                            captcha_container=page,
-                            captcha_type=captcha_type,
-                            wait_checkbox_attempts=wait_attempts,
-                            wait_checkbox_delay=1.5,
-                            solve_click_delay=solve_delay,
-                            checkbox_click_attempts=2,
-                        ),
-                        timeout=remaining,
-                    )
-                else:
-                    async with ClickSolver(framework=framework, page=page, max_attempts=1, attempt_delay=1) as solver:
+        try:
+            snap = await watcher.poll()
+        except Exception:  # noqa: BLE001 - a page mid-navigation has no widget to read yet
+            snap = {"state": "", "checkbox": None, "keys": ()}
+        if snap.get("state") == "stuck":
+            detail = 'cloudflare shows "Stuck looping?" before any click was made; not clicking'
+            log(f"solver: {detail}")
+        elif int(record.get("clicks", 0)) > 0:
+            checked, clear_detail = await solver_clear_result(page)
+            if checked:
+                solved = True
+                detail = f"the challenge cleared ({clear_detail})"
+            else:
+                detail = "the tick box was already clicked once on this challenge; not clicking again"
+                log(f"solver: {detail}")
+        else:
+            # 1. Wait for the checkbox to be really shown. A spinner is never clicked.
+            ready_by = min(deadline, time.monotonic() + WIDGET_READY_WAIT_S)
+            while (
+                page_alive(page)
+                and not solved
+                and watcher.state not in ("checkbox", "stuck")
+                and time.monotonic() < ready_by
+            ):
+                checked, clear_detail = await solver_clear_result(page)
+                if checked:
+                    solved = True
+                    detail = f"the challenge cleared before a click was needed ({clear_detail})"
+                    break
+                try:
+                    await drift(page, watcher.rng)
+                except Exception:  # noqa: BLE001 - a page mid-navigation has no pointer target
+                    pass
+                await asyncio.sleep(WIDGET_POLL_S)
+                try:
+                    snap = await watcher.poll()
+                except Exception:  # noqa: BLE001
+                    pass
+            if not solved and watcher.state == "stuck":
+                detail = 'cloudflare shows "Stuck looping?" before any click was made; not clicking'
+                log(f"solver: {detail}")
+            elif not solved and watcher.state == "checkbox" and page_alive(page) and time.monotonic() < deadline:
+                # 2. One library attempt, only with the checkbox shown, with a single click.
+                captcha_type = order[0]
+                kind_name = str(getattr(captcha_type, "value", captcha_type))
+                remaining = max(1.0, deadline - time.monotonic())
+                solve_delay = 3
+                handler.lines = []
+                log(
+                    f"solver: asking playwright-captcha ClickSolver for {kind_name} "
+                    f"({BROWSER_NOTE[0]}, {mode}, checkbox shown, up to {int(remaining)} s)"
+                )
+                emit({"type": "solver", "state": "asking", "detail": f"playwright-captcha {kind_name} ({BROWSER_NOTE[0]}, {mode})"})
+                pre_keys = tuple(snap.get("keys") or watcher.keys)
+                watcher.click_pending = True
+                watcher.click_keys = pre_keys
+                stop = asyncio.Event()
+                watch_task = asyncio.create_task(_widget_watch_loop(watcher, stop))
+                solver_error = ""
+                library_solved = False
+                try:
+                    Solver = click_solver_class()
+                    async with Solver(framework=framework, page=page, max_attempts=1, attempt_delay=1) as solver:
                         await asyncio.wait_for(
                             solver.solve_captcha(
                                 captcha_container=page,
                                 captcha_type=captcha_type,
-                                wait_checkbox_attempts=wait_attempts,
+                                wait_checkbox_attempts=1,
                                 wait_checkbox_delay=1.5,
                                 solve_click_delay=solve_delay,
-                                checkbox_click_attempts=2,
+                                checkbox_click_attempts=1,
                             ),
                             timeout=remaining,
                         )
-            except asyncio.TimeoutError:
-                solver_error = f"the click solver ran out of time on the {kind_name} page"
-                log(f"solver: failed ({solver_error})")
-            except Exception as e:  # noqa: BLE001 - detection and solving failures are sentences, not crashes
-                line = (str(e).splitlines()[0][:200] if str(e) else "").strip()
-                solver_error = f"{type(e).__name__}: {line}" if line and type(e).__name__ not in line else (line or type(e).__name__)
-                if "Timeout" in type(e).__name__ or "Timeout" in line:
-                    waited_ms = 0
-                    try:
-                        if "Timeout " in line and "ms" in line:
-                            waited_ms = int(line.split("Timeout ", 1)[1].split("ms", 1)[0])
-                    except Exception:  # noqa: BLE001 - a timeout sentence without a number is still a timeout
+                except asyncio.TimeoutError:
+                    solver_error = f"the click solver ran out of time on the {kind_name} page"
+                    log(f"solver: failed ({solver_error})")
+                except Exception as e:  # noqa: BLE001 - detection and solving failures are sentences, not crashes
+                    line = (str(e).splitlines()[0][:200] if str(e) else "").strip()
+                    solver_error = f"{type(e).__name__}: {line}" if line and type(e).__name__ not in line else (line or type(e).__name__)
+                    if "Timeout" in type(e).__name__ or "Timeout" in line:
                         waited_ms = 0
-                    if waited_ms and waited_ms == solve_delay * 1000:
-                        log(
-                            'solver: playwright-captcha timed out in wait_for_load_state("networkidle") '
-                            f"after its checkbox click ({waited_ms} ms = solve_click_delay {solve_delay} s); checking the page"
-                        )
-                    elif waited_ms:
-                        log(
-                            f"solver: playwright-captcha timed out after {waited_ms} ms in the {kind_name} attempt; "
-                            "checking the page"
-                        )
+                        try:
+                            if "Timeout " in line and "ms" in line:
+                                waited_ms = int(line.split("Timeout ", 1)[1].split("ms", 1)[0])
+                        except Exception:  # noqa: BLE001 - a timeout sentence without a number is still a timeout
+                            waited_ms = 0
+                        if waited_ms and waited_ms == solve_delay * 1000:
+                            log(
+                                'solver: playwright-captcha timed out in wait_for_load_state("networkidle") '
+                                f"after its checkbox click ({waited_ms} ms = solve_click_delay {solve_delay} s); checking the page"
+                            )
+                        elif waited_ms:
+                            log(
+                                f"solver: playwright-captcha timed out after {waited_ms} ms in the {kind_name} attempt; "
+                                "checking the page"
+                            )
+                        else:
+                            log(f"solver: playwright-captcha timed out in the {kind_name} attempt; checking the page")
+                    log(f"solver: {kind_name} attempt failed ({solver_error})")
+                finally:
+                    stop.set()
+                    try:
+                        await asyncio.wait_for(watch_task, timeout=2.0)
+                    except Exception:  # noqa: BLE001 - a watcher that will not stop is cancelled
+                        watch_task.cancel()
+                lines = list(handler.lines)
+                click_ok = any("Checkbox clicked successfully" in line for line in lines)
+                click_tried = click_ok or any("Error clicking checkbox" in line for line in lines)
+                watcher.click_pending = False
+                if click_ok:
+                    watcher.mark_click(pre_keys)
+                else:
+                    watcher.clicked = False
+                    watcher.click_keys = ()
+                    if not click_tried:
+                        watcher.respawns = 0
+                    watcher.last_label = ""
+                if not solver_error:
+                    # The library logs `No Cloudflare challenge detected` and returns quietly when its own selectors
+                    # found nothing to click. A quiet return is not a success: only its solved line is a signal.
+                    if any("Solved successfully" in line for line in lines):
+                        library_solved = True
+                    elif any("No Cloudflare challenge detected" in line for line in lines):
+                        detail = f"playwright-captcha found no Cloudflare {kind_name} challenge to click"
+                        log(f"solver: {kind_name} attempt failed ({detail})")
                     else:
-                        log(f"solver: playwright-captcha timed out in the {kind_name} attempt; checking the page")
-                log(f"solver: {kind_name} attempt failed ({solver_error})")
-            if not solver_error:
-                # The library logs `No Cloudflare challenge detected` and returns quietly when its own selectors found
-                # nothing to click. A quiet return is not a success: only its `Solved successfully` line is a signal.
-                if any("Solved successfully" in line for line in handler.lines):
-                    library_solved = True
-                elif any("No Cloudflare challenge detected" in line for line in handler.lines):
-                    detail = f"playwright-captcha found no Cloudflare {kind_name} challenge to click"
-                    log(f"solver: {kind_name} attempt failed ({detail})")
-                else:
-                    detail = f"playwright-captcha finished the {kind_name} attempt without a solved signal"
-                    log(f"solver: {kind_name} attempt failed ({detail})")
-            # The page itself is the judge, not only the library's log or exception: a real JSON answer from the API,
-            # a Turnstile token, or a challenge iframe that is gone is a pass even when ClickSolver raised (for
-            # example the Turnstile success-element error on an interstitial challenge) or returned early.
-            checked, clear_detail = await wait_solver_clear(page, 3.0 if library_solved else 0.6, deadline)
-            if checked:
-                solved = True
-                if library_solved:
-                    detail = f"playwright-captcha ClickSolver cleared the {kind_name} challenge ({clear_detail})"
-                elif solver_error:
-                    detail = f"the ClickSolver error was harmless: the click cleared the challenge ({clear_detail})"
-                else:
-                    detail = f"the challenge cleared after the ClickSolver attempt ({clear_detail})"
-                break
-            if library_solved:
-                # A host page's embedded widget can stay mounted after its success element shows. On a real
-                # challenge page (or an API endpoint), the library's word alone is not trusted: the loop keeps going.
-                state = await page_state(page)
-                title = str((state or {}).get("title") or "").lower()
-                text = str((state or {}).get("text") or "").lower()
-                full_challenge = any(mark in title for mark in CHALLENGE_TITLE_MARKS) or any(
-                    word in text for word in CHALLENGE_TEXT
-                )
-                if not API_ENDPOINT and not full_challenge:
-                    detail = f"playwright-captcha ClickSolver cleared the {kind_name} challenge"
+                        detail = f"playwright-captcha finished the {kind_name} attempt without a solved signal"
+                        log(f"solver: {kind_name} attempt failed ({detail})")
+                # The page itself is the judge, not only the library's log or exception: a real JSON answer from the
+                # API, a Turnstile token, or a challenge iframe that is gone is a pass even when ClickSolver raised.
+                checked, clear_detail = await solver_clear_result(page)
+                if checked:
                     solved = True
-                    break
-                detail = (
-                    f"playwright-captcha ClickSolver reported the {kind_name} challenge solved, "
-                    "but the page still shows it"
-                )
-                log(f"solver: {detail}")
-            elif solver_error:
-                detail = solver_error
-        # Real-mouse fallback: a Cloudflare interstitial/managed challenge with a tick box, whether ClickSolver
-        # failed, raised the success-element error, or timed out. A tick box that shows up late is still clicked.
+                    detail = f"the {kind_name} challenge cleared ({clear_detail})"
+                elif library_solved:
+                    # A host page's embedded widget can stay mounted after its success element shows. On a real
+                    # challenge page (or an API endpoint), the library's word alone is not trusted: the watcher
+                    # keeps watching.
+                    state = await page_state(page)
+                    title = str((state or {}).get("title") or "").lower()
+                    text = str((state or {}).get("text") or "").lower()
+                    full_challenge = any(mark in title for mark in CHALLENGE_TITLE_MARKS) or any(
+                        word in text for word in CHALLENGE_TEXT
+                    )
+                    if not API_ENDPOINT and not full_challenge:
+                        detail = f"playwright-captcha ClickSolver cleared the {kind_name} challenge"
+                        solved = True
+                    else:
+                        detail = (
+                            f"playwright-captcha ClickSolver reported the {kind_name} challenge solved, "
+                            "but the page still shows it"
+                        )
+                        log(f"solver: {detail}")
+                elif solver_error:
+                    detail = solver_error
+            elif not solved and watcher.state != "stuck" and page_alive(page):
+                log("solver: the checkbox has not been shown yet; no click was sent")
+        # 3. Watch the widget until cleared or the deadline. With no click yet, one real-mouse click when the checkbox
+        # is shown. After any click (library or real mouse) only watch: a respawn is never clicked again.
         if not solved and page_alive(page) and time.monotonic() < deadline and await is_cloudflare_challenge(page):
+            box_kind = "self"
             try:
-                await install_frame_hooks(page)
-            except Exception:  # noqa: BLE001 - a page mid-navigation has no document yet
+                box_kind = await challenge_kind(page)
+            except Exception:  # noqa: BLE001
                 pass
-            box_kind = await challenge_kind(page)
-            has_box_now = (await tick_box_point(page)) is not None
-            if CLICK_SOLVE_KIND[0] == "widget" or box_kind == "widget" or has_box_now:
-                log("solver: real-mouse click loop takes the cloudflare tick box")
+            tick_watch = (
+                CLICK_SOLVE_KIND[0] == "widget"
+                or box_kind == "widget"
+                or watcher.state == "checkbox"
+                or watcher.clicked
+            )
+            if watcher.state == "stuck" or watcher.stuck_logged:
+                if "Stuck looping" not in detail:
+                    detail = (
+                        'cloudflare shows "Stuck looping?" text; not clicking again'
+                        if int(record.get("clicks", 0)) > 0
+                        else 'cloudflare shows "Stuck looping?" text; not clicking'
+                    )
+            elif tick_watch:
                 loop_solved, loop_detail, _clicks = await click_tick_box_until_cleared(
-                    page, random.Random(), deadline, started
+                    page, watcher.rng, deadline, started, watcher=watcher
                 )
                 if loop_solved:
                     solved = True
@@ -2454,6 +2750,7 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
                 elif loop_detail:
                     detail = f"{detail}; {loop_detail}" if detail and detail not in loop_detail else loop_detail
         if solved:
+            reset_widget_click_record(page)
             spent = round(time.monotonic() - started, 1)
             SOLVER_LAST.update({"state": "solved", "detail": detail, "seconds": spent})
             emit({"type": "solver", "state": "solved", "detail": f"{kind_name or 'cloudflare'} cleared in {spent} s"})
@@ -2492,9 +2789,6 @@ PAGE_STATE_JS = """
   const title = document.title || '';
   const body = document.body ? (document.body.innerText || '') : '';
   const deep = (selector) => {
-    try {
-      if (typeof window.__riftDeepAll === 'function') return window.__riftDeepAll(selector);
-    } catch (e) {}
     try { return [...document.querySelectorAll(selector)]; } catch (e) { return []; }
   };
   const shown = (el) => {
@@ -3560,8 +3854,8 @@ class Session:
         LOST_PAGE[0] = ""
         watch_page_close(self.page)
         emit_browser_started()
+        await log_solver_browser(self.page, self.launch)
         await install_pointer(self.page)
-        await install_shadow_hook(self.page)
         if self.on_response is not None:
             self.page.on("response", lambda r: asyncio.create_task(self.on_response(r)))
             if JOB.get("generic"):
@@ -4286,6 +4580,40 @@ def browser_died_hard(error: Exception) -> bool:
     return any(mark in text for mark in marks)
 
 
+# A wrong host clock makes Turnstile fail. The server's Date header is compared once with the local clock; a skew of
+# more than two minutes is logged as a warning with its direction.
+CLOCK_SKEW_WARN_S = 120.0
+CLOCK_CHECKED = [False]
+
+
+def check_clock_skew(response) -> None:
+    """Compare the host clock with the response Date header once; log a warning when they differ a lot."""
+    if CLOCK_CHECKED[0] or response is None:
+        return
+    try:
+        headers = {str(k).lower(): str(v) for k, v in (getattr(response, "headers", {}) or {}).items()}
+        date = headers.get("date") or ""
+        if not date:
+            return
+        server = parsedate_to_datetime(date)
+        if server is None:
+            return
+        if server.tzinfo is None:
+            server = server.replace(tzinfo=timezone.utc)
+        skew = time.time() - server.timestamp()
+        CLOCK_CHECKED[0] = True
+        if abs(skew) >= CLOCK_SKEW_WARN_S:
+            direction = "ahead of" if skew > 0 else "behind"
+            log(
+                f"solver: warning: the host clock is {int(abs(skew))} s {direction} the server Date header; "
+                "a wrong clock can make Turnstile fail (check NTP/time sync on this VPS)"
+            )
+        else:
+            log(f"solver: clock: host time is within {int(abs(skew))} s of the server Date header")
+    except Exception:  # noqa: BLE001 - a missing or odd Date header is not a capture error
+        pass
+
+
 async def navigate_endpoint(page, target: str, rng: random.Random, deadline: float) -> dict:
     """Ask one endpoint for its answer: the exact URL, path and query included.
 
@@ -4300,6 +4628,7 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
     # answers JSON on the first load with no challenge at all.
     cleared = False
     response = await page.goto(target, wait_until="domcontentloaded", timeout=45_000)
+    check_clock_skew(response)
     landed = page.url
     if landed.rstrip("/") != target.rstrip("/"):
         log(f"the endpoint {short} sent the browser to {mask_url(landed)}; the endpoint is kept")
@@ -4310,10 +4639,6 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
         return {"url": target, "status": status, "body": text[:MAX_BODY], "type": content_type, "cleared": cleared}
 
     if await challenge_present(page):
-        try:
-            await install_frame_hooks(page)
-        except Exception:  # noqa: BLE001 - a page mid-navigation has no document yet
-            pass
         # Which Cloudflare page is this? A tick box can be clicked; a spinner-only interstitial can only clear itself.
         kind = await challenge_kind(page)
         note = challenge_note(kind)
@@ -4399,6 +4724,7 @@ async def navigate_endpoint(page, target: str, rng: random.Random, deadline: flo
         if page.url.rstrip("/") != target.rstrip("/"):
             log(f"{short}: back to the endpoint, not {mask_url(page.url)}")
         response = await page.goto(target, wait_until="domcontentloaded", timeout=45_000)
+        check_clock_skew(response)
         status = response.status if response else 0
         content_type = (response.headers.get("content-type") if response else "") or ""
         text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
@@ -4507,16 +4833,16 @@ async def run_api_main(
         # The attempts split what is left of the whole budget: one attempt on a spinner-only interstitial may use all of
         # it (up to the 90 s clamp on the Node side), three attempts get a third each.
         budget_s = max(6.0, left / (attempts - n + 1))
-        log(f"api attempt {n}/{attempts} ({int(budget_s)} s, fresh context)")
+        profile_dir = solver_profile_dir(origin_url)
+        log(f"api attempt {n}/{attempts} ({int(budget_s)} s, profile {profile_dir})")
         try:
-            async with open_browser(launch) as browser:
-                # The same page viewport the working script uses: the source page's tick box is found at that size.
-                api_context: dict = launch_context(
-                    launch, {"viewport": {"width": CHALLENGE_VIEWPORT[0], "height": CHALLENGE_VIEWPORT[1]}}
-                )
-                if user_agent:
-                    api_context["user_agent"] = user_agent
-                context = await browser.new_context(**api_context)
+            # The same page viewport the working script uses: the source page's tick box is found at that size.
+            api_context: dict = launch_context(
+                launch, {"viewport": {"width": CHALLENGE_VIEWPORT[0], "height": CHALLENGE_VIEWPORT[1]}}
+            )
+            if user_agent:
+                api_context["user_agent"] = user_agent
+            async with open_solver_context(launch, profile_dir, api_context) as context:
                 cookies = parse_cookie_header(cookie_header, urlparse(origin_url).hostname or "")
                 if cookies:
                     await context.add_cookies(cookies)
@@ -4529,10 +4855,10 @@ async def run_api_main(
                 PAGE_CLOSED[0] = ""
                 watch_page_close(page)
                 emit_browser_started()
+                await log_solver_browser(page, launch, profile_dir)
                 await install_pointer(page)
-                await install_shadow_hook(page)
-                # The library's prepare() installs its closed-shadow-root init script. Create the solver before the
-                # page navigates and keep it open for the whole page; solve_captcha is called only when a challenge shows.
+                # Create the solver before the page navigates and keep it open for the whole page; its prepare() installs
+                # no DOM patch, and solve_captcha is called only once the checkbox is shown.
                 await prepare_click_solver(page)
                 # The source step is watched too: the owner sees the page the API call really lands on. The pump stops
                 # by itself when this page closes, so a finished attempt leaves no frame task behind.
@@ -4898,8 +5224,8 @@ async def run_catalogue_main(launch: dict, spec: dict, timeout_ms: int, frames: 
         PAGE_CLOSED[0] = ""
         watch_page_close(page)
         emit_browser_started()
+        await log_solver_browser(page, launch)
         await install_pointer(page)
-        await install_shadow_hook(page)
         if frames:
             asyncio.create_task(pump_frames(page, asyncio.Event()))
         await place_pointer(page)
@@ -5064,8 +5390,8 @@ async def run_follow_main(launch: dict, url: str, timeout_ms: int, frames: bool 
         PAGE_CLOSED[0] = ""
         watch_page_close(page)
         emit_browser_started()
+        await log_solver_browser(page, launch)
         await install_pointer(page)
-        await install_shadow_hook(page)
         if frames:
             asyncio.create_task(pump_frames(page, asyncio.Event()))
         await place_pointer(page)
@@ -5140,7 +5466,6 @@ EMBED_SPLASH_JS = """
 EMBED_IFRAMES_JS = """
 () => {
   const deep = (selector) => {
-    try { if (typeof window.__riftDeepAll === 'function') return window.__riftDeepAll(selector); } catch (e) {}
     try { return [...document.querySelectorAll(selector)]; } catch (e) { return []; }
   };
   const out = [];
@@ -5172,8 +5497,8 @@ async def run_embed_main(launch: dict, url: str, timeout_ms: int, settle_ms: int
         PAGE_CLOSED[0] = ""
         watch_page_close(page)
         emit_browser_started()
+        await log_solver_browser(page, launch)
         await install_pointer(page)
-        await install_shadow_hook(page)
         if frames:
             asyncio.create_task(pump_frames(page, asyncio.Event()))
         await place_pointer(page)
