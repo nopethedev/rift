@@ -1,10 +1,10 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ChevronDown, Crosshair, FileDown, Link2, Pause, Play, Plus, RefreshCw, Square, Trash2, Upload } from "lucide-react";
+import { ChevronDown, Crosshair, FileDown, Link2, Minimize2, Pause, Play, Plus, RefreshCw, Square, Trash2, Upload } from "lucide-react";
 import { usePoll } from "@/lib/use-poll";
 import { fmtBytes, tmdbImg } from "@/lib/types";
-import { Badge, Button, Card, Input, Skeleton, api } from "@/components/ui";
+import { Badge, Button, Card, Input, ProgressBar, Skeleton, api } from "@/components/ui";
 import { ErrorNote, Modal, PageHeader } from "../parts";
 import { FileSelector, type Preview, defaultSelection, fmtEta, fmtSpeed } from "../torrent-parts";
 import { framePoint } from "../test/frame-text";
@@ -15,6 +15,13 @@ interface Handoff {
   jobId: string; host: string; pageUrl: string; purpose: string; secondsLeft: number;
   state: "waiting" | "cleared" | "failed" | "timeout"; note: string; seconds: number | null;
   frame: { data: string; url: string } | null;
+}
+
+interface CompressJob {
+  id: string; state: "queued" | "running" | "done" | "failed" | "cancelled"; progress: number;
+  preset: "480p" | "720p" | "1080p"; outputPath: string; replace: boolean;
+  sourceHeight?: number; targetHeight?: number; speed?: number; fps?: number; queuePosition?: number;
+  error?: string; outputSize?: number; startedAt: number; finishedAt?: number;
 }
 
 interface D {
@@ -28,6 +35,8 @@ interface D {
   hostId?: string | null;
   /** Set while a host page waits for the owner's click (null otherwise). */
   handoff?: Handoff | null;
+  /** Latest compression job for this row, from the worker. */
+  compress?: CompressJob | null;
 }
 
 const TONE: Record<string, "green" | "accent" | "amber" | "red" | "default"> = { downloading: "accent", waiting: "amber", completed: "green", imported: "green", seeding: "green", paused: "amber", error: "red", metadata: "amber", queued: "default", importing: "accent", interrupted: "amber" };
@@ -70,8 +79,10 @@ export default function DownloadsPage() {
 
 function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => Promise<void> }) {
   const [open, setOpen] = useState(false);
+  const [compressOpen, setCompressOpen] = useState(false);
   const [sel, setSel] = useState<Set<number> | null>(null);
   const active = ["downloading", "metadata", "queued", "waiting"].includes(d.status);
+  const compressActive = d.compress?.state === "queued" || d.compress?.state === "running";
   const patch = (body: object) => act(() => api(`/api/admin/downloads/${d.id}`, { method: "PATCH", body }));
   const pct = Math.max(0, Math.min(1, d.progress));
   const art = tmdbImg(d.art, "w780");
@@ -112,6 +123,11 @@ function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => P
           {(d.status === "completed" || d.status === "imported" || d.status === "error") && d.progress > 0 && (
             <Button size="sm" variant="secondary" onClick={() => patch({ action: "import" })} title="Scan & match files now"><RefreshCw className="size-4" /></Button>
           )}
+          {(d.status === "completed" || d.status === "imported" || d.status === "seeding") && d.progress >= 1 && (
+            <Button size="sm" variant="secondary" disabled={compressActive} onClick={() => setCompressOpen(true)} title="Re-encode a smaller copy with FFmpeg">
+              <Minimize2 className="size-4" /> Compress
+            </Button>
+          )}
           <Button size="sm" variant="ghost" onClick={() => setOpen(!open)} title="Files"><ChevronDown className={`size-4 transition ${open ? "rotate-180" : ""}`} /></Button>
           <Button size="sm" variant="ghost" className="text-red-300" title="Remove" onClick={() => {
             if (!confirm(`Remove "${d.name}"?`)) return;
@@ -130,6 +146,7 @@ function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => P
         {d.host ? <span>web host · no peers</span> : <><span>↑ {fmtSpeed(d.uploadSpeed)}</span><span>{d.peers} peers</span><span>ratio {d.ratio.toFixed(2)}</span></>}
       </div>
       {d.note && <p className="text-xs text-muted">{d.note}</p>}
+      {d.compress ? <CompressStatus d={d} act={act} /> : null}
       {d.host ? <LiveFrame id={d.id} active={active} /> : null}
       {d.handoff && d.handoff.state === "waiting" ? <HandoffPanel d={d} handoff={d.handoff} act={act} /> : null}
       {d.handoff && d.handoff.state !== "waiting" && d.handoff.note ? (
@@ -148,7 +165,114 @@ function DownloadCard({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => P
         </div>
       )}
       </div>
+      <CompressDialog d={d} open={compressOpen} onClose={() => setCompressOpen(false)} act={act} />
     </Card>
+  );
+}
+
+function CompressStatus({ d, act }: { d: D; act: (fn: () => Promise<unknown>) => Promise<void> }) {
+  const c = d.compress!;
+  const active = c.state === "queued" || c.state === "running";
+  const pct = Math.max(0, Math.min(1, c.progress));
+  const base = c.outputPath.split(/[\\/]/).pop() ?? c.outputPath;
+  return (
+    <div className="space-y-1.5 rounded-xl border border-line bg-black/25 p-3 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge tone={c.state === "done" ? "green" : c.state === "failed" ? "red" : c.state === "cancelled" ? "amber" : "accent"}>
+          {c.state === "running" ? "compressing" : c.state}
+        </Badge>
+        <span className="font-semibold text-white">Compress {c.preset}</span>
+        {c.state === "queued" && c.queuePosition ? <span className="text-muted">queue #{c.queuePosition}</span> : null}
+        {c.state === "running" && (
+          <span className="tabular-nums text-white/80">
+            {Math.round(pct * 100)}%{c.speed ? ` · ${c.speed.toFixed(2)}x` : ""}{c.fps ? ` · ${Math.round(c.fps)} fps` : ""}
+          </span>
+        )}
+        {c.state === "done" && (
+          <span className="text-emerald-300">
+            {c.replace ? "original replaced" : `saved as ${base}`}{c.outputSize ? ` · ${fmtBytes(c.outputSize)}` : ""}
+          </span>
+        )}
+        {active && (
+          <Button size="sm" variant="ghost" className="ml-auto" onClick={() => act(() => api(`/api/admin/downloads/${d.id}/compress`, { method: "DELETE" }))}>
+            Cancel
+          </Button>
+        )}
+      </div>
+      {c.state === "running" && <ProgressBar value={pct} />}
+      {c.state === "failed" && c.error ? <ErrorNote msg={c.error} /> : null}
+      {c.state === "cancelled" && <p className="text-muted">Compression was cancelled. The original file is unchanged.</p>}
+    </div>
+  );
+}
+
+function CompressDialog({ d, open, onClose, act }: { d: D; open: boolean; onClose: () => void; act: (fn: () => Promise<unknown>) => Promise<void> }) {
+  const [preset, setPreset] = useState<"480p" | "720p" | "1080p">("720p");
+  const [replace, setReplace] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  useEffect(() => {
+    if (open) {
+      setPreset("720p");
+      setReplace(false);
+      setErr("");
+    }
+  }, [open]);
+
+  const start = async () => {
+    setBusy(true);
+    setErr("");
+    try {
+      await api(`/api/admin/downloads/${d.id}/compress`, { method: "POST", body: { preset, replace } });
+      onClose();
+      await act(() => Promise.resolve());
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+    setBusy(false);
+  };
+
+  return (
+    <Modal open={open} onClose={onClose} title={`Compress ${d.name}`}>
+      <div className="space-y-4">
+        <p className="text-sm text-muted">
+          Re-encode a smaller MKV with FFmpeg. The video is scaled to the preset height and the audio is AAC 192k. The source is never upscaled.
+        </p>
+        <div>
+          <p className="mb-1.5 text-sm font-medium text-white/80">Preset</p>
+          <div className="grid grid-cols-3 gap-2">
+            {(["480p", "720p", "1080p"] as const).map((p) => (
+              <button
+                key={p}
+                type="button"
+                onClick={() => setPreset(p)}
+                className={`rounded-lg border px-3 py-2 text-sm font-semibold transition ${preset === p ? "border-accent bg-accent/25 text-white" : "border-line bg-white/5 text-white/70 hover:bg-white/10"}`}
+              >
+                {p}
+              </button>
+            ))}
+          </div>
+          <p className="mt-1 text-xs text-muted">Default: 720p.</p>
+        </div>
+        <label className="flex items-start gap-2 rounded-lg border border-line bg-black/20 p-3 text-sm">
+          <input type="checkbox" checked={replace} onChange={(e) => setReplace(e.target.checked)} className="mt-0.5" />
+          <span>
+            <span className="font-medium">Replace the original file</span>
+            <span className="mt-0.5 block text-xs text-muted">
+              {replace
+                ? "The original is replaced only after the compressed file passes ffprobe. This cannot be undone."
+                : "Off by default: the original stays and the compressed copy is saved next to it."}
+            </span>
+          </span>
+        </label>
+        <ErrorNote msg={err} />
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button onClick={start} loading={busy}>Start compression</Button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 

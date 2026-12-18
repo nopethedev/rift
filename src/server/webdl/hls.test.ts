@@ -3,8 +3,9 @@
  * inside its own file with Range after a drop), the segments are joined in playlist order, and a fake remux stands in for
  * FFmpeg so the test has no media dependency. No DB, no browser.
  */
+import { spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
-import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -120,6 +121,7 @@ describe("downloadHls", () => {
       await copyFile(joined, final);
       return true;
     },
+    verify: async () => true,
   });
 
   it("follows one master level, downloads every segment and joins them in playlist order", async () => {
@@ -211,8 +213,21 @@ describe("downloadHls", () => {
   it("keeps the joined file when the remux fails", async () => {
     const result = await downloadHls({ ...opts(), remux: async () => false });
     expect(result.remuxed).toBe(false);
-    expect(result.notes.join(" ")).toContain("the MPEG-TS file was kept");
+    expect(result.notes.join(" ")).toContain("the joined file was kept");
     expect(await readFile(path.join(dir, "job.mkv"))).toEqual(JOINED);
+  });
+
+  it("refuses an encrypted playlist instead of writing an unreadable file", async () => {
+    playlist = [
+      "#EXTM3U",
+      "#EXT-X-TARGETDURATION:4",
+      '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+      "#EXTINF:4.0,",
+      "/seg0.ts",
+      "#EXT-X-ENDLIST",
+    ].join("\n");
+    await expect(downloadHls(opts())).rejects.toMatchObject({ code: "hls-encrypted" });
+    expect(await readdir(dir)).toEqual([]);
   });
 
   it("refuses a live playlist: that stays on the FFmpeg path", async () => {
@@ -228,4 +243,105 @@ describe("downloadHls", () => {
     await cleanHlsTemp(temp);
     expect((await readdir(dir)).sort()).toEqual(["other.seg.0"]);
   });
+});
+
+describe("downloadHls with real fragmented MP4 HLS and FFmpeg", () => {
+  const ffmpeg = process.env.FFMPEG_PATH || "ffmpeg";
+  const ffprobe = process.env.FFPROBE_PATH || "ffprobe";
+  let work = "";
+  let server: Server | null = null;
+
+  afterEach(async () => {
+    if (server) await new Promise<void>((r) => server!.close(() => r()));
+    server = null;
+    if (work) await rm(work, { recursive: true, force: true });
+    work = "";
+  });
+
+  function run(cmd: string, args: string[]) {
+    const r = spawnSync(cmd, args, { encoding: "utf8" });
+    if (r.error) throw new Error(`${cmd}: ${r.error.message}`);
+    if (r.status !== 0) throw new Error(`${cmd} failed (${r.status}): ${r.stderr}`);
+    return r.stdout;
+  }
+
+  it("downloads init segments and the separate audio rendition, then the final MKV passes ffprobe", async () => {
+    work = await mkdtemp(path.join(tmpdir(), "webdl-hls-fmp4-"));
+    const videoDir = path.join(work, "video");
+    const audioDir = path.join(work, "audio");
+    const outDir = path.join(work, "out");
+    await mkdir(videoDir, { recursive: true });
+    await mkdir(audioDir, { recursive: true });
+    await mkdir(outDir, { recursive: true });
+
+    // Two 1-second fMP4 segments for video and audio, each with its own init segment, like VidRift.
+    run(ffmpeg, [
+      "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=2", "-an",
+      "-c:v", "libx264", "-preset", "ultrafast", "-g", "25", "-keyint_min", "25", "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+      "-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4",
+      "-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", path.join(videoDir, "seg_%d.m4s"), path.join(videoDir, "index.m3u8"),
+    ]);
+    run(ffmpeg, [
+      "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-vn",
+      "-c:a", "aac", "-b:a", "64k",
+      "-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4",
+      "-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", path.join(audioDir, "seg_%d.m4s"), path.join(audioDir, "index.m3u8"),
+    ]);
+    const master = [
+      "#EXTM3U",
+      "#EXT-X-VERSION:7",
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="audio/index.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=320x180,AUDIO="aud"',
+      "video/index.m3u8",
+      "",
+    ].join("\n");
+    server = createServer(async (req, res) => {
+      const url = (req.url ?? "/").split("?")[0];
+      if (url === "/master.m3u8") {
+        res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl" });
+        res.end(master);
+        return;
+      }
+      const rel = url.replace(/^\/+/, "");
+      if (rel.includes("..")) {
+        res.writeHead(400).end();
+        return;
+      }
+      try {
+        const body = await readFile(path.join(work, rel));
+        res.writeHead(200, { "content-type": rel.endsWith(".m3u8") ? "application/vnd.apple.mpegurl" : "application/octet-stream", "content-length": String(body.length) });
+        res.end(body);
+      } catch {
+        res.writeHead(404).end();
+      }
+    });
+    await new Promise<void>((r) => server!.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address();
+    const base = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+    const final = path.join(outDir, "job.mkv");
+
+    const result = await downloadHls({
+      url: `${base}/master.m3u8`,
+      headers: {},
+      temp: path.join(outDir, "job.part"),
+      final,
+      connections: 2,
+      retries: 1,
+    });
+    expect(result.remuxed).toBe(true);
+    expect(result.segments).toBeGreaterThanOrEqual(2);
+    expect(result.audioSegments).toBeGreaterThanOrEqual(2);
+    expect(await readdir(outDir)).toEqual(["job.mkv"]);
+
+    const probe = spawnSync(
+      ffprobe,
+      ["-v", "error", "-show_entries", "format=format_name", "-show_entries", "stream=codec_type,codec_name,width,height", "-of", "json", final],
+      { encoding: "utf8" },
+    );
+    expect(probe.status, probe.stderr).toBe(0);
+    const info = JSON.parse(probe.stdout) as { format: { format_name: string }; streams: { codec_type: string; codec_name: string; width?: number; height?: number }[] };
+    expect(info.format.format_name).toContain("matroska");
+    expect(info.streams.some((s) => s.codec_type === "video" && s.codec_name === "h264" && s.width === 320 && s.height === 180)).toBe(true);
+    expect(info.streams.some((s) => s.codec_type === "audio" && s.codec_name === "aac")).toBe(true);
+  }, 60_000);
 });

@@ -5,7 +5,9 @@ import {
   isLivePlaylist,
   isMasterPlaylist,
   mediaRequests,
+  parseMasterAudioUrl,
   parseMasterPlaylist,
+  parseMediaPlaylist,
   playlistDuration,
   replayHeaders,
 } from "./media";
@@ -88,6 +90,34 @@ describe("HLS playlists", () => {
     expect(playlistDuration(MEDIA_PLAYLIST)).toBe(14.5);
     expect(isLivePlaylist(MEDIA_PLAYLIST)).toBe(false);
     expect(isLivePlaylist(LIVE_PLAYLIST)).toBe(true);
+  });
+
+  it("reads EXT-X-MAP init segments, the default audio rendition and refuses encryption", () => {
+    const media = parseMediaPlaylist(
+      [
+        "#EXTM3U",
+        "#EXT-X-VERSION:7",
+        "#EXT-X-MAP:URI=\"init.mp4\"",
+        "#EXTINF:6,",
+        "seg0.m4s",
+        "#EXTINF:6,",
+        "seg1.m4s",
+        "#EXT-X-ENDLIST",
+      ].join("\n"),
+      "https://cdn.test/hls/video/index.m3u8",
+    );
+    expect(media.map).toBe("https://cdn.test/hls/video/init.mp4");
+    expect(media.segments.map((s) => s.map)).toEqual(["https://cdn.test/hls/video/init.mp4", "https://cdn.test/hls/video/init.mp4"]);
+    const encrypted = parseMediaPlaylist('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="k"\n#EXTINF:1,\ns.ts\n#EXT-X-ENDLIST', "https://cdn.test/m.m3u8");
+    expect(encrypted.encryption).toBe("AES-128");
+    const master = [
+      "#EXTM3U",
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Other",DEFAULT=NO,URI="other.m3u8"',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English, Mandarin",DEFAULT=YES,URI="audio.m3u8"',
+      "#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1280x720,AUDIO=\"a\"",
+      "video.m3u8",
+    ].join("\n");
+    expect(parseMasterAudioUrl(master, "https://cdn.test/hls/master.m3u8")).toBe("https://cdn.test/hls/audio.m3u8");
   });
 
   it("builds an ffmpeg -headers block without the user agent", () => {

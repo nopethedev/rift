@@ -1059,8 +1059,9 @@ function runHlsJob(input: TransferJobInput): void {
         console.log(`[webdl] GET ${req.url} -> ${req.status}${req.range ? ` (${req.range})` : ""}, wrote ${req.wrote} byte(s)`);
       }
       console.log(
-        `[webdl] ${name}: ${result.bytes} byte(s) in ${result.segments} HLS segment(s), joined in playlist order, ` +
-          `remux: ${result.remuxed ? "ok" : "failed, the joined MPEG-TS file was kept"}`,
+        `[webdl] ${name}: ${result.bytes} byte(s) in ${result.segments} HLS segment(s)` +
+          `${result.audioSegments ? ` + ${result.audioSegments} audio segment(s)` : ""}, joined in playlist order, ` +
+          `remux: ${result.remuxed ? "ok" : "failed, the joined file was kept"}`,
       );
       for (const note of result.notes) console.log(`[webdl] ${name}: ${note}`);
       if (job.stopping) return;

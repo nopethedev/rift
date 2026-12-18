@@ -6,6 +6,7 @@ import { mapTorrentError, readTorrentSource } from "@/server/admin-torrents";
 import { PAGE_PREFIX, hostDownloadSpeeds, isHostDownload } from "@/server/webdl/manager";
 import { handoffFor } from "@/server/webdl/handoff";
 import { findAdapter } from "@/server/webdl/hosts";
+import { compressJobsByDownload, finalizeCompressJob } from "@/server/compress";
 import { db } from "@/server/db";
 
 const extra = z.object({
@@ -30,9 +31,14 @@ export const GET = route("admin", async () => {
   const pageById = new Map(
     pages.map((p) => [p.id, p.magnet?.startsWith(PAGE_PREFIX) ? p.magnet.slice(PAGE_PREFIX.length) : null]),
   );
+  const compress = await compressJobsByDownload();
+  for (const job of compress.values()) {
+    if (job.state === "done") void finalizeCompressJob(job).catch((e) => console.error(`[compress] finalize failed: ${e instanceof Error ? e.message : String(e)}`));
+  }
   return {
     downloads: rows.map((d) => {
-      if (!isHostDownload(d.infoHash)) return d;
+      const compressJob = compress.get(d.id) ?? null;
+      if (!isHostDownload(d.infoHash)) return { ...d, compress: compressJob };
       const pageUrl = pageById.get(d.id) ?? null;
       return {
         ...d,
@@ -45,6 +51,7 @@ export const GET = route("admin", async () => {
         ratio: 0,
         eta: null,
         handoff: handoffFor(d.id),
+        compress: compressJob,
       };
     }),
   };

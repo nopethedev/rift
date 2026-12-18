@@ -6,6 +6,7 @@ import { timingSafeEqual, createHash } from "node:crypto";
 import type { WorkerHealth } from "../shared/worker-protocol";
 import type { WorkerConfig } from "./config";
 import { HttpError, SESSION_ID_RE, validateStartRequest, type SessionManager } from "./sessions";
+import { handleCompress, type CompressService } from "./compress/routes";
 import { handleMusic, type MusicService } from "./music/routes";
 import { handleWhisper, type WhisperService } from "./whisper/routes";
 
@@ -16,6 +17,7 @@ export interface ServerDeps {
   hwaccels: string[];
   music?: MusicService;
   whisper?: WhisperService;
+  compress?: CompressService;
 }
 
 const MAX_BODY = 256 * 1024;
@@ -133,6 +135,10 @@ export function createServer(deps: ServerDeps): http.Server {
       throw new HttpError(401, "unauthorized");
     }
 
+    if (parts[0] === "compress") {
+      if (!deps.compress) throw new HttpError(503, "compression is not running");
+      return handleCompress(deps.compress, req, res, parts, { readJson, sendJson });
+    }
     if (parts[0] === "whisper") {
       if (!deps.whisper) throw new HttpError(503, "subtitle generation is not running");
       return handleWhisper(deps.whisper, req, res, parts, { readJson, sendJson });

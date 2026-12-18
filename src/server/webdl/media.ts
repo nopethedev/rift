@@ -136,6 +136,8 @@ export function parseMasterPlaylist(text: string, baseUrl: string): Variant[] {
 export interface MediaSegment {
   url: string;
   duration: number;
+  /** #EXT-X-MAP init segment that applies to this segment, resolved against the playlist URL. */
+  map?: string;
 }
 
 export interface MediaPlaylist {
@@ -143,6 +145,19 @@ export interface MediaPlaylist {
   /** #EXT-X-MEDIA-SEQUENCE, 0 when absent. Changes when the playlist is rebuilt. */
   mediaSequence: number;
   hasEndlist: boolean;
+  /** First #EXT-X-MAP init segment URL (fragmented MP4 HLS), when present. */
+  map?: string;
+  /** #EXT-X-KEY METHOD when it is not NONE. Encrypted playlists are refused by the downloader. */
+  encryption?: string;
+  /** True when a segment uses #EXT-X-BYTERANGE (not supported by the downloader). */
+  byteRange?: boolean;
+}
+
+/** Value of one attribute in an HLS attribute list (quoted or unquoted). */
+function attr(attrs: string, name: string): string | undefined {
+  const re = new RegExp(`(?:^|,)\\s*${name}=(?:"([^"]*)"|([^,]*))`, "i");
+  const m = re.exec(attrs);
+  return m ? (m[1] ?? m[2] ?? "").trim() : undefined;
 }
 
 /** Segments of a media playlist in order (relative URIs resolved against the playlist URL). */
@@ -151,21 +166,65 @@ export function parseMediaPlaylist(text: string, baseUrl: string): MediaPlaylist
   const segments: MediaSegment[] = [];
   let duration = 0;
   let sequence = 0;
+  let currentMap: string | undefined;
+  let encryption: string | undefined;
+  let byteRange = false;
   for (const raw of lines) {
     const line = raw.trim();
     if (!line) continue;
     const seq = /^#EXT-X-MEDIA-SEQUENCE:\s*(\d+)/i.exec(line);
     if (seq) sequence = Number(seq[1]);
+    const map = /^#EXT-X-MAP:/i.exec(line);
+    if (map) {
+      const uri = attr(line.slice(line.indexOf(":") + 1), "URI");
+      if (uri) currentMap = resolveUri(baseUrl, uri);
+      continue;
+    }
+    const key = /^#EXT-X-KEY:/i.exec(line);
+    if (key) {
+      const method = attr(line.slice(line.indexOf(":") + 1), "METHOD");
+      if (method && method.toUpperCase() !== "NONE") encryption = method.toUpperCase();
+      continue;
+    }
+    if (/^#EXT-X-BYTERANGE:/i.test(line)) {
+      byteRange = true;
+      continue;
+    }
     const inf = /^#EXTINF:\s*([\d.]+)/i.exec(line);
     if (inf) {
       duration = Number(inf[1]);
       continue;
     }
     if (line.startsWith("#")) continue;
-    segments.push({ url: resolveUri(baseUrl, line), duration });
+    segments.push({ url: resolveUri(baseUrl, line), duration, ...(currentMap ? { map: currentMap } : {}) });
     duration = 0;
   }
-  return { segments, mediaSequence: sequence, hasEndlist: /#EXT-X-ENDLIST/i.test(text) };
+  const firstMap = segments.find((s) => s.map)?.map;
+  return {
+    segments,
+    mediaSequence: sequence,
+    hasEndlist: /#EXT-X-ENDLIST/i.test(text),
+    ...(firstMap ? { map: firstMap } : {}),
+    ...(encryption ? { encryption } : {}),
+    ...(byteRange ? { byteRange: true } : {}),
+  };
+}
+
+/** Default audio rendition URI from an HLS master playlist, or null when the variant carries its own audio. */
+export function parseMasterAudioUrl(text: string, baseUrl: string): string | null {
+  let first: string | null = null;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!/^#EXT-X-MEDIA:/i.test(line)) continue;
+    const attrs = line.slice(line.indexOf(":") + 1);
+    if ((attr(attrs, "TYPE") ?? "").toUpperCase() !== "AUDIO") continue;
+    const uri = attr(attrs, "URI");
+    if (!uri) continue;
+    const url = resolveUri(baseUrl, uri);
+    if ((attr(attrs, "DEFAULT") ?? "").toUpperCase() === "YES") return url;
+    first ??= url;
+  }
+  return first;
 }
 
 /** Total duration of a VOD media playlist (sum of #EXTINF), or null when it is live / unparsable. */

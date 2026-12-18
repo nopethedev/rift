@@ -7,6 +7,8 @@ import { loadConfig, type WorkerConfig } from "./config";
 import { detectHwAccels, ffmpegVersion, hasToneMapping } from "./hwaccel";
 import { createServer } from "./server";
 import { SessionManager } from "./sessions";
+import { createCompress } from "./compress";
+import type { CompressService } from "./compress/routes";
 import { createMusic } from "./music";
 import type { MusicService } from "./music/routes";
 import { createWhisper } from "./whisper";
@@ -17,6 +19,7 @@ export interface RunningWorker {
   sessions: SessionManager;
   music: MusicService;
   whisper: WhisperService;
+  compress: CompressService;
   port: number;
   hwaccels: string[];
   stop(): Promise<void>;
@@ -29,7 +32,8 @@ export async function startWorker(cfg: WorkerConfig = loadConfig()): Promise<Run
   await sessions.init();
   const music = await createMusic(cfg);
   const whisper = createWhisper(cfg);
-  const server = createServer({ cfg, sessions, ffmpegVersion: version, hwaccels, music, whisper });
+  const compress = createCompress();
+  const server = createServer({ cfg, sessions, ffmpegVersion: version, hwaccels, music, whisper, compress });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(cfg.port, cfg.host, () => resolve());
@@ -45,6 +49,7 @@ export async function startWorker(cfg: WorkerConfig = loadConfig()): Promise<Run
     sessions,
     music,
     whisper,
+    compress,
     port,
     hwaccels,
     stop() {
@@ -54,6 +59,7 @@ export async function startWorker(cfg: WorkerConfig = loadConfig()): Promise<Run
         await sessions.shutdown();
         await music.stop();
         await whisper.stop();
+        await compress.stop();
       })();
       return stopping;
     },
