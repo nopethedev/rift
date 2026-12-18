@@ -24,6 +24,3 @@ export function useDetails(item: Pick<CardItem, "type" | "tmdbId">, enabled = tr
   }, [key, item.tmdbId, item.type, enabled]);
   return d;
 }
-
-export const trailerSrc = (key: string) =>
-  `https://www.youtube-nocookie.com/embed/${key}?autoplay=1&mute=1&controls=0&playsinline=1&rel=0&modestbranding=1&loop=1&playlist=${key}&iv_load_policy=3&disablekb=1`;

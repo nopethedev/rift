@@ -4,7 +4,9 @@ import Link from "next/link";
 import { AnimatePresence, motion } from "motion/react";
 import { Check, Clapperboard, Play, Plus, X, Zap } from "lucide-react";
 import type { CardItem } from "@/lib/types";
+import { isLowPowerDevice, trailerEmbedUrl } from "@/lib/trailer-policy";
 import { useApp } from "@/components/providers";
+import { usePageVisible, useTrailerEnv } from "@/components/use-trailer";
 
 /** A not-in-library episode row: starts an on-demand stream when the server allows it for this account. */
 export function OnDemandEpisode({ tmdbId, season, episode, children }: { tmdbId: number; season: number; episode: number; children: React.ReactNode }) {
@@ -25,6 +27,9 @@ export function OnDemandEpisode({ tmdbId, season, episode, children }: { tmdbId:
 export function TitleActions({ card, playHref, playLabel, trailerKey, stream }: { card: CardItem; playHref: string | null; playLabel: string; trailerKey: string | null; resumeFraction: number | null; stream?: { season: number; episode: number } }) {
   const { inList, toggleList, onDemand, playOnDemand } = useApp();
   const [trailer, setTrailer] = useState(false);
+  const env = useTrailerEnv();
+  const pageVisible = usePageVisible();
+  const lowPower = isLowPowerDevice(env);
   const saved = inList(card);
   return (
     <>
@@ -46,7 +51,7 @@ export function TitleActions({ card, playHref, playLabel, trailerKey, stream }: 
         </button>
       </div>
       <AnimatePresence>
-        {trailer && trailerKey && (
+        {trailer && trailerKey && pageVisible && (
           <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-[70] flex items-center justify-center bg-black/85 p-4" onClick={() => setTrailer(false)}>
             <div className="relative aspect-video w-full max-w-4xl overflow-hidden rounded-xl bg-black shadow-2xl" onClick={(e) => e.stopPropagation()}>
               <iframe
@@ -54,7 +59,8 @@ export function TitleActions({ card, playHref, playLabel, trailerKey, stream }: 
                 className="size-full"
                 allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
                 allowFullScreen
-                src={`https://www.youtube-nocookie.com/embed/${trailerKey}?autoplay=1&rel=0&modestbranding=1`}
+                referrerPolicy="strict-origin-when-cross-origin"
+                src={trailerEmbedUrl(trailerKey, { lowPower })}
               />
               <button onClick={() => setTrailer(false)} aria-label="Close trailer" className="absolute right-3 top-3 rounded-full bg-black/70 p-2 hover:bg-black"><X className="size-5" /></button>
             </div>

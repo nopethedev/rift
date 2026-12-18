@@ -1,13 +1,13 @@
 "use client";
 import { useEffect } from "react";
 import { type Box, type Dir, pickNext } from "@/lib/spatial";
+import { TV_UA } from "@/lib/trailer-policy";
 
 const KEY_DIR: Record<string, Dir> = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" };
 /** Remote "back" buttons: generic, Tizen (10009), webOS (461), Android TV (4). */
 const BACK_KEY = new Set(["BrowserBack", "GoBack", "XF86Back"]);
 const BACK_CODE = new Set([10009, 461]);
 const FOCUSABLE = 'a[href], button, input, select, textarea, summary, [tabindex], [data-focusable]';
-const TV_UA = /SMART-TV|SmartTV|Tizen|Web0S|WebOS|NetCast|VIDAA|HbbTV|BRAVIA|AFTM|AFTT|AFTS|Android TV|GoogleTV|CrKey|Roku|Xbox|PlayStation|Hisense/i;
 
 export const TV_STORAGE_KEY = "rift.tv";
 export const isTvMode = () => document.documentElement.classList.contains("tv");

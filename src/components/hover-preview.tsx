@@ -1,11 +1,14 @@
 "use client";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { motion } from "motion/react";
 import { Check, ChevronDown, Library, Play, Plus, X, Zap } from "lucide-react";
 import { type CardItem, fmtDuration, tmdbImg } from "@/lib/types";
 import { Badge } from "./ui";
 import { useApp } from "./providers";
-import { trailerSrc, useDetails } from "./use-details";
+import { isLowPowerDevice, trailerEmbedUrl } from "@/lib/trailer-policy";
+import { useDetails } from "./use-details";
+import { usePageVisible, useTrailerEnv } from "./use-trailer";
 import { cardHref, playHref } from "@/lib/links";
 
 /**
@@ -15,6 +18,13 @@ import { cardHref, playHref } from "@/lib/links";
 export function PreviewSheet({ item, onClose }: { item: CardItem; onClose: () => void }) {
   const { inList, toggleList, onDemand, playOnDemand } = useApp();
   const d = useDetails(item);
+  const [trailerOn, setTrailerOn] = useState(false);
+  const env = useTrailerEnv();
+  const pageVisible = usePageVisible();
+  const lowPower = isLowPowerDevice(env);
+  useEffect(() => {
+    if (!pageVisible) setTrailerOn(false);
+  }, [pageVisible]);
   const w = Math.min(440, window.innerWidth - 24);
   const play = playHref({ ...item, playFileId: item.playFileId ?? d?.playFileId ?? null, available: item.available || !!d?.available });
   const saved = inList(item);
@@ -30,9 +40,28 @@ export function PreviewSheet({ item, onClose }: { item: CardItem; onClose: () =>
       >
         <div className="relative aspect-video bg-black">
           {backdrop && <img src={backdrop} alt="" className="absolute inset-0 size-full object-cover" />}
-          {d?.trailerKey && <iframe title={`${item.title} trailer`} className="absolute inset-0 size-full" allow="autoplay; encrypted-media; picture-in-picture" referrerPolicy="strict-origin-when-cross-origin" src={trailerSrc(d.trailerKey)} />}
+          {d?.trailerKey && trailerOn && pageVisible && (
+            <iframe
+              title={`${item.title} trailer`}
+              className="absolute inset-0 size-full"
+              allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+              allowFullScreen
+              referrerPolicy="strict-origin-when-cross-origin"
+              src={trailerEmbedUrl(d.trailerKey, { lowPower })}
+            />
+          )}
+          {d?.trailerKey && !trailerOn && (
+            <button
+              type="button"
+              onClick={() => setTrailerOn(true)}
+              aria-label={`Play trailer for ${item.title}`}
+              className="absolute inset-0 flex items-center justify-center bg-black/25 transition hover:bg-black/35"
+            >
+              <span className="inline-flex items-center gap-2 rounded-full bg-black/75 px-4 py-2 text-sm font-semibold"><Play className="size-4 fill-white" /> Trailer</span>
+            </button>
+          )}
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-surface to-transparent" />
-          <button onClick={onClose} aria-label="Close preview" className="absolute right-2 top-2 rounded-full bg-black/70 p-1.5"><X className="size-4" /></button>
+          <button onClick={onClose} aria-label="Close preview" className="absolute right-2 top-2 z-10 rounded-full bg-black/70 p-1.5"><X className="size-4" /></button>
         </div>
         <div className="space-y-2.5 p-3.5">
           <div className="flex items-center gap-2">

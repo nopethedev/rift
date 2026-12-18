@@ -7,7 +7,9 @@ import { type CardItem, fmtDuration, tmdbImg } from "@/lib/types";
 import { cardHref, playHref } from "@/lib/links";
 import { useApp } from "./providers";
 import { Badge, ProgressBar } from "./ui";
-import { trailerSrc, useDetails } from "./use-details";
+import { shouldMountTrailer, trailerEmbedUrl } from "@/lib/trailer-policy";
+import { useDetails } from "./use-details";
+import { useInView, usePageVisible, useTrailerEnv } from "./use-trailer";
 
 const HOVER_DELAY_MS = 700;
 /** 16:9 over the poster's 2:3 at the same height. */
@@ -28,6 +30,10 @@ export function PosterCard({ item, className, inline = false }: { item: CardItem
   const [side, setSide] = useState<"left" | "right">("left");
   const [broken, setBroken] = useState(false);
   const d = useDetails(item, expanded);
+  const env = useTrailerEnv();
+  const pageVisible = usePageVisible();
+  const inView = useInView(root, expanded);
+  const trailerReady = shouldMountTrailer(env, { visible: pageVisible, inView });
 
   const clear = () => { if (timer.current) clearTimeout(timer.current); timer.current = null; };
   useEffect(() => clear, []);
@@ -92,14 +98,14 @@ export function PosterCard({ item, className, inline = false }: { item: CardItem
             <div className="absolute inset-0 flex items-center justify-center bg-surface-2 p-3 text-center text-sm text-muted">{item.title}</div>
           )}
           {backdrop && <img src={backdrop} alt="" draggable={false} className={clsx("absolute inset-0 size-full object-cover transition-opacity duration-300", expanded ? "opacity-100" : "opacity-0")} />}
-          {expanded && d?.trailerKey && (
+          {expanded && d?.trailerKey && trailerReady && (
             <iframe
               title={`${item.title} trailer`}
               tabIndex={-1}
               className="pointer-events-none absolute inset-0 size-full scale-[1.02]"
-              allow="autoplay; encrypted-media; picture-in-picture"
+              allow="autoplay; encrypted-media"
               referrerPolicy="strict-origin-when-cross-origin"
-              src={trailerSrc(d.trailerKey)}
+              src={trailerEmbedUrl(d.trailerKey, { ambient: true })}
             />
           )}
           {!expanded && (item.progress || item.subtitle) && (
