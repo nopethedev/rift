@@ -258,7 +258,7 @@ export default function SettingsPage() {
           <Select label="Who can generate" value={s.whisperAccess} disabled={!s.whisperEnabled} onChange={(e) => set("whisperAccess", e.target.value as S["whisperAccess"])}>
             <option value="everyone">Everyone with an account</option><option value="admins">Administrators only</option>
           </Select>
-          <p className="text-xs text-muted">One file is transcribed at a time (a 2-hour film takes roughly 10 to 20 minutes on 4 CPU cores with the tiny model). Tiny is fast but makes mistakes with accents, music and noise; treat it as a good-enough fallback when no real subtitles exist. Save changes to apply.</p>
+          <p className="text-xs text-muted">One file is transcribed at a time in the background with 1–2 CPU threads; it pauses while a stream is transcoding so playback stays smooth. A 2-hour film takes roughly 15 to 30 minutes with the tiny model. Tiny is fast but makes mistakes with accents, music and noise; treat it as a good-enough fallback when no real subtitles exist. Save changes to apply.</p>
         </Card>
 
         <Card className="space-y-4">

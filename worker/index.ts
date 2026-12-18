@@ -31,7 +31,7 @@ export async function startWorker(cfg: WorkerConfig = loadConfig()): Promise<Run
   const sessions = new SessionManager(cfg, { hwaccels, toneMapping });
   await sessions.init();
   const music = await createMusic(cfg);
-  const whisper = createWhisper(cfg);
+  const whisper = createWhisper(cfg, { isBusy: () => sessions.transcoding });
   const compress = createCompress();
   const server = createServer({ cfg, sessions, ffmpegVersion: version, hwaccels, music, whisper, compress });
   await new Promise<void>((resolve, reject) => {

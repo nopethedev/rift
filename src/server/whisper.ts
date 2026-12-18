@@ -6,7 +6,7 @@ import { workerFetch } from "./transcode";
 export type WhisperJobState = "queued" | "loading" | "detecting" | "running" | "done" | "failed" | "cancelled";
 export interface WhisperJob {
   id: string; state: WhisperJobState; progress: number; coveredSec: number; durationSec: number; language?: string; detected?: { lang: string; confidence: number };
-  translate: boolean; model: string; version: number; cues: number; speed?: number; queuePosition?: number; error?: string; startedAt: number; finishedAt?: number;
+  translate: boolean; model: string; version: number; cues: number; speed?: number; queuePosition?: number; pausedForStream?: boolean; error?: string; startedAt: number; finishedAt?: number;
 }
 export interface WhisperStartRequest { inputPath: string; audioStreamIndex?: number; startSec?: number; language: string; translate: boolean; model: string }
 export interface WhisperWorkerStatus { installed: boolean; error?: string; running: number; queued: number }

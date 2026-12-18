@@ -67,6 +67,8 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
   const [flash, setFlash] = useState<{ side: "left" | "right"; n: number } | null>(null);
   const tapRef = useRef<{ at: number; x: number; timer: ReturnType<typeof setTimeout> | null }>({ at: 0, x: 0, timer: null });
   const [subRev, setSubRev] = useState<Record<string, number>>({});
+  const aiSeen = useRef<Record<string, string>>({});
+  const aiRevSeen = useRef<Record<string, string>>({});
   const [aiBusy, setAiBusy] = useState(false);
   const [aiMsg, setAiMsg] = useState("");
 
@@ -119,11 +121,26 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
       try {
         const r = await fetch(`/api/subtitles/ai/${fileId}`);
         if (!r.ok || !live) return;
-        const st = (await r.json()) as { subtitle?: { id: string; status: "generating" | "ready" | "failed"; progress: number; label: string; note?: string } };
+        const st = (await r.json()) as { subtitle?: { id: string; status: "generating" | "ready" | "failed"; progress: number; label: string; note?: string; vttVersion?: number } };
         const u = st.subtitle;
         if (!u || !live) return;
-        setInfo((i) => (i ? { ...i, subtitles: i.subtitles.map((s) => (s.id === u.id ? { ...s, status: u.status, progress: u.progress, label: u.label, note: u.note } : s)) } : i));
-        setSubRev((m) => ({ ...m, [u.id]: (m[u.id] ?? 0) + 1 }));
+        // Update only when something changed: a new info object restarts nothing, but avoids needless renders.
+        const seen = `${u.status}|${u.progress}|${u.label}|${u.note ?? ""}|${u.vttVersion ?? 0}`;
+        if (aiSeen.current[u.id] !== seen) {
+          aiSeen.current[u.id] = seen;
+          setInfo((i) => {
+            if (!i) return i;
+            const cur = i.subtitles.find((s) => s.id === u.id);
+            if (!cur || (cur.status === u.status && cur.progress === u.progress && cur.label === u.label && (cur.note ?? "") === (u.note ?? ""))) return i;
+            return { ...i, subtitles: i.subtitles.map((s) => (s.id === u.id ? { ...s, status: u.status, progress: u.progress, label: u.label, note: u.note } : s)) };
+          });
+        }
+        // Reload the <track> only when the VTT file really changed (new cues) or the job ended, not on every poll.
+        const rev = `${u.status}|${u.vttVersion ?? 0}`;
+        if (aiRevSeen.current[u.id] !== rev) {
+          aiRevSeen.current[u.id] = rev;
+          setSubRev((m) => ({ ...m, [u.id]: (m[u.id] ?? 0) + 1 }));
+        }
       } catch { /* try again */ }
     };
     const t = setInterval(poll, 4000);
@@ -152,6 +169,8 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
 
   /* ---- (re)start engine whenever source options change ---- */
   const startAtRef = useRef<number | null>(null);
+  // Only the fields that affect playback: subtitle progress updates must never restart the stream.
+  const playKey = info ? JSON.stringify([info.fileId, info.durationSec, info.resumeSec, info.hls ?? null, info.video, info.audio, info.ladder, info.enforceMediabunnyAudio]) : "";
   useEffect(() => {
     const video = videoRef.current;
     if (!info || !video) return;
@@ -232,7 +251,7 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [info, audioOrdinal, forceHls, fileId]);
+  }, [playKey, audioOrdinal, forceHls, fileId]);
 
   /* ---- video element events ---- */
   useEffect(() => {

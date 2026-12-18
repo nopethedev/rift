@@ -46,7 +46,10 @@ export async function whisperInstalled(): Promise<{ installed: boolean; error?: 
 
 export function defaultThreads(): number {
   const env = Number(process.env.WHISPER_THREADS);
-  return Number.isInteger(env) && env > 0 ? env : Math.max(1, Math.min(4, os.availableParallelism?.() ?? os.cpus().length));
+  if (Number.isInteger(env) && env > 0) return env;
+  const cores = os.availableParallelism?.() ?? os.cpus().length;
+  // Leave CPU for the web app and playback: 1 thread on 1-2 cores, 2 on larger machines.
+  return Math.max(1, Math.min(2, cores - 1));
 }
 
 export async function loadTransformersTranscriber(o: TranscriberOptions): Promise<Transcriber> {

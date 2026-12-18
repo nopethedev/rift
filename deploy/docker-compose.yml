@@ -68,9 +68,9 @@ services:
       SINK_PUBLIC_HOST: ${SINK_PUBLIC_HOST:-worker}
       SINK_PUBLIC_IP: ${SINK_PUBLIC_IP:-}
       SINK_TLS_DIR: /sink
-      # Automatic subtitles (Whisper tiny, CPU): threads per job and jobs at once
+      # Automatic subtitles (Whisper tiny, CPU): threads per job and jobs at once (empty threads = auto: 1-2 threads)
       WHISPER_CACHE_DIR: /whisper-models
-      WHISPER_THREADS: ${WHISPER_THREADS:-4}
+      WHISPER_THREADS: "${WHISPER_THREADS:-}"
       WHISPER_CONCURRENCY: ${WHISPER_CONCURRENCY:-1}
     volumes:
       # Media must be mounted at the same path as in the web container, read-write: compression writes the new file

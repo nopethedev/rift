@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WhisperJobs, type JobStatus, type WhisperRequest } from "./jobs";
-import { WhisperUnavailableError, type Transcriber } from "./transcriber";
+import { defaultThreads, WhisperUnavailableError, type Transcriber } from "./transcriber";
 import type { Word } from "./cues";
 
 let dir: string;
@@ -180,5 +180,67 @@ describe("WhisperJobs", () => {
     const s4 = await finish(j4, (await j4.start(req({ inputPath: silentVideo }))).id);
     expect(s4.state).toBe("failed");
     expect(s4.error).toMatch(/no readable audio|ffprobe|decode/i);
+  });
+
+  it("caches finished results on disk and reuses them after a restart without transcribing again", async () => {
+    const cacheDir = path.join(dir, "cache");
+    const tr = new Fake();
+    const jobs = make(tr, { cacheDir });
+    const first = await jobs.start(req({ language: "en" }));
+    const done = await finish(jobs, first.id);
+    expect(done.state).toBe("done");
+    const vtt = jobs.vtt(done.id)!;
+    expect(vtt.startsWith("WEBVTT")).toBe(true);
+    await jobs.stop();
+
+    let transcriberCalls = 0;
+    const restarted = new WhisperJobs({
+      blockSec: 8, overlapSec: 2, cacheDir,
+      makeTranscriber: async () => { transcriberCalls++; return new Fake(); },
+    });
+    const again = await restarted.start(req({ language: "en" }));
+    expect(again.id).toBe(done.id);
+    expect(again.state).toBe("done");
+    expect(again.progress).toBe(1);
+    expect(again.language).toBe("en");
+    expect(restarted.vtt(again.id)).toBe(vtt);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(transcriberCalls).toBe(0);
+    await restarted.stop();
+  });
+
+  it("waits between blocks while a stream is transcoding, then resumes", async () => {
+    let busy = true;
+    const tr = new Fake();
+    const jobs = make(tr, { isBusy: () => busy, yieldMs: 20 });
+    const st = await jobs.start(req({ language: "en" }));
+    const t0 = Date.now();
+    while (!jobs.get(st.id)!.pausedForStream) {
+      if (Date.now() - t0 > 8000) throw new Error("job did not pause for the stream; state " + jobs.get(st.id)!.state);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(jobs.get(st.id)!.state).toBe("running");
+    expect(tr.calls.length).toBe(0);
+    busy = false;
+    const done = await finish(jobs, st.id);
+    expect(done.state).toBe("done");
+    expect(done.pausedForStream).toBeFalsy();
+    expect(tr.calls.length).toBeGreaterThan(0);
+    await jobs.stop();
+  });
+
+  it("defaults to a low thread count so streaming keeps CPU", () => {
+    const old = process.env.WHISPER_THREADS;
+    delete process.env.WHISPER_THREADS;
+    try {
+      const n = defaultThreads();
+      expect(n).toBeGreaterThanOrEqual(1);
+      expect(n).toBeLessThanOrEqual(2);
+      process.env.WHISPER_THREADS = "3";
+      expect(defaultThreads()).toBe(3);
+    } finally {
+      if (old === undefined) delete process.env.WHISPER_THREADS;
+      else process.env.WHISPER_THREADS = old;
+    }
   });
 });

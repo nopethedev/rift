@@ -124,6 +124,12 @@ export class SessionManager {
     return this.sessions.size;
   }
 
+  /** True while any playback session has an ffmpeg run actively encoding (a paused throttle run does not count). */
+  get transcoding(): boolean {
+    for (const s of this.sessions.values()) for (const v of s.variants) if (v.run?.state === "starting" || v.run?.state === "running") return true;
+    return false;
+  }
+
   /** Create the work dir, delete stale session dirs left by a previous process, start the idle reaper. */
   async init() {
     await fs.mkdir(this.cfg.transcodeDir, { recursive: true });

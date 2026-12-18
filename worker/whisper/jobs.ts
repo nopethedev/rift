@@ -4,8 +4,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { cleanCues, toVtt, windowEnergy, wordsToCues, type Word } from "./cues";
-import { WhisperUnavailableError, type Transcriber } from "./transcriber";
+import { defaultThreads, WhisperUnavailableError, type Transcriber } from "./transcriber";
 
 export interface WhisperRequest {
   inputPath: string;
@@ -39,6 +41,8 @@ export interface JobStatus {
   /** Transcription speed relative to real time. */
   speed?: number;
   queuePosition?: number;
+  /** True while the job waits for active stream transcodes to finish (keeps playback smooth). */
+  pausedForStream?: boolean;
   error?: string;
   startedAt: number;
   finishedAt?: number;
@@ -54,6 +58,12 @@ export interface JobsOptions {
   blockSec?: number;
   overlapSec?: number;
   threads?: number;
+  /** Pauses between audio blocks while this returns true (a stream is being transcoded), so playback keeps the CPU. */
+  isBusy?: () => boolean;
+  /** How often to check `isBusy` while paused. */
+  yieldMs?: number;
+  /** Folder where finished VTT results are cached across worker restarts (none when unset). */
+  cacheDir?: string;
 }
 
 const SR = 16000;
@@ -76,7 +86,21 @@ class Job {
   procs = new Set<ChildProcess>();
   cancelled = false;
   vttCache?: { version: number; text: string };
+  /** VTT loaded from the disk cache (finished job, no words in memory). */
+  cachedVtt?: string;
+  pausedForStream = false;
   constructor(public id: string, public req: WhisperRequest) {}
+}
+
+interface CachedMeta {
+  version: 1;
+  durationSec: number;
+  language?: string;
+  detected?: { lang: string; confidence: number };
+  translate: boolean;
+  model: string;
+  cues: number;
+  finishedAt: number;
 }
 
 const sha = (s: string) => createHash("sha1").update(s).digest("hex");
@@ -87,10 +111,10 @@ export class WhisperJobs {
   private running = 0;
   private transcribers = new Map<string, Promise<Transcriber>>();
   private timer?: NodeJS.Timeout;
-  private readonly o: Required<Omit<JobsOptions, "ffmpegPath" | "ffprobePath">> & Pick<JobsOptions, "ffmpegPath" | "ffprobePath">;
+  private readonly o: JobsOptions & { maxConcurrent: number; retentionMs: number; blockSec: number; overlapSec: number; threads: number; yieldMs: number };
 
   constructor(o: JobsOptions) {
-    this.o = { maxConcurrent: 1, retentionMs: 30 * 60_000, blockSec: 120, overlapSec: 3, threads: 4, ...o };
+    this.o = { maxConcurrent: 1, retentionMs: 30 * 60_000, blockSec: 60, overlapSec: 3, threads: defaultThreads(), yieldMs: 500, ...o };
     this.timer = setInterval(() => this.purge(), 60_000);
     this.timer.unref();
   }
@@ -109,7 +133,22 @@ export class WhisperJobs {
     const existing = this.jobs.get(id);
     if (existing && existing.state !== "failed" && existing.state !== "cancelled") return this.status(existing);
     const job = new Job(id, req);
-    this.jobs.set(id, job);
+    this.jobs.set(id, job); // reserve the id while the disk cache is checked
+    const cached = await this.loadCached(id);
+    if (job.cancelled) return this.status(job);
+    if (cached) {
+      job.state = "done";
+      job.cachedVtt = cached.vtt;
+      job.durationSec = cached.meta.durationSec;
+      job.covered = cached.meta.durationSec;
+      job.language = cached.meta.language;
+      job.detected = cached.meta.detected;
+      job.version = 1;
+      job.cueCount = cached.meta.cues;
+      job.startedAt = cached.meta.finishedAt || Date.now();
+      job.finishedAt = cached.meta.finishedAt || Date.now();
+      return this.status(job);
+    }
     this.queue.push(job);
     queueMicrotask(() => this.pump());
     return this.status(job);
@@ -123,6 +162,7 @@ export class WhisperJobs {
   vtt(id: string): string | null {
     const j = this.jobs.get(id);
     if (!j) return null;
+    if (j.cachedVtt !== undefined) return j.cachedVtt;
     if (j.vttCache?.version === j.version) return j.vttCache.text;
     const cues = cleanCues(wordsToCues(j.words), { rms: (a, b) => windowEnergy(j.energy, BIN, a, b) });
     j.cueCount = cues.length;
@@ -153,6 +193,7 @@ export class WhisperJobs {
       id: j.id, state: j.state, progress: j.state === "done" ? 1 : j.durationSec ? Math.min(1, j.covered / j.durationSec) : 0, coveredSec: j.covered, durationSec: j.durationSec,
       language: j.language, detected: j.detected, translate: j.req.translate, model: j.req.model, version: j.version, cues: j.cueCount,
       speed: elapsed > 3 && j.covered > 0 ? j.covered / elapsed : undefined, queuePosition: j.state === "queued" ? this.queue.indexOf(j) + 1 : undefined,
+      pausedForStream: j.pausedForStream || undefined,
       error: j.error, startedAt: j.startedAt, finishedAt: j.finishedAt,
     };
   }
@@ -203,9 +244,11 @@ export class WhisperJobs {
       await this.transcribeRegion(j, tr, start, j.durationSec, lang, translate);
       if (start > 1) await this.transcribeRegion(j, tr, 0, start, lang, translate);
       if (j.cancelled) return;
-      j.state = "done";
       j.finishedAt = Date.now();
       j.version++;
+      // Write the result to disk before clients see "done" so a retry or restart reuses it without transcribing again.
+      await this.saveCache(j).catch(() => {});
+      j.state = "done";
     } catch (e) {
       if (j.cancelled) return;
       j.state = "failed";
@@ -241,6 +284,7 @@ export class WhisperJobs {
       // light dynamic range compression: dialogue under loud effects is what we want the model to hear
       "-af", "dynaudnorm=f=200:g=11:m=8", "-ac", "1", "-ar", String(SR), "-f", "s16le", "pipe:1"];
     const p = spawn(this.ffmpeg(), args, { stdio: ["ignore", "pipe", "pipe"] });
+    if (p.pid) { try { os.setPriority(p.pid, 19); } catch { /* not permitted here */ } } // lowest CPU priority: streaming wins
     j.procs.add(p);
     let err = "";
     p.stderr.on("data", (d) => (err = (err + d).slice(-400)));
@@ -297,6 +341,8 @@ export class WhisperJobs {
         const win = new Float32Array(tail.length + cur.length + head.length);
         win.set(tail, 0); win.set(cur, tail.length); win.set(head, tail.length + cur.length);
         const winStart = t - tail.length / SR;
+        await this.waitForIdle(j);
+        if (j.cancelled) return;
         const words = await tr.transcribe(win, { language: lang, translate });
         if (j.cancelled) return;
         // Each word belongs to the block its midpoint falls in; the overlap only gives the model context at the seams.
@@ -336,11 +382,53 @@ export class WhisperJobs {
     const votes = new Map<string, number>();
     let total = 0;
     for (const s of loud) {
+      await this.waitForIdle(j);
+      if (j.cancelled) break;
       const d = await tr.detectLanguage(s.pcm);
       votes.set(d.lang, (votes.get(d.lang) ?? 0) + d.confidence);
       total += d.confidence;
     }
     const [lang, score] = [...votes.entries()].sort((a, b) => b[1] - a[1])[0];
     return { lang, confidence: total ? score / total : 0 };
+  }
+
+  /** Wait between blocks while a playback stream is transcoding, so the player keeps the CPU it needs. */
+  private async waitForIdle(j: Job) {
+    const busy = this.o.isBusy;
+    if (!busy) return;
+    let waiting = false;
+    while (!j.cancelled && busy()) {
+      if (!waiting) { waiting = true; j.pausedForStream = true; }
+      await new Promise((r) => setTimeout(r, this.o.yieldMs));
+    }
+    if (waiting) j.pausedForStream = false;
+  }
+
+  private async loadCached(id: string): Promise<{ vtt: string; meta: CachedMeta } | null> {
+    if (!this.o.cacheDir) return null;
+    try {
+      const base = path.join(this.o.cacheDir, id);
+      const vtt = await fs.readFile(`${base}.vtt`, "utf8");
+      const meta = JSON.parse(await fs.readFile(`${base}.json`, "utf8")) as CachedMeta;
+      if (meta.version !== 1 || typeof meta.durationSec !== "number" || !vtt.startsWith("WEBVTT")) return null;
+      return { vtt, meta };
+    } catch { return null; }
+  }
+
+  private async saveCache(j: Job) {
+    if (!this.o.cacheDir) return;
+    const vtt = this.vtt(j.id);
+    if (vtt === null) return;
+    await fs.mkdir(this.o.cacheDir, { recursive: true });
+    const base = path.join(this.o.cacheDir, j.id);
+    const meta: CachedMeta = { version: 1, durationSec: j.durationSec, language: j.language, detected: j.detected, translate: j.req.translate, model: j.req.model, cues: j.cueCount, finishedAt: j.finishedAt ?? Date.now() };
+    await this.atomicWrite(`${base}.vtt`, vtt);
+    await this.atomicWrite(`${base}.json`, JSON.stringify(meta));
+  }
+
+  private async atomicWrite(file: string, text: string) {
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    await fs.writeFile(tmp, text, "utf8");
+    await fs.rename(tmp, file);
   }
 }

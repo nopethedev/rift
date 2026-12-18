@@ -1,5 +1,5 @@
 import "server-only";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { db } from "./db";
@@ -22,7 +22,7 @@ export interface AiState {
   /** Why it is not available (shown to admins / in the player). */
   reason?: string;
   /** The AI subtitle track of this file, if one exists or is being generated. */
-  subtitle?: { id: string; status: "generating" | "ready" | "failed"; progress: number; label: string; language?: string; note?: string };
+  subtitle?: { id: string; status: "generating" | "ready" | "failed"; progress: number; label: string; language?: string; note?: string; /** VTT file change stamp: changes only when new cues were written. */ vttVersion?: number };
 }
 
 // ---------- worker availability (cached briefly) ----------
@@ -52,7 +52,11 @@ const dto = (s: Subtitle): NonNullable<AiState["subtitle"]> => ({ id: s.id, stat
 export async function aiState(fileId: string, user: { role: "ADMIN" | "USER" }): Promise<AiState> {
   const s = await getSettings();
   const row = await db.subtitle.findFirst({ where: { mediaFileId: fileId, source: "auto" }, orderBy: { createdAt: "desc" } });
-  const sub = row ? dto(row) : undefined;
+  let sub = row ? dto(row) : undefined;
+  if (row && sub) {
+    const st = await stat(row.path).catch(() => null);
+    if (st) sub = { ...sub, vttVersion: Math.round(st.mtimeMs) };
+  }
   if (!mayUse(s, user)) return { available: false, reason: s.whisperEnabled ? "Automatic subtitles are limited to administrators." : "Automatic subtitles are turned off.", subtitle: sub };
   const w = await workerStatus();
   if ("error" in w && !("installed" in w)) return { available: false, reason: w.error, subtitle: sub };
@@ -62,8 +66,12 @@ export async function aiState(fileId: string, user: { role: "ADMIN" | "USER" }):
 }
 
 // ---------- watching jobs ----------
-const g = globalThis as unknown as { __riftAiWatch?: Map<string, NodeJS.Timeout> };
+const g = globalThis as unknown as {
+  __riftAiWatch?: Map<string, NodeJS.Timeout>;
+  __riftAiStart?: Map<string, Promise<NonNullable<AiState["subtitle"]>>>;
+};
 const watchers = (g.__riftAiWatch ??= new Map());
+const starts = (g.__riftAiStart ??= new Map());
 
 async function writeVtt(file: string, text: string) {
   const tmp = `${file}.${randomUUID().slice(0, 8)}.tmp`;
@@ -105,7 +113,8 @@ function watch(subId: string) {
       await db.subtitle.update({ where: { id: subId }, data: { status: "failed", note: job.state === "cancelled" ? "Cancelled" : job.error ?? "Failed" } }).catch(() => {});
       return stop();
     }
-    await db.subtitle.update({ where: { id: subId }, data: { progress: job.progress, language: lang ?? null, note: job.state === "queued" ? `Waiting in line (${job.queuePosition ?? 1})` : job.state === "loading" ? "Loading the speech model…" : job.state === "detecting" ? "Detecting the language…" : null, label: label(lang, { translate: job.translate && lang !== "en", status: "generating", progress: job.progress }) } }).catch(() => {});
+    const note = job.pausedForStream ? "Paused while a stream is playing" : job.state === "queued" ? `Waiting in line (${job.queuePosition ?? 1})` : job.state === "loading" ? "Loading the speech model…" : job.state === "detecting" ? "Detecting the language…" : null;
+    await db.subtitle.update({ where: { id: subId }, data: { progress: job.progress, language: lang ?? null, note, label: label(lang, { translate: job.translate && lang !== "en", status: "generating", progress: job.progress }) } }).catch(() => {});
   };
   const stop = () => { const t = watchers.get(subId); if (t) clearInterval(t); watchers.delete(subId); };
   const timer = setInterval(() => void tick().catch(() => {}), 3000);
@@ -130,26 +139,40 @@ export async function startAiSubtitles(fileId: string, user: { role: "ADMIN" | "
   if (!file || file.status === "missing") throw new HttpError(404, "Media not found");
   const translate = o.translate ?? s.whisperTranslate;
   const language = o.language ?? s.whisperLanguage;
-  // One AI track per file and option set: asking again returns the existing one (a failed one is retried).
-  const existing = await db.subtitle.findFirst({ where: { mediaFileId: fileId, source: "auto", format: translate ? "ai-translate" : "ai" }, orderBy: { createdAt: "desc" } });
-  if (existing && existing.status !== "failed") { if (existing.status === "generating") watch(existing.id); return dto(existing); }
+  // Two player loads at once must not create two rows (and two jobs) for the same file and option set.
+  const key = `${fileId}:${translate}`;
+  const inflight = starts.get(key);
+  if (inflight) return inflight;
+  const p = (async (): Promise<NonNullable<AiState["subtitle"]>> => {
+    // One AI track per file and option set: asking again returns the existing one (a failed one is retried).
+    const existing = await db.subtitle.findFirst({ where: { mediaFileId: fileId, source: "auto", format: translate ? "ai-translate" : "ai" }, orderBy: { createdAt: "desc" } });
+    if (existing && existing.status !== "failed") { if (existing.status === "generating") watch(existing.id); return dto(existing); }
 
-  let probe: ProbeResult | null = null;
-  try { probe = file.probe ? (JSON.parse(file.probe) as ProbeResult) : null; } catch { /* ignore */ }
-  const audio = probe?.streams.filter((x) => x.type === "audio") ?? [];
-  if (probe && !audio.length) throw new HttpError(422, "This file has no audio track to transcribe.");
-  // Prefer the track marked default, else the first.
-  const track = audio.find((a) => a.default) ?? audio[0];
+    let probe: ProbeResult | null = null;
+    try { probe = file.probe ? (JSON.parse(file.probe) as ProbeResult) : null; } catch { /* ignore */ }
+    const audio = probe?.streams.filter((x) => x.type === "audio") ?? [];
+    if (probe && !audio.length) throw new HttpError(422, "This file has no audio track to transcribe.");
+    // Prefer the track marked default, else the first.
+    const track = audio.find((a) => a.default) ?? audio[0];
 
-  const job = await whisperWorker.start({ inputPath: file.path, audioStreamIndex: track?.index, startSec: o.startSec && o.startSec > 5 ? o.startSec : undefined, language, translate, model: s.whisperModel });
-  const id = existing?.id ?? randomUUID();
-  const out = path.join(subDir(fileId), `ai-${job.id.slice(0, 12)}.vtt`);
-  await mkdir(subDir(fileId), { recursive: true });
-  await writeFile(out, "WEBVTT\n\n", "utf8");
-  const data = { mediaFileId: fileId, language: language === "auto" ? null : language, label: label(language === "auto" ? undefined : language, { translate, status: "generating", progress: 0 }), format: translate ? "ai-translate" : "ai", path: out, source: "auto", isDefault: false, status: "generating", progress: 0, jobId: job.id, note: null as string | null };
-  const row = existing ? await db.subtitle.update({ where: { id }, data }) : await db.subtitle.create({ data: { id, ...data } });
-  watch(row.id);
-  return dto(row);
+    const job = await whisperWorker.start({ inputPath: file.path, audioStreamIndex: track?.index, startSec: o.startSec && o.startSec > 5 ? o.startSec : undefined, language, translate, model: s.whisperModel });
+    const id = existing?.id ?? randomUUID();
+    const out = existing?.path ?? path.join(subDir(fileId), `ai-${job.id.slice(0, 12)}.vtt`);
+    await mkdir(subDir(fileId), { recursive: true });
+    // A finished result from the worker's disk cache is ready at once: no "generating" row or watcher needed.
+    const ready = job.state === "done";
+    if (ready) await writeVtt(out, await whisperWorker.vtt(job.id));
+    else await writeFile(out, "WEBVTT\n\n", "utf8");
+    const lang = job.language ?? (language === "auto" ? undefined : language);
+    const status = ready ? "ready" : "generating";
+    const progress = ready ? 1 : 0;
+    const data = { mediaFileId: fileId, language: lang ?? null, label: label(lang, { translate: job.translate && lang !== "en", status, progress }), format: translate ? "ai-translate" : "ai", path: out, source: "auto", isDefault: false, status, progress, jobId: job.id, note: null as string | null };
+    const row = existing ? await db.subtitle.update({ where: { id }, data }) : await db.subtitle.create({ data: { id, ...data } });
+    if (!ready) watch(row.id);
+    return dto(row);
+  })();
+  starts.set(key, p);
+  try { return await p; } finally { if (starts.get(key) === p) starts.delete(key); }
 }
 
 export async function cancelAiSubtitles(fileId: string, user: { role: "ADMIN" | "USER" }) {
