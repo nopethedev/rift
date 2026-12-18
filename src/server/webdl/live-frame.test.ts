@@ -314,6 +314,16 @@ describe("the sidecar draws and reports", () => {
     // The checkbox is a checkbox even if the label is missing or an animation is still running.
     expect(py).not.toContain("label or anims <= 0");
     expect(py).toContain('if not detail:\n            detail = "the widget did not show a clickable checkbox before the budget ran out; no click was sent"');
+    // A Turnstile checkbox input spans the whole label (185 x 24 on the live endpoint): aim at the 24 x 24 tick box
+    // square at its left end, and use the browser's own real mouse instead of the library clicking the label text.
+    expect(py).toContain("def checkbox_click_point(box: dict | None) -> tuple[float, float]");
+    expect(py).toContain("def checkbox_is_wide(box: dict | None) -> bool");
+    expect(py).toContain("the tick box sits in a wide label box");
+    expect(py).toContain("the real mouse clicks the tick box square itself");
+    expect(py).toContain('checkbox_is_wide((watcher.checkbox or snap.get("checkbox") or {}).get("box"))');
+    // A library click followed by its own post-click timeout is not a failed click: the page and watcher decide.
+    expect(py).toContain("playwright-captcha clicked the checkbox; its post-click check did not confirm");
+    expect(py).toContain("elif library_clicked:");
   });
 
   it("uses a per-host profile, logs browser facts and checks the host clock", () => {

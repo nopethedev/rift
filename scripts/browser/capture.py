@@ -1975,6 +1975,33 @@ def _checkbox_label(info: dict | None) -> str:
     return f"{tag}#{ident}" if ident else tag
 
 
+def checkbox_click_point(box: dict | None) -> tuple[float, float]:
+    """The point to click on a checkbox box, in the same CSS pixels as the box.
+
+    Turnstile makes its transparent checkbox input span the whole 185 x 24 label, while the visible 24 x 24 tick box
+    square sits at the left end. The middle of that input is the label text, so a click there is not aimed at the tick
+    box. For a wide box, aim at the centre of the square at its left end; for a normal square box, aim at its centre.
+    """
+    box = box if isinstance(box, dict) else {}
+    x = float(box.get("x") or 0.0)
+    y = float(box.get("y") or 0.0)
+    w = float(box.get("width") or 0.0)
+    h = float(box.get("height") or 0.0)
+    if w > h * 1.6 and h >= 8:
+        return x + h / 2.0, y + h / 2.0
+    if h > w * 1.6 and w >= 8:
+        return x + w / 2.0, y + w / 2.0
+    return x + w / 2.0, y + h / 2.0
+
+
+def checkbox_is_wide(box: dict | None) -> bool:
+    """True when the checkbox input is a wide label overlay (a 24 px tick box inside a wider row)."""
+    box = box if isinstance(box, dict) else {}
+    w = float(box.get("width") or 0.0)
+    h = float(box.get("height") or 0.0)
+    return (w > h * 1.6 and h >= 8) or (h > w * 1.6 and w >= 8)
+
+
 async def page_cdp_session(page):
     """A cached read-only CDP session for the page target."""
     key = id(page)
@@ -2117,28 +2144,31 @@ async def cdp_checkbox_in_frame(frame) -> dict | None:
             continue
         if not isinstance(value, dict) or value.get("hidden"):
             continue
+        fx = float(value.get("x") or 0.0)
+        fy = float(value.get("y") or 0.0)
         w = float(value.get("w") or 0.0)
         h = float(value.get("h") or 0.0)
         if w < 2 or h < 2:
             continue
-        lx = float(value.get("x") or 0.0) + w / 2.0
-        ly = float(value.get("y") or 0.0) + h / 2.0
         is_main = frame == getattr(getattr(frame, "page", None), "main_frame", None)
         if is_main:
-            px, py = lx, ly
+            box = {"x": fx, "y": fy, "width": w, "height": h}
         else:
             rect = await frame_rect(frame)
             if rect is not None:
-                px, py = map_frame_point(rect, rect["inner"], (lx, ly))
+                bx, by = map_frame_point(rect, rect["inner"], (fx, fy))
+                bx2, by2 = map_frame_point(rect, rect["inner"], (fx + w, fy + h))
+                box = {"x": bx, "y": by, "width": bx2 - bx, "height": by2 - by}
             else:
-                px, py = lx, ly
+                box = {"x": fx, "y": fy, "width": w, "height": h}
+        px, py = checkbox_click_point(box)
         element = f"{tag}#{amap.get('id', '')}" if amap.get("id") else (str(value.get("tag") or tag) or "checkbox")
         return {
             "x": px,
             "y": py,
             "frame": frame,
             "element": element,
-            "box": {"x": px - w / 2.0, "y": py - h / 2.0, "width": w, "height": h},
+            "box": box,
             "source": "cdp",
             "shadow_text": str(value.get("text") or ""),
             "opacity": float(value.get("opacity") or 1.0),
@@ -2160,9 +2190,10 @@ async def checkbox_in_place(place) -> dict | None:
             if not isinstance(style, dict) or style.get("hidden"):
                 continue
             info = await locator.evaluate("el => ({tag: el.tagName.toLowerCase(), id: el.id || ''})")
+            px, py = checkbox_click_point(box)
             return {
-                "x": float(box["x"]) + float(box["width"]) / 2,
-                "y": float(box["y"]) + float(box["height"]) / 2,
+                "x": px,
+                "y": py,
                 "frame": place,
                 "element": _checkbox_label(info),
                 "box": box,
@@ -2577,9 +2608,10 @@ async def frame_checkbox_target(frame) -> dict | None:
                 if not isinstance(style, dict) or style.get("hidden"):
                     continue
                 info = await element.evaluate("el => ({tag: el.tagName.toLowerCase(), id: el.id || ''})")
+                px, py = checkbox_click_point(box)
                 return {
-                    "x": float(box["x"]) + float(box["width"]) / 2,
-                    "y": float(box["y"]) + float(box["height"]) / 2,
+                    "x": px,
+                    "y": py,
                     "frame": frame,
                     "element": _checkbox_label(info),
                     "box": box,
@@ -2837,6 +2869,19 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
             if not solved and watcher.state == "stuck":
                 detail = 'cloudflare shows "Stuck looping?" before any click was made; not clicking'
                 log(f"solver: {detail}")
+            elif (
+                not solved
+                and watcher.state == "checkbox"
+                and page_alive(page)
+                and time.monotonic() < deadline
+                and checkbox_is_wide((watcher.checkbox or snap.get("checkbox") or {}).get("box"))
+            ):
+                box = (watcher.checkbox or snap.get("checkbox") or {}).get("box") or {}
+                log(
+                    f"solver: the tick box sits in a wide label box ({int(float(box.get('width') or 0))} x "
+                    f"{int(float(box.get('height') or 0))}); the real mouse clicks the tick box square itself "
+                    "instead of the library clicking the label text"
+                )
             elif not solved and watcher.state == "checkbox" and page_alive(page) and time.monotonic() < deadline:
                 # 2. One library attempt, only with the checkbox shown, with a single click.
                 captcha_type = order[0]
@@ -2906,8 +2951,19 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
                 click_ok = any("Checkbox clicked successfully" in line for line in lines)
                 click_tried = click_ok or any("Error clicking checkbox" in line for line in lines)
                 watcher.click_pending = False
+                library_clicked = False
                 if click_ok:
                     watcher.mark_click(pre_keys)
+                    library_clicked = True
+                    if solver_error:
+                        # The library clicked the checkbox, then its own post-click check failed (on Patchright
+                        # its networkidle wait raises a different TimeoutError class). The click is already in;
+                        # do not report it as a failed click, and let the watcher judge the page.
+                        log(
+                            f"solver: playwright-captcha clicked the checkbox; its post-click check did not confirm "
+                            f"the clear ({solver_error}); checking the page"
+                        )
+                        solver_error = ""
                 else:
                     watcher.clicked = False
                     watcher.click_keys = ()
@@ -2919,6 +2975,8 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
                     # found nothing to click. A quiet return is not a success: only its solved line is a signal.
                     if any("Solved successfully" in line for line in lines):
                         library_solved = True
+                    elif library_clicked:
+                        pass
                     elif any("No Cloudflare challenge detected" in line for line in lines):
                         detail = f"playwright-captcha found no Cloudflare {kind_name} challenge to click"
                         log(f"solver: {kind_name} attempt failed ({detail})")
