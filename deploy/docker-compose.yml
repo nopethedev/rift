@@ -73,8 +73,9 @@ services:
       WHISPER_THREADS: ${WHISPER_THREADS:-4}
       WHISPER_CONCURRENCY: ${WHISPER_CONCURRENCY:-1}
     volumes:
-      # Media must be mounted at the same path as in the web container.
-      - ${MEDIA_PATH:-./media}:/media:ro
+      # Media must be mounted at the same path as in the web container, read-write: compression writes the new file
+      # next to the source (Keep original) or replaces the source in place (Replace).
+      - ${MEDIA_PATH:-./media}:/media
       - transcode:/transcode
       - music-cache:/music-cache
       - sink-tls:/sink

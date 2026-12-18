@@ -41,6 +41,25 @@ const lastLines = (text: string, n = 3) =>
     .slice(-n)
     .join(" | ");
 
+/** Check that the worker can write next to the output before FFmpeg starts, with a clear error when the media mount is read-only. */
+async function assertWritableDir(dir: string): Promise<void> {
+  try {
+    await fs.mkdir(dir, { recursive: true });
+    const probe = path.join(dir, `.rift-write-check-${process.pid}-${Date.now()}`);
+    await fs.writeFile(probe, "");
+    await fs.rm(probe, { force: true });
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    const detail = e instanceof Error ? e.message : String(e);
+    if (code === "EROFS") {
+      throw new Error(
+        `The worker cannot write to "${dir}": the media folder is read-only. Mount it read-write in the worker service (remove ":ro" from the /media volume in docker-compose.yml) and recreate the worker.`,
+      );
+    }
+    throw new Error(`The worker cannot write to "${dir}": ${detail}`);
+  }
+}
+
 export class CompressJobs {
   private jobs = new Map<string, Job>();
   private queue: Job[] = [];
@@ -188,6 +207,7 @@ export class CompressJobs {
       j.state = "running";
 
       const outputPath = j.req.outputPath ?? j.req.inputPath;
+      await assertWritableDir(path.dirname(outputPath));
       const temp = `${outputPath}.compress-${j.id}.tmp.mkv`;
       j.tempPath = temp;
       await fs.rm(temp, { force: true }).catch(() => {});
@@ -226,12 +246,7 @@ export class CompressJobs {
       const outProbe = await probeFile(temp);
       if (!outProbe.streams.some((s) => s.type === "video")) throw new Error("The compressed file has no readable video stream");
 
-      if (j.req.replace) {
-        await fs.rename(temp, j.req.inputPath);
-      } else {
-        await fs.mkdir(path.dirname(outputPath), { recursive: true });
-        await fs.rename(temp, outputPath);
-      }
+      await fs.rename(temp, j.req.replace ? j.req.inputPath : outputPath);
       j.outputSize = outStat.size;
       j.progress = 1;
       j.state = "done";

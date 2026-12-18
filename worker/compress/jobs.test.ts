@@ -139,4 +139,16 @@ describe("CompressJobs", () => {
     await expect(jobs.start(req({ inputPath: path.join(dir, "missing.mkv") }))).rejects.toThrow(/not found/);
     await jobs.stop();
   });
+
+  it("fails with a clear error before FFmpeg when the output folder cannot be written", async () => {
+    const blocker = path.join(dir, "not-a-folder");
+    await fs.writeFile(blocker, "x");
+    const jobs = new CompressJobs({ maxConcurrent: 1 });
+    const r = req({ outputPath: path.join(blocker, "out.mkv") });
+    const done = await waitFor(jobs, (await jobs.start(r)).id);
+    expect(done.state).toBe("failed");
+    expect(done.error).toMatch(/the worker cannot write to/i);
+    expect(done.error).not.toMatch(/FFmpeg exited/);
+    await jobs.stop();
+  });
 });
