@@ -12,9 +12,18 @@
  */
 import "server-only";
 import { createHash } from "node:crypto";
-import { readFile, mkdir, rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { bootSweep, capBytes, idleMs, parseRange, prefetchBytes } from "./streamcache";
+import { ensureDir } from "@shared/ensure-dir";
+import {
+  bootSweep,
+  capBytes,
+  ensureCacheSessionDir,
+  idleMs,
+  parseRange,
+  prefetchBytes,
+  removeCacheSessionDir,
+} from "./streamcache";
 import { isMasterPlaylist, parseMasterPlaylist, parseMediaPlaylist, resolveUri } from "./media";
 
 const MB = 1024 * 1024;
@@ -39,6 +48,8 @@ interface CachedResource {
 
 export interface HlsCacheSession {
   id: string;
+  /** The shared cache root this session folder sits in: cleanup never deletes the root or a parent of it. */
+  root: string;
   dir: string;
   entryUrl: string;
   headers: Record<string, string>;
@@ -247,11 +258,12 @@ async function ensureResource(
       return { playlist: entry };
     }
     trim(session, buf.length, url);
-    await mkdir(session.dir, { recursive: true });
+    await ensureDir(session.dir, "Cannot create the on-demand cache folder");
     const file = path.join(session.dir, `seg-${hash(url)}.bin`);
     await writeFile(file, buf);
     if (session.stopped) {
       await rm(file, { force: true }).catch(() => {});
+      await removeCacheSessionDir(session.root, session.dir);
       throw new Error("The cache session was stopped");
     }
     const resource: CachedResource = { file, bytes: buf.length, contentType, at: Date.now() };
@@ -273,11 +285,15 @@ export async function startHlsCache(input: StartHlsCacheInput): Promise<HlsCache
   }
   sweepTimerStart();
   const existing = sessions.get(input.id);
-  if (existing) return existing;
-  const dir = path.join(input.root, input.id);
-  await mkdir(dir, { recursive: true });
+  if (existing) {
+    // Every play (and every resume) makes sure its folders exist again, even after an external clean-up.
+    await ensureCacheSessionDir(input.root, input.id);
+    return existing;
+  }
+  const dir = await ensureCacheSessionDir(input.root, input.id);
   const session: HlsCacheSession = {
     id: input.id,
+    root: input.root,
     dir,
     entryUrl: input.url,
     headers: input.headers ?? {},
@@ -348,7 +364,7 @@ export async function stopHlsCache(id: string, reason = "stopped"): Promise<void
   s.stopped = true;
   sessions.delete(id);
   const size = s.bytes;
-  await rm(s.dir, { recursive: true, force: true }).catch(() => {});
+  await removeCacheSessionDir(s.root, s.dir);
   log(`hls ${id}: ${reason} cache deleted (${fmt(size)})`);
 }
 
@@ -427,7 +443,7 @@ export async function sweepIdleHls(map: Map<string, HlsCacheSession> = sessions,
     s.stopped = true;
     map.delete(id);
     const size = s.bytes;
-    await rm(s.dir, { recursive: true, force: true }).catch(() => {});
+    await removeCacheSessionDir(s.root, s.dir);
     log(`hls ${id}: idle ${Math.round((now - s.lastSeen) / 1000)} s: cache deleted (${fmt(size)})`);
     removed.push(id);
   }

@@ -3,7 +3,7 @@
  * rewritten to local proxy URLs, a seek fetches only the segment it asks for, and the idle sweep deletes the folder.
  */
 import { createServer, type Server } from "node:http";
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -173,5 +173,50 @@ describe("on-demand HLS cache", () => {
     expect(requests[0]).toBe("/master.m3u8");
     expect(seenHeaders[0]).toBe("https://new.example/");
     expect(hlsCacheBytes("s1")).toBe(SEG[0].length);
+  });
+
+  it("creates missing temp/streams parents on every play and keeps the shared root after idle", async () => {
+    const top = await mkdtemp(path.join(tmpdir(), "hlscache-nested-"));
+    const nested = path.join(top, "downloads", "temp", "streams");
+    try {
+      const s = await startHlsCache({ id: "s1", root: nested, url: `${base}/master.m3u8` });
+      expect(s.dir).toBe(path.join(nested, "s1"));
+      expect((await readdir(path.join(nested, "s1"))).length).toBeGreaterThan(0);
+      await access(path.join(top, "downloads", "temp"));
+      await stopHlsCache("s1");
+      // Only the session folder goes: the shared root and its parents stay.
+      await access(nested);
+      await access(path.join(top, "downloads", "temp"));
+      expect(await readdir(nested)).toEqual([]);
+      // Play again: the session folder is recreated under the same root, then the idle sweep keeps the root.
+      await startHlsCache({ id: "s2", root: nested, url: `${base}/master.m3u8` });
+      expect((await readdir(path.join(nested, "s2"))).length).toBeGreaterThan(0);
+      await sweepIdleHls(new Map([[ "s2", getHlsCache("s2")! ]]), Date.now() + 11 * 60_000);
+      await access(nested);
+      await access(path.join(top, "downloads", "temp"));
+    } finally {
+      await stopHlsCache("s1");
+      await stopHlsCache("s2");
+      await rm(top, { recursive: true, force: true });
+    }
+  });
+
+  it("tells the owner what to check when the HLS cache folder cannot be created", async () => {
+    const top = await mkdtemp(path.join(tmpdir(), "hlscache-bad-"));
+    try {
+      const blocker = path.join(top, "not-a-folder");
+      await writeFile(blocker, "x");
+      const badRoot = path.join(blocker, "downloads", "temp", "streams");
+      await expect(startHlsCache({ id: "s1", root: badRoot, url: `${base}/master.m3u8` })).rejects.toThrow(
+        /Cannot create the on-demand cache folder/i,
+      );
+      await expect(startHlsCache({ id: "s1", root: badRoot, url: `${base}/master.m3u8` })).rejects.toThrow(badRoot);
+      await expect(startHlsCache({ id: "s1", root: badRoot, url: `${base}/master.m3u8` })).rejects.toThrow(
+        /missing or is not a folder/i,
+      );
+      expect(getHlsCache("s1")).toBeUndefined();
+    } finally {
+      await rm(top, { recursive: true, force: true });
+    }
   });
 });

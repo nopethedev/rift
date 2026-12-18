@@ -3,6 +3,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { ensureWritableDir } from "../../shared/ensure-dir";
 import { probeFile } from "../../shared/probe";
 import type { CompressJobState, CompressJobStatus, CompressPreset, CompressStartRequest } from "../../shared/worker-protocol";
 import { buildCompressArgs, isCompressPreset, targetHeightFor } from "./presets";
@@ -40,25 +41,6 @@ const lastLines = (text: string, n = 3) =>
     .filter(Boolean)
     .slice(-n)
     .join(" | ");
-
-/** Check that the worker can write next to the output before FFmpeg starts, with a clear error when the media mount is read-only. */
-async function assertWritableDir(dir: string): Promise<void> {
-  try {
-    await fs.mkdir(dir, { recursive: true });
-    const probe = path.join(dir, `.rift-write-check-${process.pid}-${Date.now()}`);
-    await fs.writeFile(probe, "");
-    await fs.rm(probe, { force: true });
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException)?.code;
-    const detail = e instanceof Error ? e.message : String(e);
-    if (code === "EROFS") {
-      throw new Error(
-        `The worker cannot write to "${dir}": the media folder is read-only. Mount it read-write in the worker service (remove ":ro" from the /media volume in docker-compose.yml) and recreate the worker.`,
-      );
-    }
-    throw new Error(`The worker cannot write to "${dir}": ${detail}`);
-  }
-}
 
 export class CompressJobs {
   private jobs = new Map<string, Job>();
@@ -207,7 +189,8 @@ export class CompressJobs {
       j.state = "running";
 
       const outputPath = j.req.outputPath ?? j.req.inputPath;
-      await assertWritableDir(path.dirname(outputPath));
+      // Create the output folder recursively and check it is writable before FFmpeg starts, with a clear error.
+      await ensureWritableDir(path.dirname(outputPath), "The worker cannot write to");
       const temp = `${outputPath}.compress-${j.id}.tmp.mkv`;
       j.tempPath = temp;
       await fs.rm(temp, { force: true }).catch(() => {});

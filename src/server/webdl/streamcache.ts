@@ -12,8 +12,9 @@
  */
 import "server-only";
 import { createReadStream } from "node:fs";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { ensureDir, ensureWritableDir, isChildDir } from "@shared/ensure-dir";
 
 const MB = 1024 * 1024;
 const DEFAULT_PREFETCH = 4 * MB;
@@ -42,6 +43,8 @@ interface Meta {
 
 export interface CacheSession {
   id: string;
+  /** The shared cache root this session folder sits in: cleanup never deletes the root or a parent of it. */
+  root: string;
   dir: string;
   url: string;
   headers: Record<string, string>;
@@ -78,6 +81,31 @@ export const capBytes = () => envInt("WEB_DL_STREAM_CACHE_MB", DEFAULT_CAP_MB) *
 export const idleMs = () => envInt("WEB_DL_STREAM_IDLE_MS", DEFAULT_IDLE_MS);
 
 export const cacheRoot = (downloadDir: string) => path.join(downloadDir, "temp", "streams");
+
+/** True only when `dir` is one session folder directly under `root` (never the shared root or a parent of it). */
+export function isCacheSessionDir(root: string, dir: string): boolean {
+  return isChildDir(root, dir);
+}
+
+/** Delete one session folder; never the shared `temp/streams` root or a parent (a bad dir argument is ignored). */
+export async function removeCacheSessionDir(root: string, dir: string): Promise<void> {
+  if (!isCacheSessionDir(root, dir)) return;
+  await rm(dir, { recursive: true, force: true }).catch(() => {});
+}
+
+/**
+ * Create the shared cache root and one session folder recursively, so missing `downloads/`, `temp/` or `streams/`
+ * parents are recreated on every play. A failure names the folder and what to check (read-only mount, owner, MEDIA_PATH).
+ */
+export async function ensureCacheSessionDir(root: string, id: string): Promise<string> {
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error(`Invalid on-demand cache session id "${id}".`);
+  const dir = path.join(root, id);
+  if (!isCacheSessionDir(root, dir)) throw new Error(`Invalid on-demand cache folder "${dir}".`);
+  const prefix = "Cannot create the on-demand cache folder";
+  await ensureWritableDir(root, prefix);
+  await ensureWritableDir(dir, prefix);
+  return dir;
+}
 
 const rangeFile = (dir: string, r: Range) => path.join(dir, `r-${r.start}-${r.end}.bin`);
 const metaFile = (dir: string) => path.join(dir, "meta.json");
@@ -157,7 +185,7 @@ async function saveMeta(session: CacheSession): Promise<void> {
     ranges: session.ranges,
     createdAt: new Date(session.created).toISOString(),
   };
-  await mkdir(session.dir, { recursive: true });
+  await ensureDir(session.dir, "Cannot create the on-demand cache folder");
   await writeFile(metaFile(session.dir), JSON.stringify(meta)).catch(() => {});
 }
 
@@ -192,7 +220,7 @@ async function fetchRange(session: CacheSession, start: number, end: number): Pr
     await res.body?.cancel().catch(() => {});
     throw new Error(`The host answered HTTP ${res.status} for range ${start}-${end}.`);
   }
-  await mkdir(session.dir, { recursive: true });
+  await ensureDir(session.dir, "Cannot create the on-demand cache folder");
   const handle = await import("node:fs/promises").then((fs) => fs.open(file, "w"));
   let bytes = 0;
   try {
@@ -212,6 +240,7 @@ async function fetchRange(session: CacheSession, start: number, end: number): Pr
   // The session can be stopped while the host is answering: do not keep the bytes of a dead session.
   if (session.stopped) {
     await rm(file, { force: true }).catch(() => {});
+    await removeCacheSessionDir(session.root, session.dir);
     throw new Error("The cache session was stopped");
   }
   const range: Range = { start, end: start + bytes - 1, bytes, at };
@@ -287,11 +316,15 @@ export async function startCache(input: StartCacheInput): Promise<CacheSession> 
   }
   sweepTimerStart();
   const existing = sessions.get(input.id);
-  if (existing) return existing;
-  const dir = path.join(input.root, input.id);
-  await mkdir(dir, { recursive: true });
+  if (existing) {
+    // Every play (and every resume) makes sure its folders exist again, even after an external clean-up.
+    await ensureCacheSessionDir(input.root, input.id);
+    return existing;
+  }
+  const dir = await ensureCacheSessionDir(input.root, input.id);
   const session: CacheSession = {
     id: input.id,
+    root: input.root,
     dir,
     url: input.url,
     headers: input.headers ?? {},
@@ -351,7 +384,7 @@ export async function stopCache(id: string, reason = "stopped"): Promise<void> {
   s.stopped = true;
   sessions.delete(id);
   const size = s.bytes;
-  await rm(s.dir, { recursive: true, force: true }).catch(() => {});
+  await removeCacheSessionDir(s.root, s.dir);
   log(`stream ${id}: ${reason} cache deleted (${fmt(size)})`);
 }
 
@@ -459,7 +492,7 @@ export async function sweepIdle(map: Map<string, CacheSession> = sessions, now =
     s.stopped = true;
     map.delete(id);
     const size = s.bytes;
-    await rm(s.dir, { recursive: true, force: true }).catch(() => {});
+    await removeCacheSessionDir(s.root, s.dir);
     log(`stream ${id}: idle ${Math.round((now - s.lastSeen) / 1000)} s: cache deleted (${fmt(size)})`);
     removed.push(id);
   }
@@ -472,6 +505,7 @@ export async function bootSweep(root: string, limit?: number): Promise<string[]>
   const idle = limit ?? idleMs();
   for (const name of await readdir(root).catch(() => [] as string[])) {
     const dir = path.join(root, name);
+    if (!isCacheSessionDir(root, dir)) continue;
     const info = await stat(dir).catch(() => null);
     if (!info?.isDirectory()) continue;
     const meta = await loadMeta(dir);
@@ -481,7 +515,7 @@ export async function bootSweep(root: string, limit?: number): Promise<string[]>
       continue;
     }
     const size = meta?.ranges?.reduce((n, r) => n + (r.bytes ?? 0), 0) ?? 0;
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    await removeCacheSessionDir(root, dir);
     log(`stream ${name}: idle ${Math.round(age / 1000)} s at boot: cache deleted (${fmt(size)})`);
     removed.push(name);
   }

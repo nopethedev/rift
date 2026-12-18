@@ -3,13 +3,15 @@
  * and real bytes. No browser, no database.
  */
 import { createServer, type Server } from "node:http";
-import { mkdtemp, readdir, rm, utimes } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   bootSweep,
   getCache,
+  isCacheSessionDir,
+  removeCacheSessionDir,
   serveCacheRange,
   startCache,
   stopCache,
@@ -216,5 +218,76 @@ describe("stream cache", () => {
     expect(gapsFor(ranges, 0, 99)).toEqual([]);
     expect(gapsFor(ranges, 0, 149)).toEqual([{ start: 100, end: 149 }]);
     expect(gapsFor(ranges, 50, 149)).toEqual([{ start: 100, end: 149 }]);
+  });
+
+  it("creates the cache root recursively when the temp/streams parents are missing and keeps them after stop", async () => {
+    const top = await mkdtemp(path.join(tmpdir(), "webcache-nested-"));
+    const nested = path.join(top, "downloads", "temp", "streams");
+    try {
+      const s = await startCache({ id: "s1", root: nested, url: base, total: FILE.length, prefetch: 64 * 1024 });
+      expect(s.dir).toBe(path.join(nested, "s1"));
+      expect((await readdir(path.join(nested, "s1"))).length).toBeGreaterThan(0);
+      await access(path.join(top, "downloads", "temp"));
+      await stopCache("s1");
+      // Only the session folder goes: the shared streams/ root and its temp/ parent stay.
+      await access(nested);
+      await access(path.join(top, "downloads", "temp"));
+      expect(await readdir(nested)).toEqual([]);
+      // The next play recreates its session folder under the same root.
+      await startCache({ id: "s1", root: nested, url: base, total: FILE.length, prefetch: 64 * 1024 });
+      expect((await readdir(path.join(nested, "s1"))).length).toBeGreaterThan(0);
+    } finally {
+      await stopCache("s1");
+      await rm(top, { recursive: true, force: true });
+    }
+  });
+
+  it("the idle sweep deletes only the session folder and never the shared cache root", async () => {
+    const top = await mkdtemp(path.join(tmpdir(), "webcache-idle-"));
+    const nested = path.join(top, "downloads", "temp", "streams");
+    try {
+      await startCache({ id: "s1", root: nested, url: base, total: FILE.length, prefetch: 64 * 1024 });
+      const removed = await sweepIdle(undefined, Date.now() + 11 * 60_000);
+      expect(removed).toContain("s1");
+      await access(nested);
+      await access(path.join(top, "downloads", "temp"));
+      expect(await readdir(nested)).toEqual([]);
+    } finally {
+      await rm(top, { recursive: true, force: true });
+    }
+  });
+
+  it("never deletes the shared cache root or a parent, even with a bad session folder", async () => {
+    const keep = path.join(root, "keep");
+    await mkdir(keep, { recursive: true });
+    expect(isCacheSessionDir(root, root)).toBe(false);
+    expect(isCacheSessionDir(root, path.dirname(root))).toBe(false);
+    expect(isCacheSessionDir(root, keep)).toBe(true);
+    await removeCacheSessionDir(root, root);
+    await removeCacheSessionDir(root, path.dirname(root));
+    await removeCacheSessionDir(root, path.join(root, "..", "streams"));
+    await access(root);
+    await access(keep);
+    const bad = { id: "bad", root, dir: root, lastSeen: 0, idleMs: 1, bytes: 0 } as unknown as CacheSession;
+    await sweepIdle(new Map([["bad", bad]]), Date.now());
+    await access(root);
+    await access(keep);
+  });
+
+  it("tells the owner what to check when the cache folder cannot be created", async () => {
+    const top = await mkdtemp(path.join(tmpdir(), "webcache-bad-"));
+    try {
+      const blocker = path.join(top, "not-a-folder");
+      await writeFile(blocker, "x");
+      const badRoot = path.join(blocker, "downloads", "temp", "streams");
+      const failed = startCache({ id: "s1", root: badRoot, url: base, total: FILE.length });
+      await expect(failed).rejects.toThrow(/Cannot create the on-demand cache folder/i);
+      await expect(startCache({ id: "s1", root: badRoot, url: base, total: FILE.length })).rejects.toThrow(badRoot);
+      await expect(startCache({ id: "s1", root: badRoot, url: base, total: FILE.length })).rejects.toThrow(/missing or is not a folder/i);
+      await expect(startCache({ id: "s1", root: badRoot, url: base, total: FILE.length })).rejects.toThrow(/MEDIA_PATH/);
+      expect(getCache("s1")).toBeUndefined();
+    } finally {
+      await rm(top, { recursive: true, force: true });
+    }
   });
 });
