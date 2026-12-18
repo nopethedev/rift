@@ -574,6 +574,7 @@ interface SourceServerRow {
 
 function IdStep({ title, onBack }: { title: Hit; onBack: () => void }) {
   const [type, setType] = useState<"movie" | "tv">(title.type);
+  const [source, setSource] = useState<"primesrc" | "vidrift">("primesrc");
   const [tmdbId, setTmdbId] = useState(String(title.tmdbId));
   const [imdbId, setImdbId] = useState("");
   const [season, setSeason] = useState(1);
@@ -588,11 +589,13 @@ function IdStep({ title, onBack }: { title: Hit; onBack: () => void }) {
   const isTv = type === "tv";
   const name = isTv ? `${title.title} S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}` : title.title;
   const noId = !tmdbId.trim() && !imdbId.trim();
+  const missingVidriftId = source === "vidrift" && !tmdbId.trim();
   const blocked = /challenge|cloudflare|\b403\b/i.test(err);
 
   const payload = (host?: string) => ({
     action: "from-id" as const,
     type,
+    source,
     ...(tmdbId.trim() ? { tmdbId: Number(tmdbId) } : {}),
     ...(imdbId.trim() ? { imdbId: imdbId.trim() } : {}),
     ...(isTv ? { season, episode } : {}),
@@ -644,6 +647,7 @@ function IdStep({ title, onBack }: { title: Hit; onBack: () => void }) {
       <Card className="space-y-3">
         <div className="flex flex-wrap items-end gap-2">
           <div className="w-32"><Select label="Type" value={type} onChange={(e) => { setType(e.target.value as "movie" | "tv"); setServers(null); }}><option value="movie">Movie</option><option value="tv">TV show</option></Select></div>
+          <div className="w-44"><Select label="Source" value={source} onChange={(e) => { setSource(e.target.value as "primesrc" | "vidrift"); setServers(null); setSourceRoute(null); }}><option value="primesrc">PrimeSrc (default)</option><option value="vidrift">VidRift (backup)</option></Select></div>
           <div className="w-36"><Input label="TMDB id" inputMode="numeric" value={tmdbId} onChange={(e) => { setTmdbId(e.target.value.replace(/[^0-9]/g, "")); setServers(null); }} placeholder="8587" /></div>
           <div className="w-36"><Input label="IMDb id" value={imdbId} onChange={(e) => { setImdbId(e.target.value.trim()); setServers(null); }} placeholder="tt0110357" /></div>
         </div>
@@ -654,8 +658,12 @@ function IdStep({ title, onBack }: { title: Hit; onBack: () => void }) {
             <span className="text-muted">Saved as “{name}.mkv” so the episode is linked automatically.</span>
           </div>
         )}
-        <p className="text-xs text-muted">Either id is enough. The TMDB id is filled from the title you picked; an IMDb id overrides it.</p>
-        <Button onClick={lookup} loading={busy === "lookup"} disabled={noId || (!!busy && busy !== "lookup")}>
+        <p className="text-xs text-muted">
+          {source === "vidrift"
+            ? "VidRift needs the TMDB id. Rift opens the VidRift embed page in the Chromium browser and captures its media stream."
+            : "Either id is enough. The TMDB id is filled from the title you picked; an IMDb id overrides it."}
+        </p>
+        <Button onClick={lookup} loading={busy === "lookup"} disabled={noId || missingVidriftId || (!!busy && busy !== "lookup")}>
           <Search className="size-4" /> Find servers
         </Button>
         <p className="text-xs text-muted">The source is queried by the server, through the Chromium browser session. It can take 20–60 s.</p>

@@ -34,9 +34,10 @@ import { downloadFile } from "./transfer";
 import { JobQueue, browserConcurrencyFrom, maxJobsFrom, planSweep } from "./queue";
 import { loadWebdlConfig } from "./config";
 import { hasJobFiles, removeJobTemp } from "./cleanup";
-import { primesrcProvider } from "./sources";
+import { defaultSource, findSource, primesrcProvider, sourceProviders } from "./sources";
 import { primesrcLinkUrl } from "./sources/primesrc";
-import { lookupRouteLabel, lookupServers, type SourceLink } from "./sources/types";
+import { vidriftProvider } from "./sources/vidrift";
+import { lookupRouteLabel, lookupServers, type SourceLink, type SourceLookup } from "./sources/types";
 import type { SourceQuery } from "./sources/types";
 import { WebdlError, type ResolvedStream } from "./types";
 
@@ -208,6 +209,8 @@ export interface RowSourceLive {
   /** Title ids and server name when the row has them: the embed page is tried before the protected link endpoint. */
   query?: import("./sources/types").SourceQuery;
   serverName?: string | null;
+  /** Which source provider the row's key belongs to; omitted = PrimeSrc. */
+  provider?: string;
 }
 
 export async function linkFromSourceRow(key: string, live: RowSourceLive, gosUrl?: string | null): Promise<SourceLink> {
@@ -218,7 +221,7 @@ export async function linkFromSourceRow(key: string, live: RowSourceLive, gosUrl
       "source-no-session",
     );
   }
-  return primesrcProvider.link(key, {
+  const options = {
     gosUrl,
     handoffMs: live.handoffMs,
     onHandoff: live.onHandoff,
@@ -227,7 +230,14 @@ export async function linkFromSourceRow(key: string, live: RowSourceLive, gosUrl
     session: live.session,
     query: live.query,
     serverName: live.serverName,
-  });
+  };
+  if (live.provider && live.provider !== "primesrc") {
+    const provider = findSource(live.provider);
+    if (!provider) throw new WebdlError(`Unknown source "${live.provider}".`, 400, "source-unknown");
+    if (provider.id === "vidrift") return vidriftProvider.link(key, options);
+    return provider.link(key, options);
+  }
+  return primesrcProvider.link(key, options);
 }
 
 /** Temp files live under the download folder, so a failed job never leaves bytes in the library. */
@@ -349,6 +359,8 @@ export async function resolveForAdmin(rawUrl: string): Promise<HostResolutionVie
 export interface FromIdInput extends SourceQuery {
   /** Adapter id or a server name from the source ("voe", "Filemoon"). When set, the server is resolved straight away. */
   host?: string;
+  /** Source provider id: "primesrc" (default) or "vidrift". Omitted keeps PrimeSrc. */
+  source?: string;
 }
 
 export interface FromIdResult {
@@ -379,7 +391,14 @@ const normalise = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "
    */
 export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> {
   await refreshWebdlSettings();
-  const found = await primesrcProvider.lookupResult!(input);
+  const provider = input.source ? findSource(input.source) : defaultSource();
+  if (!provider) {
+    const names = sourceProviders.map((p) => p.id).join(", ");
+    throw new WebdlError(`Unknown source "${input.source}". Choose one of: ${names}.`, 400, "source-unknown");
+  }
+  const found: SourceLookup = provider.lookupResult
+    ? await provider.lookupResult(input)
+    : { servers: await provider.lookup(input), route: { id: "api", label: `via the ${provider.label} source` } };
   // A lookup with no route or no server list must not throw here: the row says it in plain words.
   const views = mapSourceServers(lookupServers(found));
   // The provider already dropped what no adapter handles and named it; a page-route answer may still carry some.
@@ -387,7 +406,7 @@ export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> 
     ? found.skipped
     : views.filter((v) => !v.adapter).map((v) => ({ name: v.name, key: v.key }));
   const result: FromIdResult = {
-    source: primesrcProvider.id,
+    source: provider.id,
     route: lookupRouteLabel(found),
     ...(found?.pageUrl ? { pageUrl: found.pageUrl } : {}),
     ...(found?.pageTitle ? { pageTitle: found.pageTitle } : {}),
@@ -404,7 +423,7 @@ export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> 
     throw new WebdlError(`The source has no server for "${hostInput}". It listed: ${names}.`, 404, "source-no-host");
   }
 
-  const link = await primesrcProvider.link(choice.key, {
+  const linkOptions = {
     gosUrl: choice.gosUrl,
     token: choice.token,
     query: {
@@ -415,7 +434,11 @@ export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> 
       episode: input.episode,
     },
     serverName: choice.name,
-  });
+  };
+  const link =
+    provider.id === "primesrc"
+      ? await primesrcProvider.link(choice.key, linkOptions)
+      : await provider.link(choice.key, linkOptions);
   const r = await resolveHostUrl(link.link, { linkSession: link });
   const id = randomUUID();
   const saved: SavedResolution = { at: Date.now(), stream: r.stream, title: r.capture.title, note: resolveNote(r) };
@@ -430,7 +453,7 @@ export interface StartHostInput {
   resolutionId?: string;
   url?: string;
   /** Start from a source server key instead of a page URL: the source call runs inside this row's own browser. */
-  source?: { key: string; gosUrl?: string | null };
+  source?: { key: string; gosUrl?: string | null } & { provider?: string };
   /**
    * Already-resolved media URL plus the headers it needs. Skips resolution completely: no browser, no page load. Used by
    * the CLI after a successful resolve, and by retries when the stream URL is still fresh.
@@ -798,6 +821,8 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
             void note(joinNotes([`challenge: ${info.note}`, aim]) ?? `challenge: ${info.note}`);
           },
           session: (options: CaptureOptions) => (ctx.live = startCaptureSession(options)),
+          // The source provider the row's key belongs to (omitted keeps PrimeSrc).
+          provider: input.source?.provider,
         };
         const r = input.source
           ? await (async () => {
@@ -807,7 +832,11 @@ export async function startHostDownload(input: StartHostInput): Promise<HostDown
               ctx.live?.stop();
               ctx.live = null;
               // The row says which URL it really asked, with the key masked: no need to open a browser to find out.
-              const endpoint = maskSourceUrl(primesrcLinkUrl(input.source!.key));
+              const endpoint = maskSourceUrl(
+                !input.source!.provider || input.source!.provider === "primesrc"
+                  ? primesrcLinkUrl(input.source!.key)
+                  : link.link,
+              );
               // The saved source click ran, and the source then answered: the page cleared. The row says both.
               if (link.calibrationUsed) calibrationNote = SOURCE_CLICK_CLEARED;
               // The row says which Cloudflare page the source showed, in plain words (`waiting for cloudflare to clear

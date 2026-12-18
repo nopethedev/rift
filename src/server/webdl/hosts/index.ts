@@ -11,6 +11,7 @@ import { vidmolyAdapter } from "./vidmoly";
 import { vinovoAdapter } from "./vinovo";
 import { vidaraAdapter } from "./vidara";
 import { streamplayAdapter } from "./streamplay";
+import { vidriftAdapter } from "./vidrift";
 import { announceVoeDl } from "./voe-dl";
 
 // One startup line names the vendored voe-dl commit this image carries, so a log says which copy resolved a Voe link.
@@ -30,6 +31,7 @@ export const adapters: HostAdapter[] = [
   vinovoAdapter,
   vidaraAdapter,
   streamplayAdapter,
+  vidriftAdapter,
 ];
 
 /**
@@ -111,6 +113,7 @@ const SOURCE_ALIASES: Record<string, string> = {
   vinovo: "vinovo",
   vidara: "vidara",
   streamplay: "streamplay",
+  vidrift: "vidrift",
 };
 
 /**
@@ -186,6 +189,7 @@ export {
   vinovoAdapter,
   vidaraAdapter,
   streamplayAdapter,
+  vidriftAdapter,
 };
 
 export { announceVoeDl, voeDlAttempt, pinnedVoeDlCommit, voeDlTag } from "./voe-dl";

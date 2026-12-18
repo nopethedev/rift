@@ -9,8 +9,8 @@ import { registerFixtureForTests } from "@/server/webdl/hosts";
  * Video-host downloads (Voe / Streamtape / DoodStream / Mixdrop / Vidhide). Admin only, like the rest of the downloads API.
  *
  * - `resolve` opens a pasted page URL in Chromium and returns the stream it found.
- * - `from-id` asks the source (PrimeSrc) for the servers of a movie/episode by id, and resolves the picked host. The
- *   operator does not need a URL at all.
+ * - `from-id` asks the chosen source (PrimeSrc by default, VidRift as the backup) for the servers of a movie/episode by
+ *   id, and resolves the picked host. The operator does not need a URL at all.
  * - `start` copies a resolved stream into the library.
  */
 export const GET = route("admin", async () => ({
@@ -26,7 +26,9 @@ export const POST = route("admin", async ({ req, auth }) => {
       url: z.string().trim().min(8).max(2000).optional(),
       resolutionId: z.string().uuid().optional(),
       /** Start from a source server key: the source call runs inside the row's own browser, so it can wait for a click. */
-      sourceKey: z.string().trim().min(1).max(120).optional(),
+      sourceKey: z.string().trim().min(1).max(2000).optional(),
+      /** Source provider id for `from-id` or a source-key start: "primesrc" (default) or "vidrift". */
+      source: z.string().trim().max(40).optional(),
       name: z.string().trim().max(200).optional(),
       tmdbId: z.number().int().positive().optional(),
       imdbId: z.string().trim().regex(/^tt\d{5,10}$/).optional(),
@@ -50,7 +52,7 @@ export const POST = route("admin", async ({ req, auth }) => {
       if (type === "tv" && (d.season === undefined || d.episode === undefined)) {
         return { error: "An episode needs a season and an episode number" };
       }
-      return await fromIdForAdmin({ type, tmdbId: d.tmdbId, imdbId: d.imdbId, season: d.season, episode: d.episode, host: d.host });
+      return await fromIdForAdmin({ type, tmdbId: d.tmdbId, imdbId: d.imdbId, season: d.season, episode: d.episode, host: d.host, source: d.source });
     }
     if (d.action === "resolve") {
       if (!d.url) return { error: "A page URL is required" };
@@ -61,7 +63,7 @@ export const POST = route("admin", async ({ req, auth }) => {
     if (allowLocalHosts) await registerFixtureForTests();
     const download = await startHostDownload({
       ...d,
-      source: d.sourceKey ? { key: d.sourceKey } : undefined,
+      source: d.sourceKey ? { key: d.sourceKey, provider: d.source } : undefined,
       allowLocalHosts,
       createdBy: auth.user.id,
     });
