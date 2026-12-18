@@ -34,11 +34,11 @@ import { downloadFile } from "./transfer";
 import { JobQueue, browserConcurrencyFrom, maxJobsFrom, planSweep } from "./queue";
 import { loadWebdlConfig } from "./config";
 import { hasJobFiles, removeJobTemp } from "./cleanup";
-import { defaultSource, findSource, primesrcProvider, sourceProviders } from "./sources";
+import { findSource, firstWorking, orderedSources, primesrcProvider, sourceProviders } from "./sources";
 import { primesrcLinkUrl } from "./sources/primesrc";
 import { vidriftProvider } from "./sources/vidrift";
 import { lookupRouteLabel, lookupServers, type SourceLink, type SourceLookup } from "./sources/types";
-import type { SourceQuery } from "./sources/types";
+import type { SourceProvider, SourceQuery } from "./sources/types";
 import { WebdlError, type ResolvedStream } from "./types";
 
 export const WEB_HASH_PREFIX = "web:";
@@ -391,55 +391,97 @@ const normalise = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "
    */
 export async function fromIdForAdmin(input: FromIdInput): Promise<FromIdResult> {
   await refreshWebdlSettings();
-  const provider = input.source ? findSource(input.source) : defaultSource();
-  if (!provider) {
+  const explicit = input.source ? findSource(input.source) : null;
+  if (input.source && !explicit) {
     const names = sourceProviders.map((p) => p.id).join(", ");
     throw new WebdlError(`Unknown source "${input.source}". Choose one of: ${names}.`, 400, "source-unknown");
   }
-  const found: SourceLookup = provider.lookupResult
-    ? await provider.lookupResult(input)
-    : { servers: await provider.lookup(input), route: { id: "api", label: `via the ${provider.label} source` } };
-  // A lookup with no route or no server list must not throw here: the row says it in plain words.
-  const views = mapSourceServers(lookupServers(found));
-  // The provider already dropped what no adapter handles and named it; a page-route answer may still carry some.
-  const skipped = Array.isArray(found?.skipped) && found.skipped.length
-    ? found.skipped
-    : views.filter((v) => !v.adapter).map((v) => ({ name: v.name, key: v.key }));
-  const result: FromIdResult = {
-    source: provider.id,
-    route: lookupRouteLabel(found),
-    ...(found?.pageUrl ? { pageUrl: found.pageUrl } : {}),
-    ...(found?.pageTitle ? { pageTitle: found.pageTitle } : {}),
-    servers: views,
-    skipped,
+  const providers = explicit ? [explicit] : orderedSources();
+  if (!providers.length) throw new WebdlError("No source provider is configured.", 400, "source-unknown");
+
+  const lookup = async (provider: SourceProvider): Promise<SourceLookup> =>
+    provider.lookupResult
+      ? await provider.lookupResult(input)
+      : { servers: await provider.lookup(input), route: { id: "api", label: `via the ${provider.label} source` } };
+
+  const build = (provider: SourceProvider, found: SourceLookup): FromIdResult => {
+    const views = mapSourceServers(lookupServers(found));
+    // The provider already dropped what no adapter handles and named it; a page-route answer may still carry some.
+    const skipped = Array.isArray(found?.skipped) && found.skipped.length
+      ? found.skipped
+      : views.filter((v) => !v.adapter).map((v) => ({ name: v.name, key: v.key }));
+    return {
+      source: provider.id,
+      route: lookupRouteLabel(found),
+      ...(found?.pageUrl ? { pageUrl: found.pageUrl } : {}),
+      ...(found?.pageTitle ? { pageTitle: found.pageTitle } : {}),
+      servers: views,
+      skipped,
+    };
   };
-  if (!input.host) return result;
+
+  const logFail = (provider: SourceProvider, error: unknown) => {
+    console.log(
+      `[webdl] source ${provider.id} failed (${error instanceof Error ? error.message : String(error)}); trying the next source`,
+    );
+  };
+
+  if (!input.host) {
+    const hit = await firstWorking(
+      providers,
+      async (provider) => ({ provider, found: await lookup(provider) }),
+      ({ found }) => mapSourceServers(lookupServers(found)).some((v) => v.supported),
+      logFail,
+    );
+    if (!hit) {
+      const names = providers.map((p) => p.id).join(", ");
+      throw new WebdlError(`No source listed a usable server for this title (tried: ${names}).`, 404, "source-empty");
+    }
+    return build(hit.provider, hit.result.found);
+  }
 
   const hostInput = input.host;
   const wanted = normalise(hostInput);
-  const choice = views.find((v) => v.adapter && (v.adapter === wanted || normalise(v.name) === wanted || normalise(v.name).includes(wanted)));
-  if (!choice) {
-    const names = views.map((v) => v.name).join(", ") || "none";
-    throw new WebdlError(`The source has no server for "${hostInput}". It listed: ${names}.`, 404, "source-no-host");
-  }
-
-  const linkOptions = {
-    gosUrl: choice.gosUrl,
-    token: choice.token,
-    query: {
-      type: input.type,
-      tmdbId: input.tmdbId,
-      imdbId: input.imdbId,
-      season: input.season,
-      episode: input.episode,
+  const hit = await firstWorking(
+    providers,
+    async (provider) => {
+      const found = await lookup(provider);
+      const views = mapSourceServers(lookupServers(found));
+      const matched = views.find(
+        (v) => v.adapter && (v.adapter === wanted || normalise(v.name) === wanted || normalise(v.name).includes(wanted)),
+      );
+      // In auto mode a later source is the fallback: if it does not list the host the first source offered, use its first
+      // supported server instead of failing the whole lookup.
+      const choice = matched ?? (providers.indexOf(provider) > 0 ? views.find((v) => v.supported) : undefined);
+      if (!choice) {
+        const names = views.map((v) => v.name).join(", ") || "none";
+        throw new WebdlError(`The source has no server for "${hostInput}". It listed: ${names}.`, 404, "source-no-host");
+      }
+      const linkOptions = {
+        gosUrl: choice.gosUrl,
+        token: choice.token,
+        query: {
+          type: input.type,
+          tmdbId: input.tmdbId,
+          imdbId: input.imdbId,
+          season: input.season,
+          episode: input.episode,
+        },
+        serverName: choice.name,
+      };
+      const link =
+        provider.id === "primesrc"
+          ? await primesrcProvider.link(choice.key, linkOptions)
+          : await provider.link(choice.key, linkOptions);
+      const r = await resolveHostUrl(link.link, { linkSession: link });
+      return { found, link, r };
     },
-    serverName: choice.name,
-  };
-  const link =
-    provider.id === "primesrc"
-      ? await primesrcProvider.link(choice.key, linkOptions)
-      : await provider.link(choice.key, linkOptions);
-  const r = await resolveHostUrl(link.link, { linkSession: link });
+    () => true,
+    logFail,
+  );
+  if (!hit) throw new WebdlError(`No source could resolve "${hostInput}".`, 404, "source-no-host");
+  const result = build(hit.provider, hit.result.found);
+  const { link, r } = hit.result;
   const id = randomUUID();
   const saved: SavedResolution = { at: Date.now(), stream: r.stream, title: r.capture.title, note: resolveNote(r) };
   state.resolutions.set(id, saved);

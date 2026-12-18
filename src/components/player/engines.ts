@@ -33,13 +33,14 @@ export async function startHls(
   masterUrl: string,
   startAt: number,
   onFatal: (msg: string) => void,
+  label = "Server transcode",
 ): Promise<Engine> {
   const { default: Hls } = await import("hls.js");
   if (!Hls.isSupported()) {
     // Safari / iOS: native HLS
     video.src = masterUrl;
     if (startAt > 0) video.addEventListener("loadedmetadata", () => { video.currentTime = startAt; }, { once: true });
-    return { mode: "hls", detail: "Server transcode (HLS)", destroy() { video.removeAttribute("src"); video.load(); } };
+    return { mode: "hls", detail: `${label} (HLS)`, destroy() { video.removeAttribute("src"); video.load(); } };
   }
   const hls = new Hls({ startPosition: startAt, maxBufferLength: 40, maxMaxBufferLength: 90, capLevelToPlayerSize: false, fragLoadingMaxRetry: 4, manifestLoadingMaxRetry: 3 });
   let retries = 0;
@@ -53,7 +54,7 @@ export async function startHls(
   hls.attachMedia(video);
   const engine: Engine = {
     mode: "hls",
-    detail: "Server transcode (HLS)",
+    detail: `${label} (HLS)`,
     heights: [],
     setQuality(h) {
       hls.currentLevel = h === "auto" ? -1 : hls.levels.findIndex((l) => l.height === h);
@@ -66,7 +67,7 @@ export async function startHls(
     },
   };
   hls.on(Hls.Events.MANIFEST_PARSED, () => { engine.heights = hls.levels.map((l) => l.height).sort((a, b) => b - a); });
-  hls.on(Hls.Events.LEVEL_SWITCHED, (_e, d) => { const l = hls.levels[d.level]; if (l) engine.detail = `Server transcode · ${l.height}p${hls.autoLevelEnabled ? " (auto)" : ""}`; });
+  hls.on(Hls.Events.LEVEL_SWITCHED, (_e, d) => { const l = hls.levels[d.level]; if (l) engine.detail = `${label} · ${l.height}p${hls.autoLevelEnabled ? " (auto)" : ""}`; });
   return engine;
 }
 

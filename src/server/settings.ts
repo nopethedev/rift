@@ -112,6 +112,8 @@ export interface Settings {
   /** NopeCHA key for the video-host captchas. Never sent back to the browser, never logged. */
   nopechaKey: string;
   nopechaExtPath: string;
+  /** Comma-separated source order, e.g. "vidrift,primesrc". Empty = env/default. */
+  webdlSourcePriority: string;
   spotifyClientId: string;
   spotifyClientSecret: string;
 }
@@ -202,6 +204,7 @@ export const defaultSettings = (): Settings => ({
   webdlProxy: "",
   nopechaKey: "",
   nopechaExtPath: "",
+  webdlSourcePriority: "",
 });
 
 let cache: { at: number; value: Settings } | null = null;

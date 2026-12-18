@@ -25,7 +25,8 @@ export type WebdlSettingKey =
   | "sourceTtlMs"
   | "proxy"
   | "nopechaKey"
-  | "nopechaExtPath";
+  | "nopechaExtPath"
+  | "sourcePriority";
 
 /** Which value a setting came from: the database row, the environment, or the built-in default. */
 export type WebdlSettingSource = "database" | "environment" | "default";
@@ -123,6 +124,14 @@ export const WEBDL_SETTINGS: WebdlSettingMeta[] = [
     hint: "Legacy field kept for compatibility. The image no longer ships a browser addon folder.",
     kind: "text",
   },
+  {
+    key: "sourcePriority",
+    field: "webdlSourcePriority",
+    env: "WEB_DL_SOURCE_PRIORITY",
+    label: "Source priority",
+    hint: "Comma-separated source order. Rift tries each source in this order and uses the first one that works. Default: vidrift, primesrc.",
+    kind: "text",
+  },
 ];
 
 /** The built-in default of each setting, as the text an env var would hold. */
@@ -136,6 +145,7 @@ export const WEBDL_DEFAULTS: Record<WebdlSettingKey, string> = {
   proxy: "",
   nopechaKey: "",
   nopechaExtPath: "",
+  sourcePriority: "vidrift,primesrc",
 };
 
 const META = new Map(WEBDL_SETTINGS.map((m) => [m.key, m]));
@@ -159,6 +169,8 @@ export interface WebdlConfig {
   nopechaKey: string;
   /** Folder of the unpacked NopeCHA addon. */
   nopechaExtPath: string;
+  /** Comma-separated source order in force, e.g. "vidrift,primesrc". */
+  sourcePriority: string;
   /** Which value is in force for each setting. */
   sources: Record<WebdlSettingKey, WebdlSettingSource>;
 }
@@ -214,6 +226,7 @@ export function resolveWebdlConfig(
     proxy: raw("proxy"),
     nopechaKey: raw("nopechaKey"),
     nopechaExtPath: raw("nopechaExtPath"),
+    sourcePriority: raw("sourcePriority"),
     sources,
   };
 }

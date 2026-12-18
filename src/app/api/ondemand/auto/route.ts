@@ -8,6 +8,8 @@ import { isStreamSource, startOnDemand, type StreamSource } from "@/server/ondem
 import { localFileForTitle, webPageForTitle } from "@/server/ondemand-db";
 import { startWebStream, type WebStreamMeta } from "@/server/webstream";
 import { getMovie, getTv } from "@/server/tmdb";
+import { loadWebdlConfig } from "@/server/webdl/config";
+import { vidriftPageFor, webCandidateStream, webCandidates } from "@/server/ondemand-web";
 
 /**
  * "Play" on a title that is not in the library. Settings → On-demand streaming → Stream source decides what is used:
@@ -23,6 +25,19 @@ export const POST = route("profile", async ({ req, auth }) => {
   }));
   const settings = await getSettings();
   const source: StreamSource = isStreamSource(settings.streamSource) ? settings.streamSource : "both";
+  await loadWebdlConfig();
+  const query = {
+    type: d.type,
+    tmdbId: d.tmdbId,
+    season: d.season ?? (d.type === "tv" ? 1 : undefined),
+    episode: d.episode ?? (d.type === "tv" ? 1 : undefined),
+  };
+  const vidriftPage = vidriftPageFor(query);
+  let storedPage: string | null | undefined;
+  const getStoredPage = async (): Promise<string | null> => {
+    if (storedPage === undefined) storedPage = await webPageForTitle(d.type, d.tmdbId, d.season);
+    return storedPage;
+  };
 
   const meta = async (): Promise<WebStreamMeta> => {
     const base = {
@@ -46,11 +61,25 @@ export const POST = route("profile", async ({ req, auth }) => {
       source,
       deps: {
         localFile: () => localFileForTitle(d.type, d.tmdbId),
-        webPage: () => webPageForTitle(d.type, d.tmdbId, d.season),
+        webPage: async () => {
+          const page = await getStoredPage();
+          if (page) return page;
+          if (vidriftPage) return vidriftPage;
+          const candidates = await webCandidates({ query, storedPage: null, log: (line) => console.log(line) });
+          return candidates[0] ?? null;
+        },
         startTorrent: () => startStreamForTitle({ ...d, ownerId: auth.user.id }),
         startWeb: async (pageUrl) => {
           const m = await meta();
-          return { id: startWebStream({ pageUrl, meta: { ...m, title: m.title }, ownerId: auth.user.id }).id };
+          const page = await getStoredPage();
+          return {
+            id: startWebStream({
+              pageUrl,
+              candidates: () => webCandidateStream({ query, storedPage: page, log: (line) => console.log(line) }),
+              meta: { ...m, title: m.title },
+              ownerId: auth.user.id,
+            }).id,
+          };
         },
         log: (line) => console.log(line),
       },

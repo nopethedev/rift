@@ -22,9 +22,9 @@ afterEach(() => {
 });
 
 describe("VidRift provider", () => {
-  it("sits beside PrimeSrc and never becomes the default", () => {
-    expect(defaultSource().id).toBe("primesrc");
-    expect(sourceProviders.map((p) => p.id)).toEqual(["primesrc", "vidrift"]);
+  it("sits beside PrimeSrc and is first in the default priority order", () => {
+    expect(defaultSource().id).toBe("vidrift");
+    expect(sourceProviders.map((p) => p.id)).toEqual(["vidrift", "primesrc"]);
     expect(findSource("vidrift")).toBe(vidriftProvider);
     expect(findSource("primesrc")?.id).toBe("primesrc");
     expect(findSource("missing")).toBeNull();

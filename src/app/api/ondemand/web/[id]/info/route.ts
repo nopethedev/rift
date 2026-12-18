@@ -15,12 +15,14 @@ export const GET = route<{ id: string }>("profile", async ({ params, auth }) => 
   if (v.status !== "ready") throw new HttpError(409, v.error ?? "Stream is not ready yet");
   const settings = await getSettings();
   const m = v.meta;
+  const hls = !!v.contentType?.includes("mpegurl");
   const info: PlayerInfo = {
     fileId: params.id,
     title: m?.title ?? v.name,
     subtitle: m?.subtitle ?? "Streaming from the web host · nothing is saved",
-    durationSec: 0,
-    container: v.contentType?.includes("webm") ? "webm" : "mp4",
+    durationSec: v.durationSec || 0,
+    container: hls ? "hls" : v.contentType?.includes("webm") ? "webm" : "mp4",
+    hls,
     video: null,
     audio: [],
     subtitles: [],

@@ -18,6 +18,7 @@ type S = {
   webdlSourceChallengeMs: string; webdlSourceSelfChallengeMs: string; webdlHandoffSeconds: string;
   webdlBrowserConcurrency: string; webdlHeadless: string; webdlSourceTtlMs: string;
   webdlProxy: string; webdlProxySet?: boolean; nopechaKey: string; nopechaKeySet?: boolean; nopechaExtPath: string;
+  webdlSourcePriority: string;
 };
 /** Which downloader setting key belongs to which field on this page. */
 const WEBDL_FIELD: Record<string, keyof S> = {
@@ -30,6 +31,7 @@ const WEBDL_FIELD: Record<string, keyof S> = {
   proxy: "webdlProxy",
   nopechaKey: "nopechaKey",
   nopechaExtPath: "nopechaExtPath",
+  sourcePriority: "webdlSourcePriority",
 };
 /** The value in force, in the words the owner reads. */
 const WEBDL_ORIGIN: Record<string, string> = { database: "database value", environment: "environment value", default: "built-in default" };
@@ -298,6 +300,18 @@ export default function SettingsPage() {
               )}
             </p>
           )}
+          {(() => {
+            const row = data?.webdl?.find((w) => w.key === "sourcePriority");
+            if (!row) return null;
+            const names: Record<string, string> = { vidrift: "VidRift", primesrc: "PrimeSrc" };
+            const order = row.value.split(/[,\s]+/).filter(Boolean).map((id) => names[id] ?? id).join(" → ");
+            return (
+              <p className="rounded-lg border border-line bg-white/[0.03] px-3 py-2 text-xs text-muted">
+                Current source order: <span className="font-medium text-white/85">{order || "not set"}</span>{" "}
+                <span className="text-muted">({WEBDL_ORIGIN[row.source] ?? row.source})</span>
+              </p>
+            );
+          })()}
           <div className="grid gap-4 md:grid-cols-2">
             {(data?.webdl ?? []).map((w) => {
               const field = WEBDL_FIELD[w.key];

@@ -163,7 +163,9 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
 
     (async () => {
       const d = web
-        ? { mode: "direct" as const, reason: "Web host · direct play", audioTranscode: false }
+        ? info.hls
+          ? { mode: "hls" as const, reason: "Web host · HLS", audioTranscode: false }
+          : { mode: "direct" as const, reason: "Web host · direct play", audioTranscode: false }
         : decide(info, audioOrdinal, forceHls && !torrent ? "hls" : undefined);
       setMode(d.mode);
       setDetail(d.reason);
@@ -186,6 +188,8 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
           engine = e;
           engineRef.current = e;
           await e.init(resumeAt);
+        } else if (web) {
+          engine = await startHls(video, urls.file, resumeAt, (m) => !cancelled && setError(m), "Web host");
         } else {
           const res = await fetch(`/api/media/${fileId}/hls`, {
             method: "POST", headers: { "content-type": "application/json" },
@@ -207,7 +211,7 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
       }
       if (cancelled) { engine.destroy(); return; }
       engineRef.current = engine;
-      setDetail(engine.mode === "mediabunny" ? engine.detail : d.mode === "hls" ? `${engine.detail} — ${d.reason}` : d.reason);
+      setDetail(engine.mode === "mediabunny" ? engine.detail : d.mode === "hls" ? (web ? engine.detail : `${engine.detail} — ${d.reason}`) : d.reason);
       if (engine.mode !== "mediabunny") setBusy(false);
       video.playbackRate = speed;
       video.play().catch(() => setPlaying(false));
@@ -451,7 +455,7 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
                 <p className="truncate text-lg font-semibold">{info.title}</p>
                 {info.subtitle && <p className="truncate text-sm text-white/70">{info.subtitle}</p>}
               </div>
-              <span title={detail} className="ml-auto hidden max-w-md truncate rounded-md bg-white/10 px-2.5 py-1 text-xs text-white/80 sm:block">{mode === "direct" ? "Direct play" : mode === "mediabunny" ? "Mediabunny" : "Transcoding"} · {detail}</span>
+              <span title={detail} className="ml-auto hidden max-w-md truncate rounded-md bg-white/10 px-2.5 py-1 text-xs text-white/80 sm:block">{mode === "direct" ? "Direct play" : mode === "mediabunny" ? "Mediabunny" : web ? "HLS" : "Transcoding"} · {detail}</span>
             </div>
 
             {touch && !busy && !error ? (
@@ -535,7 +539,7 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
                       </MenuItem>
                     ))}
                   </MenuBtn>
-                  {!torrent && !web && <MenuBtn icon={<Settings className="size-6" />} label="Quality" open={menu === "quality"} onToggle={() => setMenu(menu === "quality" ? null : "quality")}>
+                  {(!torrent && !web || (web && info.hls)) && <MenuBtn icon={<Settings className="size-6" />} label="Quality" open={menu === "quality"} onToggle={() => setMenu(menu === "quality" ? null : "quality")}>
                     {mode !== "hls" && <MenuItem checked={quality === "auto"} onClick={() => pickQuality("auto")}>Original{info.video ? ` (${info.video.height}p)` : ""}</MenuItem>}
                     {mode === "hls" && <MenuItem checked={quality === "auto"} onClick={() => pickQuality("auto")}>Auto</MenuItem>}
                     {(mode === "hls" && heights.length ? heights : info.ladder.filter((h) => !info.video || h <= info.video.height)).map((h) => (

@@ -5,6 +5,7 @@ import { route, body, HttpError } from "@/server/api";
 import { getSettings, publicSettings, updateSettings, type Settings } from "@/server/settings";
 import { probeFfmpeg } from "@/server/transcode";
 import { applyWebdlSettings, nopechaKeyOrigin, webdlConfig, webdlEffective } from "@/server/webdl/config";
+import { parseSourcePriority, sourceIds } from "@/server/webdl/sources";
 import { vncView } from "@/server/webdl/vnc";
 
 const abs = z.string().trim().min(1).refine((p) => path.isAbsolute(p), "Must be an absolute path");
@@ -51,6 +52,12 @@ const schema = z.object({
   webdlHeadless: z.enum(["", "true", "false"]),
   webdlSourceTtlMs: z.string().trim().regex(/^\d*$/, "A whole number of ms").refine((v) => !v || (Number(v) >= 60_000 && Number(v) <= 2_592_000_000), "60000 to 2592000000 ms"),
   webdlProxy: z.string().trim().max(500).refine((v) => !v || /^(https?|socks5):\/\//.test(v), "Must start with http://, https:// or socks5://"),
+  webdlSourcePriority: z.string().trim().max(200).refine((v) => {
+    if (!v) return true;
+    const known = new Set(sourceIds());
+    const parts = v.split(/[,\s]+/).filter(Boolean);
+    return parts.length > 0 && parts.every((p) => known.has(p.toLowerCase()));
+  }, "Use source names separated by commas: vidrift, primesrc"),
   nopechaKey: z.string().trim().max(500),
   nopechaExtPath: z.string().trim().max(500).refine((v) => !v || path.isAbsolute(v), "Must be an absolute folder path"),
 }).partial();
@@ -78,6 +85,10 @@ export const PUT = route("admin", async ({ req }) => {
   if (d.nopechaKey?.startsWith("••••")) delete patch.nopechaKey;
   // The Clear button sends an empty cookie: drop the user agent with it.
   if (d.webdlClearance !== undefined && !d.webdlClearance) patch.webdlClearanceUA = "";
+  // Store the order cleanly: known names only, no duplicates, and every source kept as a fallback.
+  if (d.webdlSourcePriority !== undefined) {
+    patch.webdlSourcePriority = d.webdlSourcePriority ? parseSourcePriority(d.webdlSourcePriority).join(",") : "";
+  }
   for (const dir of [...(d.libraryDirs ?? []), d.downloadDir, d.uploadDir].filter(Boolean) as string[]) {
     await mkdir(dir, { recursive: true }).catch((e) => { throw new HttpError(400, `Cannot create ${dir}: ${e.message}`); });
   }

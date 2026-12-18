@@ -64,6 +64,13 @@ describe("which value is in force", () => {
     expect(cfg.sources.nopechaKey).toBe("default");
   });
 
+  it("defaults the source priority to vidrift, then primesrc, and lets the database or environment change it", () => {
+    expect(resolveWebdlConfig({ db: {}, env: {} }).sourcePriority).toBe("vidrift,primesrc");
+    expect(resolveWebdlConfig({ db: { sourcePriority: "primesrc,vidrift" }, env: {} }).sourcePriority).toBe("primesrc,vidrift");
+    expect(resolveWebdlConfig({ db: {}, env: { WEB_DL_SOURCE_PRIORITY: "primesrc,vidrift" } }).sourcePriority).toBe("primesrc,vidrift");
+    expect(resolveWebdlConfig({ db: {}, env: {} }).sources.sourcePriority).toBe("default");
+  });
+
   it("opens a window only for the exact value false", () => {
     expect(resolveWebdlConfig({ db: { headless: "true" }, env: {} }).headless).toBe(true);
     expect(resolveWebdlConfig({ db: { headless: "FALSE" }, env: {} }).headless).toBe(false);

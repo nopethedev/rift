@@ -58,6 +58,8 @@ export interface PlayerInfo {
   subtitle?: string;
   durationSec: number;
   container: string;
+  /** Web host stream is an HLS playlist: play it with hls.js instead of a direct <video> source. */
+  hls?: boolean;
   video: { codec: string; width: number; height: number; hdr?: boolean; bitDepth?: number } | null;
   audio: PlayerAudioTrack[];
   subtitles: PlayerSubtitle[];

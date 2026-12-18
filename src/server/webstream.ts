@@ -19,7 +19,16 @@ import {
   stopCache,
   touchCache,
 } from "./webdl/streamcache";
-import { planPlayback, refusedLink } from "./webdl/playback";
+import {
+  getHlsCache,
+  retargetHlsCache,
+  serveHlsPlaylist,
+  serveHlsResource,
+  startHlsCache,
+  stopHlsCache,
+  touchHlsCache,
+} from "./webdl/hlscache";
+import { LINK_TTL_MS, planPlayback, refusedLink } from "./webdl/playback";
 
 export type WebStreamStatus = "resolving" | "ready" | "error";
 
@@ -41,6 +50,8 @@ export interface WebStreamView {
   name: string;
   fileName: string | null;
   fileSize: number;
+  /** Duration from the HLS media playlist when the host reports one. */
+  durationSec: number;
   contentType: string | null;
   host: string | null;
   createdAt: string;
@@ -50,6 +61,10 @@ export interface WebStreamView {
 interface Session extends WebStreamView {
   ownerId: string;
   stream?: ResolvedStream;
+  /** Candidate host pages in priority order; the first one that resolves wins. */
+  pageUrls: string[];
+  /** Lazy candidate stream (for example a PrimeSrc lookup only when VidRift fails). */
+  candidateLoader?: () => AsyncIterable<string>;
   lastSeen: number;
   /** When the host link in use was resolved: after five minutes it is resolved again once. */
   resolvedAt: number;
@@ -87,6 +102,7 @@ const view = (s: Session): WebStreamView => ({
   name: s.name,
   fileName: s.fileName,
   fileSize: s.fileSize,
+  durationSec: s.stream?.durationSec ?? 0,
   contentType: s.contentType,
   host: s.host,
   createdAt: s.createdAt,
@@ -120,44 +136,93 @@ async function readSize(stream: ResolvedStream): Promise<{ size: number; content
 const rootFor = async (session: Session): Promise<string> =>
   session.deps.cacheRoot ? session.deps.cacheRoot() : cacheRoot((await getSettings()).downloadDir);
 
+function fileNameFrom(url: string, fallback: string): string {
+  try {
+    return decodeURIComponent(new URL(url).pathname.split("/").pop() || fallback);
+  } catch {
+    return fallback;
+  }
+}
+
+async function resolveOne(session: Session, pageUrl: string): Promise<void> {
+  const { stream } = await (session.deps.resolve ?? resolveHostUrl)(pageUrl);
+  if (stream.kind !== "mp4" && stream.kind !== "hls") {
+    throw new HttpError(
+      501,
+      `This host serves ${stream.kind === "mpd" ? "a DASH manifest" : "an unsupported stream"}; on-demand web playback supports MP4 and HLS streams. Add it to the library instead.`,
+    );
+  }
+  if (stream.live) throw new HttpError(501, "This is a live stream; it cannot be played on demand.");
+  session.pageUrl = pageUrl;
+  session.stream = stream;
+  session.host = stream.host;
+  session.contentType = contentTypeFor(stream.kind);
+  session.resolvedAt = nowOf(session);
+  if (stream.kind === "hls") {
+    const entryUrl = stream.masterUrl ?? stream.url;
+    session.fileName = fileNameFrom(entryUrl, session.name);
+    await startHlsCache({
+      id: session.id,
+      root: await rootFor(session),
+      url: entryUrl,
+      headers: stream.headers,
+    });
+    console.log(`[ondemand] web ${session.id}: ${stream.host} -> HLS (${entryUrl})`);
+    session.status = "ready";
+    return;
+  }
+  const { size, contentType } = await (session.deps.size ?? readSize)(stream);
+  session.fileSize = size;
+  if (contentType) session.contentType = contentType;
+  session.fileName = fileNameFrom(stream.url, session.name);
+  console.log(`[ondemand] web ${session.id}: ${stream.host} -> ${size} byte(s) (${session.contentType ?? "unknown type"})`);
+  if (size > 0) {
+    // The first bytes are fetched before the player may ask for any: a request that raced the prefetch could overlap
+    // it and send the same bytes twice.
+    await startCache({
+      id: session.id,
+      root: await rootFor(session),
+      url: stream.url,
+      headers: stream.headers,
+      total: size,
+      contentType: session.contentType ?? "video/mp4",
+    }).catch((e) => console.log(`[ondemand] web ${session.id}: cache start failed: ${e instanceof Error ? e.message : String(e)}`));
+  }
+  session.status = "ready";
+}
+
 async function resolve(session: Session) {
   try {
-    const { stream } = await (session.deps.resolve ?? resolveHostUrl)(session.pageUrl);
-    if (stream.kind !== "mp4") {
-      throw new HttpError(
-        501,
-        `This host serves ${stream.kind === "hls" ? "an HLS playlist" : "a DASH manifest"}; on-demand web playback supports a plain MP4 stream. Add it to the library instead.`,
-      );
-    }
-    if (stream.live) throw new HttpError(501, "This is a live stream; it cannot be played on demand.");
-    session.stream = stream;
-    session.host = stream.host;
-    session.contentType = contentTypeFor(stream.kind);
-    session.resolvedAt = nowOf(session);
-    const { size, contentType } = await (session.deps.size ?? readSize)(stream);
-    session.fileSize = size;
-    if (contentType) session.contentType = contentType;
-    session.fileName = (() => {
+    let lastError: unknown = null;
+    const tried = new Set<string>();
+    const attempt = async (pageUrl: string): Promise<boolean> => {
+      const url = pageUrl.trim();
+      if (!url || tried.has(url)) return false;
+      tried.add(url);
       try {
-        return decodeURIComponent(new URL(stream.url).pathname.split("/").pop() || session.name);
-      } catch {
-        return session.name;
+        await resolveOne(session, url);
+        return true;
+      } catch (e) {
+        lastError = e;
+        console.log(`[ondemand] web ${session.id}: source ${url} failed: ${e instanceof Error ? e.message : String(e)}`);
+        return false;
       }
-    })();
-    console.log(`[ondemand] web ${session.id}: ${stream.host} -> ${size} byte(s) (${session.contentType ?? "unknown type"})`);
-    if (size > 0) {
-      // The first bytes are fetched before the player may ask for any: a request that raced the prefetch could overlap
-      // it and send the same bytes twice.
-      await startCache({
-        id: session.id,
-        root: await rootFor(session),
-        url: stream.url,
-        headers: stream.headers,
-        total: size,
-        contentType: session.contentType ?? "video/mp4",
-      }).catch((e) => console.log(`[ondemand] web ${session.id}: cache start failed: ${e instanceof Error ? e.message : String(e)}`));
+    };
+    if (session.candidateLoader) {
+      try {
+        for await (const url of session.candidateLoader()) {
+          if (await attempt(url)) return;
+        }
+      } catch (e) {
+        lastError = e;
+        console.log(`[ondemand] web ${session.id}: candidate list failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
     }
-    session.status = "ready";
+    for (const url of session.pageUrls) {
+      if (await attempt(url)) return;
+    }
+    if (!tried.size) throw new HttpError(404, "No web host source for this item.");
+    throw lastError ?? new HttpError(502, "No web host source answered.");
   } catch (e) {
     session.status = "error";
     session.error = e instanceof Error ? e.message : String(e);
@@ -174,39 +239,60 @@ const nowOf = (s: Session): number => s.deps.now?.() ?? Date.now();
  */
 async function refreshLink(s: Session): Promise<ResolvedStream> {
   const { stream } = await (s.deps.resolve ?? resolveHostUrl)(s.pageUrl);
+  if (stream.kind !== "mp4" && stream.kind !== "hls") {
+    throw new HttpError(501, "This host no longer serves a playable MP4 or HLS stream.");
+  }
   s.stream = stream;
   s.host = stream.host;
   s.contentType = contentTypeFor(stream.kind);
   s.resolvedAt = nowOf(s);
   s.stale = false;
-  retargetCache(s.id, stream.url, stream.headers);
+  if (stream.kind === "hls") {
+    const entryUrl = stream.masterUrl ?? stream.url;
+    if (getHlsCache(s.id)) retargetHlsCache(s.id, entryUrl, stream.headers);
+    else await startHlsCache({ id: s.id, root: await rootFor(s), url: entryUrl, headers: stream.headers });
+  } else {
+    retargetCache(s.id, stream.url, stream.headers);
+  }
   console.log(`[ondemand] web ${s.id}: host link resolved again for ${stream.host} (${s.pageUrl})`);
   return stream;
 }
 
-export function startWebStream(
-  input: { pageUrl: string; meta?: WebStreamMeta; ownerId: string },
-  deps: WebStreamDeps = {},
-): WebStreamView {
+export interface StartWebStreamInput {
+  pageUrl?: string;
+  /** Candidate host pages in priority order. */
+  pageUrls?: string[];
+  /** Lazy candidate stream, used when a source needs a lookup before its page URL is known. */
+  candidates?: () => AsyncIterable<string>;
+  meta?: WebStreamMeta;
+  ownerId: string;
+}
+
+export function startWebStream(input: StartWebStreamInput, deps: WebStreamDeps = {}): WebStreamView {
   if (!sweeper) {
     sweeper = setInterval(sweep, 15_000);
     sweeper.unref?.();
   }
+  const initial = [...new Set([...(input.pageUrls ?? []), ...(input.pageUrl ? [input.pageUrl] : [])].filter(Boolean))];
+  if (!initial.length && !input.candidates) throw new HttpError(400, "A web host page URL is required");
   const id = randomBytes(10).toString("hex");
   const session: Session = {
     id,
     ownerId: input.ownerId,
-    pageUrl: input.pageUrl,
+    pageUrl: initial[0] ?? "",
+    pageUrls: initial,
+    candidateLoader: input.candidates,
     status: "resolving",
     name: input.meta?.title ?? (() => {
       try {
-        return new URL(input.pageUrl).hostname;
+        return new URL(initial[0] ?? "https://web.invalid").hostname;
       } catch {
         return "web host";
       }
     })(),
     fileName: null,
     fileSize: 0,
+    durationSec: 0,
     contentType: null,
     host: null,
     createdAt: new Date().toISOString(),
@@ -234,6 +320,7 @@ export function touchWebStream(id: string): WebStreamView {
   if (!s) throw new HttpError(404, "Stream not found");
   s.lastSeen = Date.now();
   touchCache(id);
+  touchHlsCache(id);
   return publicView(s);
 }
 
@@ -243,6 +330,7 @@ export const isWebStreamOwner = (id: string, userId: string): boolean => session
 export function destroyWebStream(id: string): void {
   sessions.delete(id);
   void stopCache(id, "cancelled");
+  void stopHlsCache(id, "cancelled");
 }
 
 /**
@@ -259,6 +347,7 @@ export async function openWebStream(id: string, range: string | null): Promise<R
   if (s.status === "resolving") throw new HttpError(409, "Stream is not ready yet");
   if (s.status !== "ready" || !s.stream) throw new HttpError(409, s.error ?? "Stream is not ready");
   s.lastSeen = Date.now();
+  if (s.stream.kind === "hls") return openHlsPlaylist(s);
   if (!s.stream || s.fileSize <= 0) throw new HttpError(409, "Stream size is not known");
 
   const plan = planPlayback({
@@ -305,6 +394,73 @@ export async function openWebStream(id: string, range: string | null): Promise<R
     s.lastByte = plan.end + 1;
     if (plan.resumed) console.log(`[ondemand] web ${s.id}: pause resumed at byte ${plan.start} (no Range header)`);
     return new Response(out.body, { status: out.status, headers: out.headers });
+  } catch (e) {
+    if (refusedLink(e)) s.stale = true;
+    const status = (e as { status?: number }).status ?? 502;
+    throw new HttpError(status, e instanceof Error ? e.message : String(e));
+  }
+}
+
+/** The entry HLS playlist, rewritten to local proxy URLs. */
+async function openHlsPlaylist(s: Session): Promise<Response> {
+  if (!getHlsCache(s.id)) {
+    const entryUrl = s.stream!.masterUrl ?? s.stream!.url;
+    await startHlsCache({ id: s.id, root: await rootFor(s), url: entryUrl, headers: s.stream!.headers });
+  } else {
+    touchHlsCache(s.id);
+  }
+  let refreshed = false;
+  if (s.stale || nowOf(s) - s.resolvedAt >= LINK_TTL_MS) {
+    await refreshLink(s);
+    refreshed = true;
+  }
+  try {
+    let out;
+    try {
+      out = await serveHlsPlaylist(s.id);
+    } catch (e) {
+      if (refreshed || !refusedLink(e)) throw e;
+      await refreshLink(s);
+      out = await serveHlsPlaylist(s.id);
+    }
+    const body = typeof out.body === "string" ? out.body : new Uint8Array(out.body);
+    return new Response(body, { status: out.status, headers: out.headers });
+  } catch (e) {
+    if (refusedLink(e)) s.stale = true;
+    const status = (e as { status?: number }).status ?? 502;
+    throw new HttpError(status, e instanceof Error ? e.message : String(e));
+  }
+}
+
+/** One HLS playlist or segment by its local token. A seek asks for a different segment; only that one is fetched. */
+export async function openWebHlsResource(id: string, token: string, range: string | null): Promise<Response> {
+  const s = sessions.get(id);
+  if (!s) throw new HttpError(404, "Stream not found");
+  if (s.status === "resolving") throw new HttpError(409, "Stream is not ready yet");
+  if (s.status !== "ready" || !s.stream) throw new HttpError(409, s.error ?? "Stream is not ready");
+  if (s.stream.kind !== "hls") throw new HttpError(404, "Not an HLS stream");
+  s.lastSeen = Date.now();
+  touchHlsCache(id);
+  if (!getHlsCache(id)) {
+    const entryUrl = s.stream.masterUrl ?? s.stream.url;
+    await startHlsCache({ id: s.id, root: await rootFor(s), url: entryUrl, headers: s.stream.headers });
+  }
+  let refreshed = false;
+  if (s.stale || nowOf(s) - s.resolvedAt >= LINK_TTL_MS) {
+    await refreshLink(s);
+    refreshed = true;
+  }
+  try {
+    let out;
+    try {
+      out = await serveHlsResource(id, token, range);
+    } catch (e) {
+      if (refreshed || !refusedLink(e)) throw e;
+      await refreshLink(s);
+      out = await serveHlsResource(id, token, range);
+    }
+    const body = typeof out.body === "string" ? out.body : new Uint8Array(out.body);
+    return new Response(body, { status: out.status, headers: out.headers });
   } catch (e) {
     if (refusedLink(e)) s.stale = true;
     const status = (e as { status?: number }).status ?? 502;
