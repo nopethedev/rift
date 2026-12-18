@@ -1925,6 +1925,47 @@ el => {
 }
 """
 
+# Read-only CDP probe for the checkbox inside a closed shadow root. Playwright locators stop at a closed root
+# (Playwright's own docs say closed-mode shadow roots are not supported), and Cloudflare's Turnstile checkbox sits in
+# one inside the challenge iframe. DOM.getDocument(pierce=True) sees that tree through the browser protocol with no
+# page script, no attachShadow patch and no window globals for Cloudflare to notice. The probe runs on the checkbox
+# node itself and reports its frame-local rectangle and the shadow root's text.
+CDP_CHECKBOX_PROBE_JS = """
+function() {
+  let opacity = 1;
+  let node = this;
+  for (let i = 0; node && i < 30; i++) {
+    let s = null;
+    try { s = getComputedStyle(node); } catch (e) { break; }
+    if (!s) break;
+    if (s.display === 'none' || s.visibility === 'hidden') return {hidden: true};
+    opacity *= parseFloat(s.opacity || '1');
+    node = node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
+  }
+  const r = this.getBoundingClientRect();
+  let text = '';
+  try {
+    const root = this.getRootNode ? this.getRootNode() : null;
+    if (root && root.textContent) text = String(root.textContent).replace(/\\s+/g, ' ').trim().slice(0, 300);
+  } catch (e) {}
+  return {
+    hidden: !(r.width >= 2 && r.height >= 2),
+    opacity: opacity,
+    x: r.x, y: r.y, w: r.width, h: r.height,
+    text: text,
+    id: this.id || '',
+    tag: (this.tagName || '').toLowerCase(),
+  };
+}
+"""
+
+# One read-only CDP session per frame, kept so polling does not open a fresh session every 0.35 s. The frame (or page)
+# is stored with the session so a reused id() never points at the wrong owner. A frame with its own target gets a
+# frame session; a frame in the parent target (Playwright: "does not have a separate CDP session") uses the page session
+# and its pierced DOM tree, which includes the frame's document inside closed shadow roots.
+CDP_DOM_SESSIONS: dict[int, tuple[object, tuple[object, str]]] = {}
+CDP_PAGE_SESSIONS: dict[int, tuple[object, object]] = {}
+
 
 def _checkbox_label(info: dict | None) -> str:
     """A short name for the checkbox element in the log."""
@@ -1934,18 +1975,189 @@ def _checkbox_label(info: dict | None) -> str:
     return f"{tag}#{ident}" if ident else tag
 
 
+async def page_cdp_session(page):
+    """A cached read-only CDP session for the page target."""
+    key = id(page)
+    kept = CDP_PAGE_SESSIONS.get(key)
+    if kept is not None and kept[0] is page:
+        return kept[1]
+    try:
+        session = await page.context.new_cdp_session(page)
+    except Exception:  # noqa: BLE001 - a non-Chromium driver or a closed page has no CDP session
+        return None
+    CDP_PAGE_SESSIONS[key] = (page, session)
+    return session
+
+
+async def frame_cdp_session(frame) -> tuple[object, str] | None:
+    """A cached CDP session for this frame plus its scope: "frame" (own target) or "page" (parent target)."""
+    key = id(frame)
+    kept = CDP_DOM_SESSIONS.get(key)
+    if kept is not None and kept[0] is frame:
+        return kept[1]
+    entry = None
+    try:
+        session = await frame.page.context.new_cdp_session(frame)
+        entry = (session, "frame")
+    except Exception:  # noqa: BLE001 - frame shares the parent target, or the driver has no CDP
+        page = getattr(frame, "page", None)
+        session = await page_cdp_session(page) if page is not None else None
+        if session is not None:
+            entry = (session, "page")
+    if entry is None:
+        return None
+    CDP_DOM_SESSIONS[key] = (frame, entry)
+    return entry
+
+
+def _cdp_doc_for_frame(root: dict, frame):
+    """The document node of this frame inside a page-session pierced DOM tree (matched by URL)."""
+    page = getattr(frame, "page", None)
+    if frame is getattr(page, "main_frame", None):
+        return root if isinstance(root, dict) else None
+    url = str(getattr(frame, "url", "") or "")
+    base = url.split("#", 1)[0].split("?", 1)[0]
+
+    def walk(node):
+        if not isinstance(node, dict):
+            return None
+        if node.get("nodeType") == 9:
+            docurl = str(node.get("documentURL") or "")
+            dbase = docurl.split("#", 1)[0].split("?", 1)[0]
+            if (url and (docurl == url or (base and dbase == base))) or (
+                not url and docurl in ("", "about:blank", "about:srcdoc")
+            ):
+                return node
+        for key in ("children", "shadowRoots"):
+            for child in node.get(key) or []:
+                found = walk(child)
+                if found is not None:
+                    return found
+        content = node.get("contentDocument")
+        if content:
+            found = walk(content)
+            if found is not None:
+                return found
+        return None
+
+    return walk(root)
+
+
+def _cdp_checkbox_nodes(doc_root: dict) -> list[tuple[int, str, dict]]:
+    """Checkbox input nodes in one document, including nodes inside its closed shadow roots."""
+    stack = [doc_root]
+    out = []
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        if node.get("nodeType") == 1:
+            tag = str(node.get("nodeName") or node.get("localName") or "").lower()
+            attrs = node.get("attributes") or []
+            amap = {str(attrs[i]): str(attrs[i + 1]) for i in range(0, len(attrs) - 1, 2)}
+            if (tag == "input" and amap.get("type", "").lower() == "checkbox") or amap.get("role", "").lower() == "checkbox":
+                node_id = node.get("nodeId")
+                if node_id:
+                    out.append((node_id, tag, amap))
+        for key in ("children", "shadowRoots"):
+            for child in node.get(key) or []:
+                stack.append(child)
+    return out
+
+
+async def cdp_checkbox_in_frame(frame) -> dict | None:
+    """Find the visible checkbox through CDP's pierced DOM tree, including a closed shadow root inside the frame.
+
+    Nothing is injected into the page: DOM.getDocument(pierce=True) is read through the browser protocol, then the
+    checkbox node itself is measured with getBoundingClientRect in its own frame. This is the path the old
+    unlockShadowRoot.js hook made possible by changing attachShadow; here Cloudflare sees native DOM methods.
+    """
+    entry = await frame_cdp_session(frame)
+    if entry is None:
+        return None
+    session, scope = entry
+    try:
+        doc = await asyncio.wait_for(session.send("DOM.getDocument", {"depth": -1, "pierce": True}), timeout=2.0)
+    except Exception:  # noqa: BLE001 - a navigating/detached frame or a closed session is a clean miss
+        kept = CDP_DOM_SESSIONS.get(id(frame))
+        if kept is not None and kept[0] is frame:
+            CDP_DOM_SESSIONS.pop(id(frame), None)
+        if scope == "page":
+            page = getattr(frame, "page", None)
+            pkeep = CDP_PAGE_SESSIONS.get(id(page))
+            if pkeep is not None and pkeep[0] is page:
+                CDP_PAGE_SESSIONS.pop(id(page), None)
+        return None
+    root = (doc or {}).get("root") or {}
+    doc_root = root
+    if scope == "page":
+        doc_root = _cdp_doc_for_frame(root, frame)
+        if doc_root is None:
+            return None
+    candidates = _cdp_checkbox_nodes(doc_root)
+    for node_id, tag, amap in candidates:
+        try:
+            resolved = await asyncio.wait_for(session.send("DOM.resolveNode", {"nodeId": node_id}), timeout=1.5)
+            object_id = ((resolved or {}).get("object") or {}).get("objectId")
+            if not object_id:
+                continue
+            info = await asyncio.wait_for(
+                session.send(
+                    "Runtime.callFunctionOn",
+                    {
+                        "objectId": object_id,
+                        "functionDeclaration": CDP_CHECKBOX_PROBE_JS,
+                        "returnByValue": True,
+                    },
+                ),
+                timeout=1.5,
+            )
+            value = ((info or {}).get("result") or {}).get("value")
+        except Exception:  # noqa: BLE001 - a detached node or closed root is skipped, the next candidate is tried
+            continue
+        if not isinstance(value, dict) or value.get("hidden"):
+            continue
+        w = float(value.get("w") or 0.0)
+        h = float(value.get("h") or 0.0)
+        if w < 2 or h < 2:
+            continue
+        lx = float(value.get("x") or 0.0) + w / 2.0
+        ly = float(value.get("y") or 0.0) + h / 2.0
+        is_main = frame == getattr(getattr(frame, "page", None), "main_frame", None)
+        if is_main:
+            px, py = lx, ly
+        else:
+            rect = await frame_rect(frame)
+            if rect is not None:
+                px, py = map_frame_point(rect, rect["inner"], (lx, ly))
+            else:
+                px, py = lx, ly
+        element = f"{tag}#{amap.get('id', '')}" if amap.get("id") else (str(value.get("tag") or tag) or "checkbox")
+        return {
+            "x": px,
+            "y": py,
+            "frame": frame,
+            "element": element,
+            "box": {"x": px - w / 2.0, "y": py - h / 2.0, "width": w, "height": h},
+            "source": "cdp",
+            "shadow_text": str(value.get("text") or ""),
+            "opacity": float(value.get("opacity") or 1.0),
+        }
+    return None
+
+
 async def checkbox_in_place(place) -> dict | None:
-    """The checkbox actually shown in a frame or page, or None. Locators pierce closed shadow roots: no page hook."""
+    """The checkbox actually shown in a frame, or None. Open roots use a locator; closed roots use read-only CDP."""
     for selector in ("input[type='checkbox']", "[role='checkbox']"):
         try:
             locator = place.locator(selector).first
             if await locator.count() == 0 or not await locator.is_visible():
                 continue
             box = await locator.bounding_box()
-            if not box or box["width"] < 4 or box["height"] < 4:
+            if not box or box["width"] < 2 or box["height"] < 2:
                 continue
             style = await locator.evaluate(CHECKBOX_VISIBLE_JS)
-            if not isinstance(style, dict) or style.get("hidden") or float(style.get("opacity", 1.0)) <= 0.01:
+            if not isinstance(style, dict) or style.get("hidden"):
                 continue
             info = await locator.evaluate("el => ({tag: el.tagName.toLowerCase(), id: el.id || ''})")
             return {
@@ -1954,14 +2166,15 @@ async def checkbox_in_place(place) -> dict | None:
                 "frame": place,
                 "element": _checkbox_label(info),
                 "box": box,
+                "source": "locator",
             }
         except Exception:  # noqa: BLE001 - a frame mid-navigation or a detached checkbox
             continue
-    return None
+    return await cdp_checkbox_in_frame(place)
 
 
 async def text_visible(place, needle: str) -> bool:
-    """True when the text is visible in this page/frame (Playwright text locators pierce closed shadow roots)."""
+    """True when the text is visible in this page/frame (Playwright text locators pierce open shadow roots)."""
     try:
         locator = place.get_by_text(needle, exact=False).first
         return await locator.count() > 0 and await locator.is_visible()
@@ -1969,13 +2182,42 @@ async def text_visible(place, needle: str) -> bool:
         return False
 
 
-def widget_frames(page) -> list:
-    """Child frames that hold a Cloudflare Turnstile/challenge widget."""
+async def widget_frames(page) -> list:
+    """Child frames that hold a Cloudflare Turnstile/challenge widget, including frames inside a closed shadow root.
+
+    The URL check matches the same frames as Rift's own widget check. When no frame has a known challenge URL, the
+    frame element's title/src and the frame's own text decide, so a widget iframe with another host is not skipped.
+    Frames nested inside a challenge frame are included too (Turnstile can use an inner frame).
+    """
+    children = _child_frames(page)
     out = []
-    for frame in _child_frames(page):
+    for frame in children:
         url = (frame.url or "").lower()
-        if "challenges.cloudflare.com" in url or "/cdn-cgi/challenge-platform/" in url or "turnstile" in url:
+        if (
+            "challenges.cloudflare.com" in url
+            or "/cdn-cgi/challenge-platform/" in url
+            or "turnstile" in url
+            or "hcaptcha.com" in url
+        ):
             out.append(frame)
+    if out:
+        roots = list(out)
+        for frame in children:
+            if frame in out:
+                continue
+            parent = getattr(frame, "parent_frame", None)
+            while parent is not None:
+                if parent in roots:
+                    out.append(frame)
+                    break
+                parent = getattr(parent, "parent_frame", None)
+        return out
+    for frame in children[:6]:
+        try:
+            if await frame_is_widget(frame):
+                out.append(frame)
+        except Exception:  # noqa: BLE001 - a frame mid-navigation is judged by the next poll
+            continue
     return out
 
 
@@ -1988,19 +2230,14 @@ async def frame_doc_origin(frame) -> float | None:
         return None
 
 
-async def running_animations(place) -> int:
-    try:
-        value = await place.evaluate(
-            "() => (document.getAnimations ? document.getAnimations().filter((a) => a.playState === 'running').length : 0)"
-        )
-        return int(value or 0)
-    except Exception:  # noqa: BLE001
-        return 0
-
-
 async def widget_snapshot(page) -> dict:
-    """What the challenge widget shows now: spinner, checkbox, stuck or none. Read-only; injects no page scripts."""
-    raw_frames = widget_frames(page)[:4]
+    """What the challenge widget shows now: spinner, checkbox, stuck or none. Read-only; injects no page scripts.
+
+    A visible checkbox in the challenge frame (or the page when no widget frame exists) is a checkbox, even when a
+    decorator label is missing or a CSS animation keeps running: the old label/animation gate called the real box a
+    spinner forever. A widget frame with no visible checkbox is a spinner. No click is ever made on a spinner.
+    """
+    raw_frames = (await widget_frames(page))[:4]
     frames = []
     for frame in raw_frames:
         try:
@@ -2014,36 +2251,36 @@ async def widget_snapshot(page) -> dict:
     checkbox = None
     stuck = await text_visible(page, WIDGET_STUCK_TEXT)
     for frame in frames:
-        label = await text_visible(frame, WIDGET_CHECKBOX_TEXT)
         stuck = stuck or await text_visible(frame, WIDGET_STUCK_TEXT)
         target = await checkbox_in_place(frame)
-        anims = await running_animations(frame) if target is not None and not label else 0
-        if target is not None and (label or anims <= 0):
+        if target is not None:
             state = "checkbox"
             if checkbox is None:
                 checkbox = target
+            if WIDGET_STUCK_TEXT in str(target.get("shadow_text") or "").lower():
+                stuck = True
         else:
             state = "spinner"
         origin = await frame_doc_origin(frame)
         key = (id(frame), origin)
         if origin is not None:
             widget_keys.append(key)
-        entries.append({"key": key, "state": state, "label": label, "anims": anims})
+        entries.append({"key": key, "state": state})
     if not raw_frames:
-        main_label = await text_visible(page, WIDGET_CHECKBOX_TEXT)
         stuck = stuck or await text_visible(page, WIDGET_STUCK_TEXT)
         target = await checkbox_in_place(page.main_frame)
-        anims = await running_animations(page.main_frame) if target is not None and not main_label else 0
-        if target is not None and (main_label or anims <= 0):
+        if target is not None:
             checkbox = target
             state = "checkbox"
-        elif target is not None:
-            state = "spinner"
+            if WIDGET_STUCK_TEXT in str(target.get("shadow_text") or "").lower():
+                stuck = True
         else:
             state = "none"
             try:
                 current = await page_state(page)
-                if current is not None and (challenge_words(current) or blocked_page_mark(current)):
+                if current is not None and (
+                    challenge_words(current) or blocked_page_mark(current) or current.get("tick")
+                ):
                     state = "spinner"
             except Exception:  # noqa: BLE001 - a page mid-navigation has no state
                 state = "none"
@@ -2051,15 +2288,13 @@ async def widget_snapshot(page) -> dict:
             {
                 "key": (id(page.main_frame), await frame_doc_origin(page.main_frame)),
                 "state": state,
-                "label": main_label,
-                "anims": anims,
             }
         )
     if stuck:
         overall = "stuck"
     elif checkbox is not None:
         overall = "checkbox"
-    elif entries or raw_frames:
+    elif any(entry["state"] == "spinner" for entry in entries) or raw_frames:
         overall = "spinner"
     else:
         overall = "none"
@@ -2336,10 +2571,10 @@ async def frame_checkbox_target(frame) -> dict | None:
                 if not await element.is_visible():
                     continue
                 box = await element.bounding_box()
-                if not box or box["width"] < 4 or box["height"] < 4:
+                if not box or box["width"] < 2 or box["height"] < 2:
                     continue
                 style = await element.evaluate(CHECKBOX_VISIBLE_JS)
-                if not isinstance(style, dict) or style.get("hidden") or float(style.get("opacity", 1.0)) <= 0.01:
+                if not isinstance(style, dict) or style.get("hidden"):
                     continue
                 info = await element.evaluate("el => ({tag: el.tagName.toLowerCase(), id: el.id || ''})")
                 return {
@@ -2366,7 +2601,7 @@ async def tick_box_target(page) -> dict | None:
     """
     frames = challenge_platform_frames(page)
     if not frames:
-        frames = [f for f in widget_frames(page) if f not in frames]
+        frames = [f for f in await widget_frames(page) if f not in frames]
     for frame in frames[:8]:
         found = await frame_checkbox_target(frame)
         if found is not None:
@@ -2555,7 +2790,7 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
     pw_logger.addHandler(handler)
     if pw_logger.level == logging.NOTSET or pw_logger.level > logging.INFO:
         pw_logger.setLevel(logging.INFO)
-    detail = "no cloudflare challenge was detected"
+    detail = ""
     kind_name = ""
     solved = False
     watcher = WidgetWatcher(page, random.Random())
@@ -2718,7 +2953,7 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
                 elif solver_error:
                     detail = solver_error
             elif not solved and watcher.state != "stuck" and page_alive(page):
-                log("solver: the checkbox has not been shown yet; no click was sent")
+                log("solver: the checkbox is not shown yet; still watching the widget (no click sent yet)")
         # 3. Watch the widget until cleared or the deadline. With no click yet, one real-mouse click when the checkbox
         # is shown. After any click (library or real mouse) only watch: a respawn is never clicked again.
         if not solved and page_alive(page) and time.monotonic() < deadline and await is_cloudflare_challenge(page):
@@ -2732,6 +2967,8 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
                 or box_kind == "widget"
                 or watcher.state == "checkbox"
                 or watcher.clicked
+                or bool(watcher.keys)
+                or bool(snap.get("keys"))
             )
             if watcher.state == "stuck" or watcher.stuck_logged:
                 if "Stuck looping" not in detail:
@@ -2749,6 +2986,8 @@ async def click_solve(page, deadline: float) -> tuple[bool, str, str, float]:
                     detail = loop_detail
                 elif loop_detail:
                     detail = f"{detail}; {loop_detail}" if detail and detail not in loop_detail else loop_detail
+        if not detail:
+            detail = "the widget did not show a clickable checkbox before the budget ran out; no click was sent"
         if solved:
             reset_widget_click_record(page)
             spent = round(time.monotonic() - started, 1)

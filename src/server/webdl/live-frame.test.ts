@@ -254,6 +254,13 @@ describe("the sidecar draws and reports", () => {
     expect(py).toContain("self._prepare_called = True");
     expect(py).toContain("await checkbox_in_place(frame)");
     expect(py).toContain(`search_shadow_root_elements(framework, frame, 'input[type="checkbox"]', timeout=0.5)`);
+    // A closed shadow root inside the challenge iframe is read through CDP, with no page hook.
+    expect(py).toContain("async def cdp_checkbox_in_frame(frame)");
+    expect(py).toContain('"DOM.getDocument", {"depth": -1, "pierce": True}');
+    expect(py).toContain('"Runtime.callFunctionOn"');
+    expect(py).toContain("async def widget_frames(page)");
+    expect(py).toContain('raw_frames = (await widget_frames(page))[:4]');
+    expect(py).toContain("async def frame_cdp_session(frame)");
   });
 
   it("asks playwright-captcha's ClickSolver for Turnstile and interstitial pages and respects the solver switches", () => {
@@ -304,6 +311,9 @@ describe("the sidecar draws and reports", () => {
     expect(loop).toContain("watcher.clicked and watcher.respawned()");
     expect(loop).not.toContain("TICK_BOX_RETRY_S");
     expect(loop).not.toContain("next_click_at");
+    // The checkbox is a checkbox even if the label is missing or an animation is still running.
+    expect(py).not.toContain("label or anims <= 0");
+    expect(py).toContain('if not detail:\n            detail = "the widget did not show a clickable checkbox before the budget ran out; no click was sent"');
   });
 
   it("uses a per-host profile, logs browser facts and checks the host clock", () => {
