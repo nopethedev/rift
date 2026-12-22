@@ -21,6 +21,8 @@ export interface CardItem {
   progress?: { position: number; duration: number } | null;
   /** e.g. "S1:E3 · Pilot" for continue-watching rows. */
   subtitle?: string | null;
+  /** The card is in the Continue Watching row and can be removed from it. */
+  resumable?: boolean;
 }
 
 export const tmdbImg = (path: string | null | undefined, size: "w185" | "w342" | "w500" | "w780" | "w1280" | "original" = "w342") =>

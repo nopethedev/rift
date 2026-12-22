@@ -11,7 +11,9 @@ import { useApp } from "./providers";
 /** Cinematic hero banner rotating through featured titles. */
 export function Hero({ items }: { items: CardItem[] }) {
   const [i, setI] = useState(0);
-  const [paused, setPaused] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false); // rotating would remove the selected button and lose the selection
+  const paused = hovered || focused;
   const { inList, toggleList } = useApp();
   useEffect(() => {
     if (paused || items.length < 2) return;
@@ -25,7 +27,7 @@ export function Hero({ items }: { items: CardItem[] }) {
   const bg = tmdbImg(it.backdropPath, "original");
 
   return (
-    <header className="relative h-[68vh] min-h-[32rem] w-full overflow-hidden sm:h-[80vh] sm:min-h-[40rem]" onMouseEnter={() => setPaused(true)} onMouseLeave={() => setPaused(false)}>
+    <header data-hero className="relative h-[68vh] min-h-[32rem] w-full overflow-hidden sm:h-[80vh] sm:min-h-[40rem]" onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)} onFocus={(e) => setFocused(e.target.matches(":focus-visible"))} onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocused(false); }}>
       <AnimatePresence mode="sync">
         <motion.div key={it.key} initial={{ opacity: 0, scale: 1.04 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.9 }} className="absolute inset-0">
           {bg && <img src={bg} alt="" className="size-full object-cover object-top" />}

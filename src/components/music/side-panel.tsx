@@ -114,7 +114,7 @@ export function NowPlayingPanel() {
   if (!current || !visible) return null;
   const next = queue ? upcoming(queue.items.map((i, position) => ({ id: i.id, position })), queue.state, 3).map((id) => queue.items.find((i) => i.id === id)!).filter(Boolean) : [];
   return (
-    <aside aria-label="Now playing" data-testid="side-panel" className="fixed bottom-0 right-0 top-14 z-30 hidden w-80 flex-col p-2 pb-[5rem] pl-0 lg:flex">
+    <aside data-fixed aria-label="Now playing" data-testid="side-panel" className="fixed bottom-0 right-0 top-14 z-30 hidden w-80 flex-col p-2 pb-[5rem] pl-0 lg:flex">
       <div className="no-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto rounded-xl bg-surface p-4">
         <div className="flex items-center justify-between">
           <h2 className="truncate text-sm font-bold">{current.album ?? "Now playing"}</h2>

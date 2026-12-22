@@ -80,7 +80,8 @@ export async function recentlyAdded(limit = 20): Promise<CardItem[]> {
   return all.sort((a, b) => +b.at - +a.at).slice(0, limit).map((x) => x.card);
 }
 
-/** Continue watching: unfinished items (and the next episode after a finished one), most recent first. */
+/** Continue watching: unfinished items (and the next episode after a finished one), most recent first. A title the
+ *  profile removed from the row stays out until it is played again. */
 export async function continueWatching(profileId: string, limit = 20): Promise<CardItem[]> {
   const rows = await db.watchProgress.findMany({
     where: { profileId },
@@ -96,16 +97,17 @@ export async function continueWatching(profileId: string, limit = 20): Promise<C
     if (f.episode) {
       if (seenShows.has(f.episode.titleId)) continue;
       seenShows.add(f.episode.titleId);
+      if (r.hidden) continue; // the latest thing watched decides for the whole show
       const show = await db.title.findUnique({ where: { id: f.episode.titleId } });
       if (!show) continue;
       if (!r.completed) {
-        out.push(localToCard(show, { playFileId: f.id, progress: { position: r.positionSec, duration: r.durationSec }, subtitle: `S${f.episode.season}:E${f.episode.number}${f.episode.name ? " · " + f.episode.name : ""}` }));
+        out.push(localToCard(show, { resumable: true, playFileId: f.id, progress: { position: r.positionSec, duration: r.durationSec }, subtitle: `S${f.episode.season}:E${f.episode.number}${f.episode.name ? " · " + f.episode.name : ""}` }));
       } else {
         const next = await nextEpisodeFile(f.episode.titleId, f.episode.season, f.episode.number);
-        if (next) out.push(localToCard(show, { playFileId: next.fileId, subtitle: next.label }));
+        if (next) out.push(localToCard(show, { resumable: true, playFileId: next.fileId, subtitle: next.label }));
       }
-    } else if (f.title && !r.completed) {
-      out.push(localToCard(f.title, { playFileId: f.id, progress: { position: r.positionSec, duration: r.durationSec } }));
+    } else if (f.title && !r.completed && !r.hidden) {
+      out.push(localToCard(f.title, { resumable: true, playFileId: f.id, progress: { position: r.positionSec, duration: r.durationSec } }));
     }
     if (out.length >= limit) break;
   }

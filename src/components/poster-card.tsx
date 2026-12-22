@@ -1,8 +1,8 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import clsx from "clsx";
-import { Check, ChevronDown, Library, Play, Plus, Zap } from "lucide-react";
+import { Check, ChevronDown, Library, Play, Plus, X, Zap } from "lucide-react";
 import { type CardItem, fmtDuration, tmdbImg } from "@/lib/types";
 import { cardHref, playHref } from "@/lib/links";
 import { useApp } from "./providers";
@@ -22,18 +22,14 @@ const WIDE = (16 / 9) * (3 / 2);
  * `inline` (carousels): the card itself widens and pushes its neighbours aside.
  * default (grids): the card grows over its neighbours from its own spot, towards the side with more room.
  */
-export function PosterCard({ item, className, inline = false }: { item: CardItem; className?: string; inline?: boolean }) {
-  const { openSheet, inList, toggleList, onDemand, playOnDemand } = useApp();
+export const PosterCard = memo(function PosterCard({ item, className, inline = false }: { item: CardItem; className?: string; inline?: boolean }) {
+  const { openSheet, inList, toggleList, onDemand, playOnDemand, dismiss } = useApp();
   const root = useRef<HTMLDivElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [side, setSide] = useState<"left" | "right">("left");
   const [broken, setBroken] = useState(false);
   const d = useDetails(item, expanded);
-  const env = useTrailerEnv();
-  const pageVisible = usePageVisible();
-  const inView = useInView(root, expanded);
-  const trailerReady = shouldMountTrailer(env, { visible: pageVisible, inView });
 
   const clear = () => { if (timer.current) clearTimeout(timer.current); timer.current = null; };
   useEffect(() => clear, []);
@@ -62,6 +58,13 @@ export function PosterCard({ item, className, inline = false }: { item: CardItem
     window.addEventListener("keydown", esc);
     return () => window.removeEventListener("keydown", esc);
   }, [expanded]);
+
+  const remove = () => {
+    // Hand the selection to a neighbour first, so a remote doesn't lose its place when this card disappears.
+    const near = (root.current?.nextElementSibling ?? root.current?.previousElementSibling)?.querySelector<HTMLElement>("[data-card]");
+    if (root.current?.querySelector(":focus-visible")) near?.focus({ preventScroll: true });
+    void dismiss(item);
+  };
 
   const poster = broken ? null : tmdbImg(item.posterPath, "w342");
   const backdrop = tmdbImg(item.backdropPath ?? d?.backdropPath, "w780") ?? tmdbImg(item.posterPath, "w500");
@@ -98,16 +101,7 @@ export function PosterCard({ item, className, inline = false }: { item: CardItem
             <div className="absolute inset-0 flex items-center justify-center bg-surface-2 p-3 text-center text-sm text-muted">{item.title}</div>
           )}
           {backdrop && <img src={backdrop} alt="" draggable={false} className={clsx("absolute inset-0 size-full object-cover transition-opacity duration-300", expanded ? "opacity-100" : "opacity-0")} />}
-          {expanded && d?.trailerKey && trailerReady && (
-            <iframe
-              title={`${item.title} trailer`}
-              tabIndex={-1}
-              className="pointer-events-none absolute inset-0 size-full scale-[1.02]"
-              allow="autoplay; encrypted-media"
-              referrerPolicy="strict-origin-when-cross-origin"
-              src={trailerEmbedUrl(d.trailerKey, { ambient: true })}
-            />
-          )}
+          {expanded && d?.trailerKey && <CardTrailer trailerKey={d.trailerKey} title={item.title} card={root} />}
           {!expanded && (item.progress || item.subtitle) && (
             <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 to-transparent p-2 pt-8">
               {item.subtitle && <p className="mb-1 truncate text-[11px] text-white/80">{item.subtitle}</p>}
@@ -138,6 +132,9 @@ export function PosterCard({ item, className, inline = false }: { item: CardItem
               <button type="button" onClick={() => toggleList(item)} aria-label={saved ? "Remove from My List" : "Add to My List"} className="flex size-9 items-center justify-center rounded-full border border-white/40 bg-black/30 transition hover:border-white hover:bg-white/15">
                 {saved ? <Check className="size-4" /> : <Plus className="size-4" />}
               </button>
+              {item.resumable && item.localId && (
+                <button type="button" onClick={remove} aria-label="Remove from Continue Watching" title="Remove from Continue Watching" className="flex size-9 items-center justify-center rounded-full border border-white/40 bg-black/30 transition hover:border-white hover:bg-white/15"><X className="size-4" /></button>
+              )}
               {!item.available && !play && onDemand && <span className="inline-flex items-center gap-1 rounded-full bg-black/40 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-violet-200"><Zap className="size-3" /> Stream</span>}
               <Link href={cardHref(item)} aria-label="More info" className="ml-auto flex size-9 items-center justify-center rounded-full border border-white/40 bg-black/30 transition hover:border-white hover:bg-white/15"><ChevronDown className="size-4" /></Link>
             </div>
@@ -176,6 +173,24 @@ export function PosterCard({ item, className, inline = false }: { item: CardItem
     >
       {body}
     </div>
+  );
+});
+
+/** Muted trailer of the expanded card. Its device/visibility watchers exist only here, not once per poster on the page. */
+function CardTrailer({ trailerKey, title, card }: { trailerKey: string; title: string; card: React.RefObject<HTMLDivElement | null> }) {
+  const env = useTrailerEnv();
+  const visible = usePageVisible();
+  const inView = useInView(card, true);
+  if (!shouldMountTrailer(env, { visible, inView })) return null;
+  return (
+    <iframe
+      title={`${title} trailer`}
+      tabIndex={-1}
+      className="pointer-events-none absolute inset-0 size-full scale-[1.02]"
+      allow="autoplay; encrypted-media"
+      referrerPolicy="strict-origin-when-cross-origin"
+      src={trailerEmbedUrl(trailerKey, { ambient: true })}
+    />
   );
 }
 

@@ -16,7 +16,7 @@ import { cardHref, playHref } from "@/lib/links";
  * Mouse and keyboard users get the in-place 16:9 expansion of the poster itself (see poster-card.tsx).
  */
 export function PreviewSheet({ item, onClose }: { item: CardItem; onClose: () => void }) {
-  const { inList, toggleList, onDemand, playOnDemand } = useApp();
+  const { inList, toggleList, onDemand, playOnDemand, dismiss } = useApp();
   const d = useDetails(item);
   const [trailerOn, setTrailerOn] = useState(false);
   const env = useTrailerEnv();
@@ -75,6 +75,9 @@ export function PreviewSheet({ item, onClose }: { item: CardItem; onClose: () =>
             <button onClick={() => toggleList(item)} aria-label={saved ? "Remove from My List" : "Add to My List"} className="flex size-9 items-center justify-center rounded-full border border-white/30 transition hover:border-white hover:bg-white/10">
               {saved ? <Check className="size-4" /> : <Plus className="size-4" />}
             </button>
+            {item.resumable && item.localId && (
+                <button type="button" onClick={() => dismiss(item)} aria-label="Remove from Continue Watching" title="Remove from Continue Watching" className="flex size-9 items-center justify-center rounded-full border border-white/30 transition hover:border-white hover:bg-white/10"><X className="size-4" /></button>
+              )}
             <Link href={cardHref(item)} aria-label="More info" className="ml-auto flex size-9 items-center justify-center rounded-full border border-white/30 transition hover:border-white hover:bg-white/10"><ChevronDown className="size-4" /></Link>
           </div>
           <p className="line-clamp-1 text-sm font-semibold">{item.title}</p>

@@ -19,11 +19,11 @@ export function ShelfRow({ title, subtitle, href, children }: { title: string; s
           {subtitle && <p className="truncate text-xs text-muted">{subtitle}</p>}
         </div>
         <div className="hidden shrink-0 items-center gap-1 sm:flex">
-          <button aria-label="Scroll left" onClick={() => by(-1)} className="rounded-full bg-black/30 p-1.5 text-white/70 opacity-0 transition hover:text-white group-hover/shelf:opacity-100 focus-visible:opacity-100"><ChevronLeft className="size-5" /></button>
-          <button aria-label="Scroll right" onClick={() => by(1)} className="rounded-full bg-black/30 p-1.5 text-white/70 opacity-0 transition hover:text-white group-hover/shelf:opacity-100 focus-visible:opacity-100"><ChevronRight className="size-5" /></button>
+          <button tabIndex={-1} aria-label="Scroll left" onClick={() => by(-1)} className="rounded-full bg-black/30 p-1.5 text-white/70 opacity-0 transition hover:text-white group-hover/shelf:opacity-100 focus-visible:opacity-100"><ChevronLeft className="size-5" /></button>
+          <button tabIndex={-1} aria-label="Scroll right" onClick={() => by(1)} className="rounded-full bg-black/30 p-1.5 text-white/70 opacity-0 transition hover:text-white group-hover/shelf:opacity-100 focus-visible:opacity-100"><ChevronRight className="size-5" /></button>
         </div>
       </div>
-      <div ref={ref} className="no-scrollbar -mx-2 flex gap-4 overflow-x-auto overscroll-x-contain px-2 pb-2">{children}</div>
+      <div ref={ref} data-row="" className="no-scrollbar -mx-2 flex gap-4 overflow-x-auto overscroll-x-contain px-2 pb-2">{children}</div>
     </section>
   );
 }

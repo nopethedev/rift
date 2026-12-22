@@ -30,4 +30,13 @@ describe("pickNext", () => {
     const below = [box(0, 200), box(110, 200), box(220, 200), box(330, 200)];
     expect(pickNext(from, below, "down")).toBe(3);
   });
+  it("does not skip a short carousel that ends before the current column", () => {
+    const from = box(1500, 600);
+    const lane = { left: 0, right: 1900 };
+    const short = [0, 1, 2].map((i) => ({ ...box(i * 110, 300), lane }));
+    const long = Array.from({ length: 15 }, (_, i) => ({ ...box(i * 110, 0), lane }));
+    expect(pickNext(from, [...long, ...short], "up")).toBe(long.length + 2);
+    // without the lane the aligned card two rows up would win
+    expect(pickNext(from, [...long, ...short].map((b) => ({ ...b, lane: undefined })), "up")).toBeLessThan(long.length);
+  });
 });

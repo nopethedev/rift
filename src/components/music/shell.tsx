@@ -59,7 +59,7 @@ export function MusicShell({ profile, isAdmin, children }: { profile: { name: st
 
   return (
     <div className="min-h-dvh">
-      <header className="fixed inset-x-0 top-0 z-40 flex h-14 items-center gap-3 bg-bg/90 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] backdrop-blur sm:pl-4 sm:pr-4">
+      <header data-fixed className="fixed inset-x-0 top-0 z-40 flex h-14 items-center gap-3 bg-bg/90 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] backdrop-blur sm:pl-4 sm:pr-4">
         <Link href="/apps" aria-label="Switch app" title="Switch app" className="hidden rounded-full p-2 text-white/70 hover:bg-white/10 hover:text-white md:block"><LayoutGrid className="size-5" /></Link>
         <Link href="/music" aria-label="Rift Music home" className="shrink-0"><Logo size={26} /></Link>
         <span className="hidden rounded-full bg-accent/20 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-violet-300 sm:block">Music</span>
@@ -67,7 +67,7 @@ export function MusicShell({ profile, isAdmin, children }: { profile: { name: st
           <Link href="/music" aria-label="Home" className={clsx("rounded-full p-2.5 hover:bg-white/15", path === "/music" ? "bg-white/15" : "bg-white/10")}><Home className="size-5" /></Link>
           <div className="relative flex-1">
             <Search className="pointer-events-none absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-muted" />
-            <input data-focusable aria-label="Search music" value={q} onChange={(e) => onSearch(e.target.value)} onKeyDown={(e) => e.key === "Enter" && onSearch(q, true)} onFocus={() => !path.startsWith("/music/search") && router.push("/music/search")} placeholder="What do you want to play?" className="h-10 w-full rounded-full bg-white/10 pl-10 pr-9 text-sm outline-none ring-white/60 placeholder:text-white/45 focus:ring-2" />
+            <input data-focusable data-search aria-label="Search music" value={q} onChange={(e) => onSearch(e.target.value)} onKeyDown={(e) => e.key === "Enter" && onSearch(q, true)} onFocus={() => !path.startsWith("/music/search") && router.push("/music/search")} placeholder="What do you want to play?" className="h-10 w-full rounded-full bg-white/10 pl-10 pr-9 text-sm outline-none ring-white/60 placeholder:text-white/45 focus:ring-2" />
             {q && <button aria-label="Clear search" onClick={() => onSearch("")} className="absolute right-3 top-1/2 -translate-y-1/2 text-white/60 hover:text-white"><X className="size-4" /></button>}
           </div>
         </div>
@@ -91,7 +91,7 @@ export function MusicShell({ profile, isAdmin, children }: { profile: { name: st
         </div>
       </header>
 
-      <aside aria-label="Library" className={clsx("fixed bottom-0 left-0 top-14 z-30 hidden w-64 flex-col gap-2 p-2 pr-0 md:flex", current && "pb-[4.75rem]")}>
+      <aside data-fixed aria-label="Library" className={clsx("fixed bottom-0 left-0 top-14 z-30 hidden w-64 flex-col gap-2 p-2 pr-0 md:flex", current && "pb-[4.75rem]")}>
         <nav aria-label="Music" className="rounded-xl bg-surface p-2">
           {NAV.slice(0, 2).map((l) => <SideLink key={l.href} {...l} on={isOn(path, l)} />)}
         </nav>

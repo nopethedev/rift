@@ -59,7 +59,7 @@ export function Navbar({ profile, isAdmin }: { profile: { name: string; avatar: 
       </ul>
       <div className={clsx("flex min-w-0 items-center gap-3", searching ? "flex-1 justify-end" : "ml-auto")}>
         <div className={clsx("flex items-center overflow-hidden rounded-lg border transition-all", searching ? "min-w-0 flex-1 border-white/40 bg-black/60 sm:w-64 sm:flex-none" : "w-9 border-transparent")}>
-          <button aria-label="Search" onClick={() => setSearching(true)} className="flex size-9 shrink-0 items-center justify-center"><Search className="size-5" /></button>
+          <button data-search aria-label="Search" onClick={() => { setSearching(true); input.current?.focus(); }} className="flex size-9 shrink-0 items-center justify-center"><Search className="size-5" /></button>
           {searching && (
             <>
               <input ref={input} value={q} onChange={(e) => onSearch(e.target.value)} onBlur={() => !q && setSearching(false)} placeholder="Titles, people, genres" className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-white/40" />

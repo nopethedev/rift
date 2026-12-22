@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import type { PlayerInfo } from "@/lib/types";
 import { decide, pickAudioEncoder, type PlayMode } from "@/lib/compat";
+import { pickAudio, pickSubtitle, readPrefs, readSpeed, savePrefs, saveSpeed } from "@/lib/player-prefs";
 import { SubtitleFinder } from "../subtitle-finder";
 import { type Engine, MediabunnyEngine, startDirect, startHls } from "./engines";
 
@@ -19,6 +20,14 @@ const fmt = (s: number) => {
 };
 const langName = (l?: string) => { try { return l ? new Intl.DisplayNames(["en"], { type: "language" }).of(l) ?? l : undefined; } catch { return l; } };
 const codecLabel = (c: string) => ({ eac3: "Dolby Digital+", ac3: "Dolby Digital", aac: "AAC", opus: "Opus", dts: "DTS", truehd: "TrueHD", flac: "FLAC", mp3: "MP3" }[c] ?? c.toUpperCase());
+
+/** Transcodes this tab just left. The next one waits for them, because the worker only runs a few at a time. */
+const leaving = new Set<Promise<unknown>>();
+function leaveHls(fileId: string, session: string, viewer: string) {
+  const p = fetch(`/api/media/${fileId}/hls?${new URLSearchParams({ session, viewer })}`, { method: "DELETE", keepalive: true }).catch(() => {});
+  leaving.add(p);
+  void p.finally(() => leaving.delete(p));
+}
 
 type Menu = null | "subs" | "audio" | "quality" | "speed";
 
@@ -37,6 +46,7 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
   const streamId = useRef(crypto.randomUUID().replace(/-/g, "").slice(0, 24));
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSave = useRef(0);
+  const transcode = useRef<string | null>(null); // worker session in use
 
   const [info, setInfo] = useState<PlayerInfo | null>(null);
   const [error, setError] = useState("");
@@ -48,7 +58,7 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
   const [heights, setHeights] = useState<number[]>([]);
   const [quality, setQuality] = useState<number | "auto">("auto");
   const [subIndex, setSubIndex] = useState(-1);
-  const [speed, setSpeed] = useState(1);
+  const [speed, setSpeedState] = useState(() => (typeof window === "undefined" ? 1 : readSpeed(SPEEDS)));
 
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
@@ -64,7 +74,10 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
   const [nextIn, setNextIn] = useState<number | null>(null);
   const [finder, setFinder] = useState(false);
   const [touch, setTouch] = useState(false);
-  const [flash, setFlash] = useState<{ side: "left" | "right"; n: number } | null>(null);
+  const [flash, setFlash] = useState<{ side: "left" | "right"; n: number; secs: number } | null>(null);
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Seeking in progress: `to` is set while several presses are being added up. */
+  const seek = useRef<{ to: number | null; at: number; timer: ReturnType<typeof setTimeout> | null }>({ to: null, at: 0, timer: null });
   const tapRef = useRef<{ at: number; x: number; timer: ReturnType<typeof setTimeout> | null }>({ at: 0, x: 0, timer: null });
   const [subRev, setSubRev] = useState<Record<string, number>>({});
   const aiSeen = useRef<Record<string, string>>({});
@@ -84,10 +97,10 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
       .then((i) => {
         if (!live) return;
         setInfo(i);
-        const def = i.audio.findIndex((a) => a.default);
-        setAudioOrdinal(def >= 0 ? def : 0);
-        const d = i.subtitles.findIndex((s) => s.isDefault);
-        setSubIndex(d);
+        // Start with the languages picked last time (on this device), else the file's defaults.
+        const prefs = readPrefs();
+        setAudioOrdinal(pickAudio(i.audio, prefs.audio));
+        setSubIndex(pickSubtitle(i.subtitles, prefs.subtitle));
       })
       .catch((e) => live && setError(e.message));
     return () => { live = false; };
@@ -210,13 +223,19 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
         } else if (web) {
           engine = await startHls(video, urls.file, resumeAt, (m) => !cancelled && setError(m), "Web host");
         } else {
+          await Promise.race([Promise.all(leaving), new Promise((r) => setTimeout(r, 3000))]);
+          if (cancelled) return;
           const res = await fetch(`/api/media/${fileId}/hls`, {
             method: "POST", headers: { "content-type": "application/json" },
-            body: JSON.stringify({ audioIndex: info.audio[audioOrdinal]?.index, startPosition: resumeAt || undefined }),
+            body: JSON.stringify({ audioIndex: info.audio[audioOrdinal]?.index, startPosition: resumeAt || undefined, viewer: streamId.current }),
           });
           const body = await res.json();
           if (!res.ok) throw new Error(body.error ?? "Could not start transcoding");
-          engine = await startHls(video, body.masterUrl, resumeAt, (m) => !cancelled && setError(m));
+          const hls = await startHls(video, body.masterUrl, resumeAt, (m) => !cancelled && setError(m));
+          const stop = hls.destroy.bind(hls);
+          hls.destroy = () => { transcode.current = null; void stop(); leaveHls(fileId, body.sessionId, streamId.current); };
+          transcode.current = body.sessionId;
+          engine = hls;
         }
       } catch (e) {
         if (!cancelled) {
@@ -261,7 +280,7 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
       play: () => setPlaying(true),
       pause: () => setPlaying(false),
       timeupdate: () => {
-        setTime(v.currentTime);
+        if (seek.current.to === null) setTime(v.currentTime); // else the bar already shows where the seek will land
         const b = v.buffered;
         for (let i = 0; i < b.length; i++) if (v.currentTime >= b.start(i) - 0.1 && v.currentTime <= b.end(i) + 0.1) setBuffered(b.end(i));
       },
@@ -269,12 +288,23 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
       playing: () => setBusy(false),
       canplay: () => setBusy(false),
       loadedmetadata: () => setElDuration(Number.isFinite(v.duration) ? v.duration : 0),
-      volumechange: () => { setVolume(v.volume); setMuted(v.muted); },
+      volumechange: () => { setVolume(v.volume); setMuted(v.muted); savePrefs({ volume: v.volume, muted: v.muted }); },
       ended: () => { if (info?.next) setNextIn(0); },
     };
     Object.entries(on).forEach(([k, f]) => v.addEventListener(k, f));
     return () => Object.entries(on).forEach(([k, f]) => v.removeEventListener(k, f));
   }, [info]);
+
+  /* ---- remembered volume ---- */
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const p = readPrefs();
+    if (typeof p.volume === "number" && p.volume >= 0 && p.volume <= 1) v.volume = p.volume;
+    if (p.muted) v.muted = true;
+    setVolume(v.volume); setMuted(v.muted);
+  }, []);
+  useEffect(() => () => { if (seek.current.timer) clearTimeout(seek.current.timer); if (flashTimer.current) clearTimeout(flashTimer.current); }, []);
 
   /* ---- subtitles ---- */
   useEffect(() => {
@@ -311,8 +341,10 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
     if (torrent || web) return;
     const sid = streamId.current;
     const bye = () => { save(true); fetch(`/api/progress?streamId=${sid}`, { method: "DELETE", keepalive: true }).catch(() => {}); };
-    window.addEventListener("pagehide", bye);
-    return () => { window.removeEventListener("pagehide", bye); bye(); };
+    // Closing the tab: also free the transcode. (Leaving inside the app does that when the engine is destroyed.)
+    const hide = (e: PageTransitionEvent) => { bye(); if (!e.persisted && transcode.current) leaveHls(fileId, transcode.current, sid); };
+    window.addEventListener("pagehide", hide);
+    return () => { window.removeEventListener("pagehide", hide); bye(); };
   }, [save]);
 
   /* ---- next episode countdown ---- */
@@ -332,7 +364,46 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
     hideTimer.current = setTimeout(() => { if (!videoRef.current?.paused) { setControls(false); setMenu(null); } }, document.documentElement.classList.contains("tv") ? 7000 : 3200);
   }, []);
   const toggle = () => { const v = videoRef.current; if (!v) return; v.paused ? v.play().catch(() => {}) : v.pause(); };
-  const seekBy = (d: number) => { const v = videoRef.current; if (v) v.currentTime = Math.min(Math.max(0, v.currentTime + d), duration || v.duration || 1e9); poke(); };
+  const setSpeed = (s: number) => { setSpeedState(s); saveSpeed(s); if (videoRef.current) videoRef.current.playbackRate = s; };
+  /** Subtitle choice made by the user: also the choice for the next episode. */
+  const chooseSub = (i: number) => {
+    setSubIndex(i);
+    const s = info?.subtitles[i];
+    savePrefs({ subtitle: s ? { language: s.language ?? undefined, label: s.label } : { off: true } });
+  };
+  const showFlash = (side: "left" | "right", secs: number, add: boolean) => {
+    setFlash((f) => ({ side, n: (f?.n ?? 0) + 1, secs: add && f?.side === side ? f.secs + secs : secs }));
+    if (flashTimer.current) clearTimeout(flashTimer.current);
+    flashTimer.current = setTimeout(() => setFlash(null), 700);
+  };
+  /**
+   * Skip back / forward. The first press seeks at once. Holding the key or pressing again quickly adds the steps up and
+   * seeks once at the end: every real seek refills the buffer (or restarts a transcode), so one per press would stall.
+   */
+  const seekBy = (d: number) => {
+    const v = videoRef.current;
+    poke();
+    if (!v) return;
+    const st = seek.current;
+    const now = performance.now();
+    const more = now - st.at < 450;
+    st.at = now;
+    const to = Math.min(Math.max(0, (st.to ?? v.currentTime) + d), duration || v.duration || 1e9);
+    showFlash(d < 0 ? "left" : "right", Math.abs(d), more);
+    setTime(to);
+    if (!more) { v.currentTime = to; return; }
+    st.to = to;
+    if (st.timer) clearTimeout(st.timer);
+    st.timer = setTimeout(() => { const t = st.to; st.to = null; st.timer = null; if (t !== null && videoRef.current) videoRef.current.currentTime = t; }, 300);
+  };
+  /** Jump to an exact time (seek bar, number keys); drops a skip that is still adding up. */
+  const seekTo = (t: number) => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (seek.current.timer) clearTimeout(seek.current.timer);
+    seek.current = { to: null, at: 0, timer: null };
+    v.currentTime = t; setTime(t);
+  };
   /** Mouse: click = play/pause. Touch: one tap toggles the controls; a double tap on the left/right third seeks 10 s, in the middle it plays/pauses. */
   const onVideoTap = (e: React.MouseEvent) => {
     if (!touch) { toggle(); return; }
@@ -343,10 +414,9 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
     if (now - t.at < 300 && Math.abs(x - t.x) < 0.2) {
       if (t.timer) clearTimeout(t.timer);
       t.at = 0;
-      if (x < 0.35) { seekBy(-10); setFlash((f) => ({ side: "left", n: (f?.n ?? 0) + 1 })); }
-      else if (x > 0.65) { seekBy(10); setFlash((f) => ({ side: "right", n: (f?.n ?? 0) + 1 })); }
+      if (x < 0.35) seekBy(-10);
+      else if (x > 0.65) seekBy(10);
       else toggle();
-      setTimeout(() => setFlash(null), 600);
       return;
     }
     t.at = now; t.x = x;
@@ -368,6 +438,17 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
     return () => document.removeEventListener("fullscreenchange", f);
   }, []);
 
+  const [note, setNote] = useState("");
+  useEffect(() => { if (!note) return; const t = setTimeout(() => setNote(""), 900); return () => clearTimeout(t); }, [note]);
+  const subRef = useRef(-1);
+  useEffect(() => { subRef.current = subIndex; }, [subIndex]);
+  const lastSub = useRef(0);
+  const toggleSubs = () => {
+    if (!info?.subtitles.length) { setNote("No subtitles"); return; }
+    if (subRef.current >= 0) { lastSub.current = subRef.current; chooseSub(-1); setNote("Subtitles off"); return; }
+    const i = info.subtitles[lastSub.current] ? lastSub.current : 0; // back to the track that was on
+    chooseSub(i); setNote(info.subtitles[i].label);
+  };
   useEffect(() => {
     // Capture phase: runs before the global spatial navigation, which only gets the arrows we leave alone.
     const k = (e: KeyboardEvent) => {
@@ -379,7 +460,12 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
       if (!v) return;
       const inUi = !!t?.closest("[data-player-ui]"); // a control (button / seek bar) has focus: remote / keyboard "menu mode"
       const onSeek = t?.getAttribute("aria-label") === "Seek";
+      // Holding a skip key: ten steps a second are plenty.
+      if (e.repeat && ["ArrowLeft", "ArrowRight", "j", "l"].includes(e.key) && (!inUi || onSeek) && performance.now() - seek.current.at < 100) { e.preventDefault(); return; }
+      if (/^[0-9]$/.test(e.key) && duration) { seekTo((duration * Number(e.key)) / 10); poke(); return; }
       switch (e.key) {
+        case "<": case ">": { const at = SPEEDS.indexOf(v.playbackRate); const s = SPEEDS[(at < 0 ? SPEEDS.indexOf(1) : at) + (e.key === ">" ? 1 : -1)]; if (s) { setSpeed(s); setNote(s === 1 ? "Normal speed" : `${s}×`); } break; }
+        case "n": if (info?.next) setNextIn(0); break;
         case " ": case "k": if (inUi && t?.tagName === "BUTTON") return; e.preventDefault(); toggle(); break;
         case "Enter": if (inUi) { poke(); return; } e.preventDefault(); toggle(); break; // remote OK = play/pause
         case "j": seekBy(-10); break;
@@ -402,7 +488,7 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
           return;
         case "m": v.muted = !v.muted; break;
         case "f": toggleFull(); break;
-        case "c": setSubIndex((s) => (s >= 0 ? -1 : info?.subtitles.length ? 0 : -1)); break;
+        case "c": toggleSubs(); break;
         case "BrowserBack": case "GoBack": case "XF86Back": e.preventDefault(); back(); return;
         default: if (e.keyCode === 10009 || e.keyCode === 461) { e.preventDefault(); back(); } return;
       }
@@ -447,9 +533,10 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
 
       {flash && (
         <div key={flash.n} className={clsx("pointer-events-none absolute inset-y-0 flex w-1/3 items-center justify-center", flash.side === "left" ? "left-0" : "right-0")} aria-hidden>
-          <span className="flex flex-col items-center gap-1 rounded-full bg-black/50 px-5 py-4 text-sm font-semibold backdrop-blur">{flash.side === "left" ? <RotateCcw className="size-7" /> : <RotateCw className="size-7" />}10 s</span>
+          <span className="flex flex-col items-center gap-1 rounded-full bg-black/50 px-5 py-4 text-sm font-semibold backdrop-blur">{flash.side === "left" ? <RotateCcw className="size-7" /> : <RotateCw className="size-7" />}{flash.secs} s</span>
         </div>
       )}
+      {note && <div role="status" className="pointer-events-none absolute left-1/2 top-24 z-10 -translate-x-1/2 rounded-full bg-black/70 px-4 py-2 text-sm font-semibold backdrop-blur">{note}</div>}
 
       {busy && !error && <div className="pointer-events-none absolute inset-0 flex items-center justify-center"><Loader2 className="size-14 animate-spin text-white/90 drop-shadow" /></div>}
 
@@ -508,7 +595,7 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
                 <div className={clsx("absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow transition group-hover:scale-100 group-focus-within:scale-125", touch ? "scale-110" : "scale-0")} style={{ left: `${pct}%` }} />
                 <input
                   type="range" min={0} max={duration || 1} step={0.1} value={time} aria-label="Seek"
-                  onChange={(e) => { const v = videoRef.current; if (v) { v.currentTime = Number(e.target.value); setTime(Number(e.target.value)); } }}
+                  onChange={(e) => seekTo(Number(e.target.value))}
                   className="absolute inset-0 size-full cursor-pointer opacity-0"
                 />
                 {hoverT && <span className="pointer-events-none absolute -top-7 -translate-x-1/2 rounded bg-black/85 px-2 py-0.5 text-xs" style={{ left: hoverT.x }}>{fmt(hoverT.t)}</span>}
@@ -529,9 +616,9 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
                 <div className="ml-auto flex items-center sm:gap-2">
                   {info.next && <IconBtn label="Next episode" onClick={() => setNextIn(0)}><SkipForward className="size-6" /></IconBtn>}
                   <MenuBtn icon={<Subtitles className="size-6" />} label="Subtitles" open={menu === "subs"} onToggle={() => setMenu(menu === "subs" ? null : "subs")} active={subIndex >= 0}>
-                    <MenuItem checked={subIndex < 0} onClick={() => { setSubIndex(-1); setMenu(null); }}>Off</MenuItem>
+                    <MenuItem checked={subIndex < 0} onClick={() => { chooseSub(-1); setMenu(null); }}>Off</MenuItem>
                     {info.subtitles.map((s, i) => (
-                      <MenuItem key={s.id} checked={subIndex === i} onClick={() => { setSubIndex(i); setMenu(null); }}>
+                      <MenuItem key={s.id} checked={subIndex === i} onClick={() => { chooseSub(i); setMenu(null); }}>
                         {s.label}
                         {s.auto && s.status === "generating" && <span className="ml-2 text-xs text-violet-300">generating {Math.round((s.progress ?? 0) * 100)}%</span>}
                         {s.auto && s.status === "failed" && <span className="ml-2 text-xs text-amber-300" title={s.note}>failed</span>}
@@ -553,7 +640,7 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
                   </MenuBtn>
                   <MenuBtn icon={<AudioLines className="size-6" />} label="Audio" open={menu === "audio"} onToggle={() => setMenu(menu === "audio" ? null : "audio")}>
                     {info.audio.map((a, i) => (
-                      <MenuItem key={a.index} checked={audioOrdinal === i} onClick={() => { startAtRef.current = videoRef.current?.currentTime ?? null; setAudioOrdinal(i); setMenu(null); }}>
+                      <MenuItem key={a.index} checked={audioOrdinal === i} onClick={() => { startAtRef.current = videoRef.current?.currentTime ?? null; setAudioOrdinal(i); if (a.language) savePrefs({ audio: a.language }); setMenu(null); }}>
                         {langName(a.language) ?? a.title ?? `Track ${i + 1}`} <span className="text-white/50">· {codecLabel(a.codec)}{a.channels ? ` ${a.channels === 6 ? "5.1" : a.channels === 8 ? "7.1" : a.channels === 2 ? "2.0" : a.channels + "ch"}` : ""}</span>
                       </MenuItem>
                     ))}
@@ -566,7 +653,7 @@ export function Player({ fileId, torrent = false, web = false }: { fileId: strin
                     ))}
                   </MenuBtn>}
                   <MenuBtn icon={<Gauge className="size-6" />} label="Playback speed" open={menu === "speed"} onToggle={() => setMenu(menu === "speed" ? null : "speed")}>
-                    {SPEEDS.map((s) => <MenuItem key={s} checked={speed === s} onClick={() => { setSpeed(s); if (videoRef.current) videoRef.current.playbackRate = s; setMenu(null); }}>{s === 1 ? "Normal" : `${s}×`}</MenuItem>)}
+                    {SPEEDS.map((s) => <MenuItem key={s} checked={speed === s} onClick={() => { setSpeed(s); setMenu(null); }}>{s === 1 ? "Normal" : `${s}×`}</MenuItem>)}
                   </MenuBtn>
                   <IconBtn label="Fullscreen" onClick={toggleFull}>{full ? <Minimize className="size-6" /> : <Maximize className="size-6" />}</IconBtn>
                 </div>

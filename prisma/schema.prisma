@@ -76,6 +76,7 @@ model WatchProgress {
   positionSec Float     @default(0)
   durationSec Float     @default(0)
   completed   Boolean   @default(false)
+  hidden      Boolean   @default(false) // removed from Continue Watching; playing it again brings it back
   updatedAt   DateTime  @default(now()) @updatedAt
   profile     Profile   @relation(fields: [profileId], references: [id], onDelete: Cascade)
   mediaFile   MediaFile @relation(fields: [mediaFileId], references: [id], onDelete: Cascade)

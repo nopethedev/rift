@@ -1,18 +1,36 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { usePathname } from "next/navigation";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { CardItem } from "@/lib/types";
 import { PosterCard } from "./poster-card";
+import { useApp } from "./providers";
+
+// Where each row was scrolled to, so that going back finds the page the way you left it.
+const offsets = new Map<string, number>();
+let wentBackAt = -Infinity;
+if (typeof window !== "undefined") window.addEventListener("popstate", () => { wentBackAt = performance.now(); }, true);
+const useIsoLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 
 /** Horizontal carousel with scroll-snap and edge-aware arrows. */
-export function Row({ title, items, href }: { title: string; items: CardItem[]; href?: string }) {
+export function Row({ title, items: all, href }: { title: string; items: CardItem[]; href?: string }) {
+  const { dismissed } = useApp();
+  const items = all.some(dismissed) ? all.filter((i) => !dismissed(i)) : all;
   const scroller = useRef<HTMLDivElement>(null);
   const [edge, setEdge] = useState({ left: false, right: true });
+  const key = `${usePathname()}|${title}`;
   const update = useCallback(() => {
     const el = scroller.current;
     if (!el) return;
-    setEdge({ left: el.scrollLeft > 8, right: el.scrollLeft + el.clientWidth < el.scrollWidth - 8 });
-  }, []);
+    const left = el.scrollLeft > 8, right = el.scrollLeft + el.clientWidth < el.scrollWidth - 8;
+    // Runs on every scroll frame: keep the old object unless an arrow really has to appear or go, or every card re-renders.
+    setEdge((s) => (s.left === left && s.right === right ? s : { left, right }));
+    offsets.set(key, el.scrollLeft);
+  }, [key]);
+  useIsoLayoutEffect(() => {
+    const at = offsets.get(key);
+    if (at && performance.now() - wentBackAt < 5000) scroller.current?.scrollTo({ left: at, behavior: "instant" });
+  }, [key]);
   useEffect(() => {
     update();
     window.addEventListener("resize", update);
@@ -31,7 +49,7 @@ export function Row({ title, items, href }: { title: string; items: CardItem[]; 
             <ChevronLeft className="size-8" />
           </button>
         )}
-        <div ref={scroller} onScroll={update} className="no-scrollbar flex gap-2.5 overflow-x-auto overscroll-x-contain scroll-smooth px-4 py-3 sm:px-12">
+        <div ref={scroller} data-row={title} onScroll={update} className="no-scrollbar flex gap-2.5 overflow-x-auto overscroll-x-contain scroll-smooth px-4 py-3 sm:px-12">
           {items.map((it) => (
             <PosterCard key={it.key} item={it} inline />
           ))}

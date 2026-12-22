@@ -120,8 +120,10 @@ The home page shows **Top picks for <profile>** (a blend of the top genres, libr
 
 Arrow keys move a focus highlight through the whole UI (a TV remote sends arrow keys + Enter/OK), so a PC browser behaves like a TV app.
 
-- **Browse**: ←→↑↓ move between cards, rows, buttons and the nav bar; Enter opens; the focused card grows and, after a moment, expands in place to 16:9 with its trailer (↓ enters its Play / My List / info buttons, ↑ leaves).
-- **Player**: with no control focused, ←/→ seek ±10 s and Enter plays/pauses; ↑/↓ reveal the controls and move into them (↓ from the seek bar goes to Play). Back keys (Backspace in TV mode, Tizen/webOS back) leave the player.
+- **Browse**: ←→↑↓ move between cards, rows, buttons and the nav bar; Enter opens; the focused card grows and, after a moment, expands in place to 16:9 with its trailer (↓ enters its Play / My List / info buttons, ↑ leaves). Hold ←/→ to run along a row; ↑ from the first row returns to the big banner, once more to the nav bar. Going back selects the card you came from. `/` opens the search.
+- **Player**: with no control focused, ←/→ seek ±10 s and Enter plays/pauses; ↑/↓ reveal the controls and move into them (↓ from the seek bar goes to Play). Back keys (Backspace in TV mode, Tizen/webOS back) leave the player. Holding ←/→ (or pressing it quickly) adds the steps up and seeks once.
+- **Player shortcuts**: Space/K play, J/L ±10 s, 0–9 jump to 0–90 %, `<` `>` speed, N next episode, C subtitles, M mute, F full screen.
+- **Remembered per device**: volume, subtitle choice and audio language; the speed until the tab is closed.
 - **Search / forms**: arrows keep working inside text fields (↑↓ leave the field).
 - **10-foot mode** (bigger type, no cursor) turns on automatically in TV browsers (Tizen, webOS, Android TV, …). Toggle with `?tv=1` / `?tv=0` or *Account menu → TV mode*.
 

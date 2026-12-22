@@ -14,6 +14,9 @@ interface Ctx {
   onDemand: boolean;
   /** Start an on-demand stream for a title that is not in the library. */
   playOnDemand: (item: Pick<CardItem, "type" | "tmdbId">, season?: number, episode?: number) => void;
+  /** Take a title out of the Continue Watching row. */
+  dismiss: (item: CardItem) => Promise<void>;
+  dismissed: (item: CardItem) => boolean;
 }
 
 const AppCtx = createContext<Ctx | null>(null);
@@ -27,6 +30,7 @@ export const useApp = () => {
 export function AppProviders({ children, onDemand = false }: { children: React.ReactNode; onDemand?: boolean }) {
   const router = useRouter();
   const [list, setList] = useState<Set<string>>(new Set());
+  const [gone, setGone] = useState<Set<string>>(new Set());
   const [sheet, setSheet] = useState<CardItem | null>(null);
 
   useEffect(() => {
@@ -70,7 +74,22 @@ export function AppProviders({ children, onDemand = false }: { children: React.R
     router.push(`/stream/start?${q}`);
   }, [router]);
 
-  const value = useMemo(() => ({ inList, toggleList, openSheet, onDemand, playOnDemand }), [inList, toggleList, openSheet, onDemand, playOnDemand]);
+  // Keyed by the file it would resume: playing the title again (another episode, say) shows it again.
+  const goneKey = (i: CardItem) => `${i.localId}|${i.playFileId}|${i.progress?.position ?? ""}`;
+  const dismissed = useCallback((i: CardItem) => !!i.resumable && gone.has(goneKey(i)), [gone]);
+  const dismiss = useCallback(async (i: CardItem) => {
+    if (!i.localId) return;
+    const key = goneKey(i);
+    setGone((s) => new Set(s).add(key));
+    setSheet(null);
+    try {
+      await api("/api/progress", { method: "PATCH", body: { titleId: i.localId } });
+    } catch {
+      setGone((s) => { const n = new Set(s); n.delete(key); return n; });
+    }
+  }, []);
+
+  const value = useMemo(() => ({ inList, toggleList, openSheet, onDemand, playOnDemand, dismiss, dismissed }), [inList, toggleList, openSheet, onDemand, playOnDemand, dismiss, dismissed]);
 
   return (
     <AppCtx.Provider value={value}>
