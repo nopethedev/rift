@@ -104,7 +104,7 @@ await page.getByText("English (AI)").first().click();
 await page.evaluate(() => { const v = document.querySelector("video"); v.muted = true; v.play().catch(() => {}); });
 await until(async () => page.evaluate(() => document.querySelector("video").readyState >= 2), 30000, 300);
 await page.evaluate(() => { document.querySelector("video").currentTime = 9; });
-const shown = await until(async () => page.evaluate(() => { const t = [...document.querySelector("video").textTracks].find((x) => x.mode === "showing"); const c = t?.activeCues?.[0]; return c ? c.text : null; }), 20000, 300);
+const shown = await until(async () => page.evaluate(() => { const t = [...document.querySelector("video").textTracks].find((x) => x.mode !== "disabled"); const c = t?.activeCues?.[0]; return c ? c.text : null; }), 20000, 300);
 check("the player shows the generated cue at the right moment", !!shown && /fellow|americans|ask not/i.test(shown), String(shown));
 await page.screenshot({ path: E + "/shot-subtitles.png" });
 check("no uncaught JS errors in the player", errs.filter((e) => !/hydrat|caret/i.test(e)).length === 0, errs.slice(0, 2).join(" | "));

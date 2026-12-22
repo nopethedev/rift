@@ -7,6 +7,8 @@ export interface PlayerPrefs {
   /** "off", or the language / label of the track that was picked last. */
   subtitle?: { off: true } | { off?: false; language?: string; label?: string };
   audio?: string;
+  /** See subtitle-style.ts (checked there when it is read). */
+  subtitleStyle?: unknown;
 }
 
 const KEY = "rift.player";

@@ -123,7 +123,9 @@ Arrow keys move a focus highlight through the whole UI (a TV remote sends arrow 
 - **Browse**: ←→↑↓ move between cards, rows, buttons and the nav bar; Enter opens; the focused card grows and, after a moment, expands in place to 16:9 with its trailer (↓ enters its Play / My List / info buttons, ↑ leaves). Hold ←/→ to run along a row; ↑ from the first row returns to the big banner, once more to the nav bar. Going back selects the card you came from. `/` opens the search.
 - **Player**: with no control focused, ←/→ seek ±10 s and Enter plays/pauses; ↑/↓ reveal the controls and move into them (↓ from the seek bar goes to Play). Back keys (Backspace in TV mode, Tizen/webOS back) leave the player. Holding ←/→ (or pressing it quickly) adds the steps up and seeks once.
 - **Player shortcuts**: Space/K play, J/L ±10 s, 0–9 jump to 0–90 %, `<` `>` speed, N next episode, C subtitles, M mute, F full screen.
-- **Remembered per device**: volume, subtitle choice and audio language; the speed until the tab is closed.
+- **Seek bar**: it moves at once and stays where you put it while the video loads. Dragging only moves the bar and shows the time; the video jumps once, when you let go.
+- **Subtitle look and timing** (*Subtitles → Size, position & timing…*): size, height, colour, background, and a delay in ¼ s steps for subtitles that are out of sync (kept per subtitle). Rift draws the text itself, measured from the edge of the *picture*, not the black bars, and moves it above the controls while they show. The iPhone's own full screen uses its built-in subtitles (the delay still counts, the look doesn't).
+- **Remembered per device**: volume, subtitle choice and look, and audio language; the speed until the tab is closed.
 - **Search / forms**: arrows keep working inside text fields (↑↓ leave the field).
 - **10-foot mode** (bigger type, no cursor) turns on automatically in TV browsers (Tizen, webOS, Android TV, …). Toggle with `?tv=1` / `?tv=0` or *Account menu → TV mode*.
 
