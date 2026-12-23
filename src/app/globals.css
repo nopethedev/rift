@@ -26,6 +26,20 @@ body { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-ins
 body { background: var(--color-bg); color: #f3f3fa; font-family: var(--font-sans); -webkit-font-smoothing: antialiased; }
 ::selection { background: color-mix(in srgb, var(--color-accent) 50%, transparent); }
 
+/* Watch has its own look: neutral near-black, so the artwork carries the colour. Music keeps the violet-tinted dark. */
+html:has([data-app="watch"]) {
+  --color-bg: #0a0a0c;
+  --color-surface: #17171a;
+  --color-surface-2: #222226;
+  --color-line: #2c2c31;
+  --color-muted: #a1a1ab;
+}
+[data-app="watch"] .skeleton { background-image: linear-gradient(90deg, #17171a 0%, #232327 50%, #17171a 100%); }
+[data-app="watch"] .glass { background: rgba(24, 24, 27, 0.82); }
+/* Switching between Watch and Music swaps the whole interface; fade it in so it reads as a new place. */
+.app-enter { animation: app-enter 0.35s ease-out; }
+@keyframes app-enter { from { opacity: 0; } }
+
 .no-scrollbar { scrollbar-width: none; }
 .no-scrollbar::-webkit-scrollbar { display: none; }
 
@@ -74,3 +88,7 @@ html.tv { font-size: 125%; cursor: none; }
 html.tv * { cursor: none !important; }
 html.tv :focus-visible { outline-width: 4px; }
 html.tv [data-card]:focus-visible { box-shadow: 0 0 0 4px #fff, 0 22px 50px -8px rgba(139, 92, 246, 0.8); }
+
+/* Watch: a plain white frame for the selected card (no coloured glow), and no quick-action clutter on TVs. */
+[data-app="watch"] [data-card]:focus-visible, html.tv [data-app="watch"] [data-card]:focus-visible { box-shadow: 0 0 0 3px #fff, 0 18px 40px -8px rgba(0, 0, 0, 0.85); }
+html.tv [data-app="watch"] [data-card-actions] [data-optional] { display: none; }

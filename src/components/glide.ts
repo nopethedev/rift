@@ -59,7 +59,9 @@ function step(now: number) {
   if (row) {
     const r = el.getBoundingClientRect(), box = row.getBoundingClientRect();
     x = row.scrollLeft;
-    wantX = Math.min(Math.max(0, x + (r.left + r.right) / 2 - (box.left + box.right) / 2), row.scrollWidth - row.clientWidth);
+    // Watch rows keep the selected card at the left edge (it grows to the right); other carousels centre it.
+    const off = row.dataset.anchor === "start" ? r.left - box.left - (parseFloat(getComputedStyle(row).paddingLeft) || 0) : (r.left + r.right) / 2 - (box.left + box.right) / 2;
+    wantX = Math.min(Math.max(0, x + off), row.scrollWidth - row.clientWidth);
   }
   const dx = Math.abs(wantX - x), dy = Math.abs(wantY - y);
   if (row && dx >= 1) row.scrollTo({ left: instant ? wantX : chase(x, wantX, dt), behavior: "instant" });

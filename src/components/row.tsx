@@ -42,20 +42,21 @@ export function Row({ title, items: all, href }: { title: string; items: CardIte
 
   return (
     <section className="group/row relative">
-      <h2 className="mb-2.5 px-4 text-lg font-semibold tracking-tight sm:px-12 sm:text-xl">{title}</h2>
+      <h2 className="px-4 text-base font-bold tracking-tight sm:px-12 sm:text-xl">{title}</h2>
       <div className="relative">
         {edge.left && (
-          <button tabIndex={-1} aria-label="Scroll left" onClick={() => page(-1)} className="absolute inset-y-0 left-0 z-10 hidden w-12 items-center justify-center bg-gradient-to-r from-bg to-transparent opacity-0 transition group-hover/row:opacity-100 sm:flex">
+          <button tabIndex={-1} aria-label="Scroll left" onClick={() => page(-1)} className="absolute bottom-[4.75rem] left-0 top-0 z-10 hidden w-12 items-center justify-center bg-gradient-to-r from-bg to-transparent opacity-0 transition group-hover/row:opacity-100 sm:flex">
             <ChevronLeft className="size-8" />
           </button>
         )}
-        <div ref={scroller} data-row={title} onScroll={update} className="no-scrollbar flex gap-2.5 overflow-x-auto overscroll-x-contain scroll-smooth px-4 py-3 sm:px-12">
+        {/* The room under the posters holds the details of the selected one (mouse and remote), so nothing jumps. */}
+        <div ref={scroller} data-row={title} data-anchor="start" onScroll={update} className="no-scrollbar flex gap-2.5 overflow-x-auto overscroll-x-contain scroll-smooth px-4 py-3 sm:px-12 [@media(hover:hover)]:pb-[4.75rem]">
           {items.map((it) => (
             <PosterCard key={it.key} item={it} inline />
           ))}
         </div>
         {edge.right && (
-          <button tabIndex={-1} aria-label="Scroll right" onClick={() => page(1)} className="absolute inset-y-0 right-0 z-10 hidden w-12 items-center justify-center bg-gradient-to-l from-bg to-transparent opacity-0 transition group-hover/row:opacity-100 sm:flex">
+          <button tabIndex={-1} aria-label="Scroll right" onClick={() => page(1)} className="absolute bottom-[4.75rem] right-0 top-0 z-10 hidden w-12 items-center justify-center bg-gradient-to-l from-bg to-transparent opacity-0 transition group-hover/row:opacity-100 sm:flex">
             <ChevronRight className="size-8" />
           </button>
         )}
@@ -67,10 +68,10 @@ export function Row({ title, items: all, href }: { title: string; items: CardIte
 export function RowSkeleton() {
   return (
     <div>
-      <div className="skeleton mx-4 mb-3 h-6 w-48 sm:mx-12" />
-      <div className="flex gap-2.5 overflow-hidden px-4 sm:px-12">
+      <div className="skeleton mx-4 h-6 w-48 sm:mx-12" />
+      <div className="flex gap-2.5 overflow-hidden px-4 py-3 sm:px-12 [@media(hover:hover)]:pb-[4.75rem]">
         {Array.from({ length: 9 }).map((_, i) => (
-          <div key={i} className="skeleton aspect-[2/3] w-[118px] shrink-0 sm:w-[150px] lg:w-[178px]" />
+          <div key={i} className="skeleton aspect-[2/3] w-[118px] shrink-0 sm:w-[160px] lg:w-[clamp(170px,13.5vw,260px)]" />
         ))}
       </div>
     </div>
