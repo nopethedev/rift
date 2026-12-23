@@ -6,7 +6,6 @@ import clsx from "clsx";
 import { SEARCH_DELAY_MS } from "@/lib/use-debounced";
 import { AudioLines, Gamepad2, Heart, Home, LayoutGrid, Library, ListMusic, LogOut, Plus, Search, Settings2, Shield, Users, X } from "lucide-react";
 import { Avatar, Logo } from "../brand";
-import { AppSwitch } from "../app-switch";
 import { api } from "../ui";
 import { Cover } from "./parts";
 import { useMusic } from "./player-provider";
@@ -63,9 +62,8 @@ export function MusicShell({ profile, isAdmin, children }: { profile: { name: st
       <header data-fixed className="fixed inset-x-0 top-0 z-40 flex h-14 items-center gap-3 bg-bg/90 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] backdrop-blur sm:pl-4 sm:pr-4">
         <Link href="/apps" aria-label="Switch app" title="Switch app" className="hidden rounded-full p-2 text-white/70 hover:bg-white/10 hover:text-white md:block"><LayoutGrid className="size-5" /></Link>
         <Link href="/music" aria-label="Rift Music home" className="shrink-0"><Logo size={26} /></Link>
-        <AppSwitch active="music" className="mx-auto md:hidden" />
-        <div className="mx-auto hidden w-full max-w-xl items-center gap-2 md:flex">
-          <AppSwitch active="music" />
+        <span className="hidden rounded-full bg-accent/20 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-violet-300 sm:block">Music</span>
+        <div className="mx-auto hidden w-full max-w-md items-center gap-2 md:flex">
           <Link href="/music" aria-label="Home" className={clsx("rounded-full p-2.5 hover:bg-white/15", path === "/music" ? "bg-white/15" : "bg-white/10")}><Home className="size-5" /></Link>
           <div className="relative flex-1">
             <Search className="pointer-events-none absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-muted" />
@@ -73,7 +71,7 @@ export function MusicShell({ profile, isAdmin, children }: { profile: { name: st
             {q && <button aria-label="Clear search" onClick={() => onSearch("")} className="absolute right-3 top-1/2 -translate-y-1/2 text-white/60 hover:text-white"><X className="size-4" /></button>}
           </div>
         </div>
-        <div className="relative">
+        <div className="relative ml-auto md:ml-0">
           <button onClick={() => setMenu((m) => !m)} aria-label="Account menu" aria-expanded={menu} className="flex items-center rounded-full outline-none ring-accent focus-visible:ring-2"><Avatar avatar={profile.avatar} size={34} className="rounded-full" /></button>
           {menu && (
             <>

@@ -22,7 +22,7 @@ export function ProfilePicker({ profiles, max, startManaging }: { profiles: P[];
     try {
       await api(`/api/profiles/${p.id}`, { method: "POST", body: { pin } });
       document.cookie = "rift_app=; Path=/; Max-Age=0"; // a new profile starts at the app picker
-      router.replace("/"); // which sends on to the picker, except on TVs (straight to Watch)
+      router.replace("/apps");
       router.refresh();
     } catch (e) {
       setError((e as Error).message);

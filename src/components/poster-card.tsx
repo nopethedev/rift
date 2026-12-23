@@ -2,7 +2,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import clsx from "clsx";
-import { Check, Library, Play, Plus, X, Zap } from "lucide-react";
+import { Check, ChevronDown, Library, Play, Plus, X, Zap } from "lucide-react";
 import { type CardItem, fmtDuration, tmdbImg } from "@/lib/types";
 import { cardHref, playHref } from "@/lib/links";
 import { useApp } from "./providers";
@@ -11,19 +11,15 @@ import { shouldMountTrailer, trailerEmbedUrl } from "@/lib/trailer-policy";
 import { useDetails } from "./use-details";
 import { useInView, usePageVisible, useTrailerEnv } from "./use-trailer";
 
-/** How long a card is pointed at, or selected with the remote, before it opens. Longer than a held key's repeat. */
-const HOVER_DELAY_MS = 350;
-const FOCUS_DELAY_MS = 220;
-/** The trailer waits a little longer: passing over a card shouldn't start a video. */
-const TRAILER_DELAY_MS = 500;
+const HOVER_DELAY_MS = 700;
 /** 16:9 over the poster's 2:3 at the same height. */
 const WIDE = (16 / 9) * (3 / 2);
 
 /**
- * Poster that, when pointed at or selected, expands IN PLACE to a 16:9 banner (with a muted trailer on capable
- * devices). Clicking it opens the title's page. Touch devices open a bottom sheet instead (see hover-preview.tsx).
+ * Poster that, after hovering (or keyboard focus) for a moment, expands IN PLACE to 16:9 and plays the trailer muted,
+ * with Play / My List / More info underneath. Touch devices open a bottom sheet instead (see hover-preview.tsx).
  *
- * `inline` (carousels): the card itself widens and pushes its neighbours aside; its details show underneath.
+ * `inline` (carousels): the card itself widens and pushes its neighbours aside.
  * default (grids): the card grows over its neighbours from its own spot, towards the side with more room.
  */
 export const PosterCard = memo(function PosterCard({ item, className, inline = false }: { item: CardItem; className?: string; inline?: boolean }) {
@@ -38,13 +34,13 @@ export const PosterCard = memo(function PosterCard({ item, className, inline = f
   const clear = () => { if (timer.current) clearTimeout(timer.current); timer.current = null; };
   useEffect(() => clear, []);
 
-  const schedule = (delay: number) => {
+  const schedule = () => {
     clear();
     timer.current = setTimeout(() => {
       const r = root.current?.getBoundingClientRect();
       if (r) setSide(r.left + r.width / 2 > window.innerWidth * 0.55 ? "right" : "left");
       setExpanded(true);
-    }, delay);
+    }, HOVER_DELAY_MS);
   };
   const collapse = () => { clear(); setExpanded(false); };
 
@@ -74,18 +70,10 @@ export const PosterCard = memo(function PosterCard({ item, className, inline = f
   const backdrop = tmdbImg(item.backdropPath ?? d?.backdropPath, "w780") ?? tmdbImg(item.posterPath, "w500");
   const play = playHref({ ...item, playFileId: item.playFileId ?? d?.playFileId ?? null, available: item.available || !!d?.available });
   const saved = inList(item);
-  const year = d?.year ?? item.year;
-  const overview = item.overview || d?.overview;
-  const facts = [
-    d?.genres?.[0] ?? (item.type === "tv" ? "Series" : "Film"),
-    year,
-    d?.seasons ? `${d.seasons} season${d.seasons > 1 ? "s" : ""}` : d?.runtime ? fmtDuration(d.runtime * 60) : null,
-  ].filter(Boolean);
 
   const cardBox: React.CSSProperties = inline
     ? { width: expanded ? `calc(var(--cw) * ${WIDE})` : "var(--cw)", height: "calc(var(--cw) * 1.5)" }
     : { aspectRatio: "2 / 3" };
-  const round = "liquid flex size-9 items-center justify-center rounded-full transition hover:!bg-white hover:text-black";
   const body = (
     <div
       className={clsx(
@@ -96,19 +84,19 @@ export const PosterCard = memo(function PosterCard({ item, className, inline = f
       )}
       style={inline ? undefined : { width: expanded ? `${WIDE * 100}%` : "100%" }}
     >
-      <div className={clsx("relative size-full rounded-md bg-surface transition-shadow duration-300", expanded && "shadow-[0_24px_60px_-12px_rgba(0,0,0,0.95)] ring-[3px] ring-white")}>
+      <div className={clsx("relative size-full rounded-lg bg-surface transition-shadow duration-300", expanded && "shadow-[0_24px_60px_-12px_rgba(0,0,0,0.95)] ring-1 ring-white/15")}>
         <Link
           href={cardHref(item)}
           data-card
           aria-label={item.title}
-          className="absolute inset-0 block overflow-hidden rounded-md outline-none"
+          className="absolute inset-0 block overflow-hidden rounded-lg outline-none"
           onClick={(e) => {
             // Touch devices: first tap opens the bottom sheet instead of navigating.
             if (window.matchMedia("(hover: none)").matches && item.tmdbId) { e.preventDefault(); openSheet(item); }
           }}
         >
           {poster ? (
-            <img src={poster} alt={item.title} loading="lazy" draggable={false} onError={() => setBroken(true)} className={clsx("absolute inset-0 size-full object-cover transition-opacity duration-300", expanded && backdrop && "opacity-0")} />
+            <img src={poster} alt={item.title} loading="lazy" draggable={false} onError={() => setBroken(true)} className={clsx("absolute inset-0 size-full object-cover transition-opacity duration-300", !item.available && "saturate-[.8]", expanded && backdrop && "opacity-0")} />
           ) : (
             <div className="absolute inset-0 flex items-center justify-center bg-surface-2 p-3 text-center text-sm text-muted">{item.title}</div>
           )}
@@ -120,50 +108,47 @@ export const PosterCard = memo(function PosterCard({ item, className, inline = f
               {item.progress && item.progress.duration > 0 && <ProgressBar value={item.progress.position / item.progress.duration} />}
             </div>
           )}
-          {expanded && (
-            <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/50 to-transparent p-3 pt-14">
-              <p className="line-clamp-2 text-lg font-extrabold leading-tight drop-shadow">{item.title}</p>
-              {item.subtitle && <p className="truncate text-xs text-white/80">{item.subtitle}</p>}
-              {!inline && <p className="mt-0.5 truncate text-[11px] text-white/75">{facts.join(" · ")}</p>}
-              {item.progress && item.progress.duration > 0 && <div className="mt-2"><ProgressBar value={item.progress.position / item.progress.duration} /></div>}
-            </div>
-          )}
+          {expanded && <div className="pointer-events-none absolute inset-x-0 bottom-0 h-3/5 bg-gradient-to-t from-black via-black/70 to-transparent" />}
         </Link>
 
-        {item.available && (
-          <div className="pointer-events-none absolute left-1.5 top-1.5">
-            <span className="flex items-center gap-1 rounded bg-accent/90 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide shadow"><Library className="size-3" /> In library</span>
-          </div>
-        )}
+        <div className="pointer-events-none absolute left-1.5 top-1.5">
+          {item.available ? (
+            <span className="flex items-center gap-1 rounded-md bg-accent/90 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide shadow"><Library className="size-3" /> In library</span>
+          ) : !expanded ? (
+            <span className="rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white/70 backdrop-blur">Discover</span>
+          ) : null}
+        </div>
 
-        {/* Quick actions. On a TV only "remove from Continue Watching" stays (OK opens the title, Down goes on). */}
         {expanded && (
-          <div data-card-actions className="pointer-events-none absolute right-2 top-2 flex gap-1.5 [&>*]:pointer-events-auto">
-            {play ? (
-              <Link data-optional href={play} aria-label="Play" className={round}><Play className="size-4 fill-current" /></Link>
-            ) : onDemand && item.tmdbId ? (
-              <button data-optional type="button" onClick={() => playOnDemand(item, item.episode?.season, item.episode?.number)} aria-label="Play (streams on demand)" title="Play: streams on demand" className={round}><Zap className="size-4 fill-current" /></button>
-            ) : null}
-            <button data-optional type="button" onClick={() => toggleList(item)} aria-label={saved ? "Remove from My List" : "Add to My List"} className={round}>
-              {saved ? <Check className="size-4" /> : <Plus className="size-4" />}
-            </button>
-            {item.resumable && (
-              <button type="button" onClick={remove} aria-label="Remove from Continue Watching" title="Remove from Continue Watching" className={round}><X className="size-4" /></button>
-            )}
+          <div data-card-actions className="pointer-events-none absolute inset-x-0 bottom-0 space-y-1.5 p-3">
+            <div className="pointer-events-auto flex items-center gap-2">
+              {play ? (
+                <Link href={play} aria-label="Play" className="btn-primary flex size-9 items-center justify-center rounded-full"><Play className="size-4 fill-white" /></Link>
+              ) : onDemand && item.tmdbId ? (
+                <button type="button" onClick={() => playOnDemand(item, item.episode?.season, item.episode?.number)} aria-label="Play (streams on demand)" title="Play: streams on demand" className="btn-primary flex size-9 items-center justify-center rounded-full"><Play className="size-4 fill-white" /></button>
+              ) : (
+                <span title="Not in your library" className="flex size-9 items-center justify-center rounded-full bg-white/10 text-white/40"><Play className="size-4" /></span>
+              )}
+              <button type="button" onClick={() => toggleList(item)} aria-label={saved ? "Remove from My List" : "Add to My List"} className="flex size-9 items-center justify-center rounded-full border border-white/40 bg-black/30 transition hover:border-white hover:bg-white/15">
+                {saved ? <Check className="size-4" /> : <Plus className="size-4" />}
+              </button>
+              {item.resumable && (
+                <button type="button" onClick={remove} aria-label="Remove from Continue Watching" title="Remove from Continue Watching" className="flex size-9 items-center justify-center rounded-full border border-white/40 bg-black/30 transition hover:border-white hover:bg-white/15"><X className="size-4" /></button>
+              )}
+              {!item.available && !play && onDemand && <span className="inline-flex items-center gap-1 rounded-full bg-black/40 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-violet-200"><Zap className="size-3" /> Stream</span>}
+              <Link href={cardHref(item)} aria-label="More info" className="ml-auto flex size-9 items-center justify-center rounded-full border border-white/40 bg-black/30 transition hover:border-white hover:bg-white/15"><ChevronDown className="size-4" /></Link>
+            </div>
+            <p className="line-clamp-1 text-sm font-semibold drop-shadow">{item.title}</p>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-white/80">
+              {d?.rating ? <span className="font-semibold text-emerald-400">{Math.round(d.rating * 10)}% match</span> : null}
+              {d?.certification && <Badge>{d.certification}</Badge>}
+              {(d?.year ?? item.year) && <span>{d?.year ?? item.year}</span>}
+              {d?.runtime ? <span>{d.seasons ? `${d.seasons} season${d.seasons > 1 ? "s" : ""} · ` : ""}{fmtDuration(d.runtime * 60)}</span> : d?.seasons ? <span>{d.seasons} seasons</span> : null}
+              {d?.genres?.length ? <span className="text-white/60">{d.genres.slice(0, 3).join(" • ")}</span> : null}
+            </div>
           </div>
         )}
       </div>
-
-      {expanded && inline && (
-        <div className="pointer-events-none absolute inset-x-0 top-full pt-2.5">
-          <div className="flex items-center gap-x-1.5 overflow-hidden whitespace-nowrap text-xs font-semibold text-white/85">
-            {facts.map((f, n) => <span key={n}>{n > 0 && <span className="mr-1.5 text-white/40">•</span>}{f}</span>)}
-            {d?.certification && <Badge>{d.certification}</Badge>}
-            {d?.rating ? <span className="ml-1 text-emerald-400">{Math.round(d.rating * 10)}% match</span> : null}
-          </div>
-          {overview && <p className="mt-1 line-clamp-2 text-xs leading-4 text-white/60">{overview}</p>}
-        </div>
-      )}
     </div>
   );
 
@@ -172,16 +157,16 @@ export const PosterCard = memo(function PosterCard({ item, className, inline = f
       ref={root}
       data-card-root
       data-expanded={expanded ? "" : undefined}
-      onPointerEnter={(e) => { if (e.pointerType === "mouse") schedule(HOVER_DELAY_MS); }}
+      onPointerEnter={(e) => { if (e.pointerType === "mouse") schedule(); }}
       onPointerLeave={(e) => { if (e.pointerType === "mouse") collapse(); }}
-      // Keyboard / remote: resting on a card opens it like a mouse hover would.
-      onFocus={(e) => { if ((e.target as HTMLElement).matches(":focus-visible") && !expanded) schedule(FOCUS_DELAY_MS); }}
+      // Keyboard / remote: dwelling on a card for the hover delay expands it like a mouse hover would.
+      onFocus={(e) => { if ((e.target as HTMLElement).matches(":focus-visible") && !expanded) schedule(); }}
       onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) collapse(); }}
       style={cardBox}
       className={clsx(
         "relative shrink-0 transition-[width] duration-300 ease-out",
-        inline ? "[--cw:118px] sm:[--cw:160px] lg:[--cw:clamp(170px,13.5vw,260px)]" : "w-full",
-        !expanded && "has-[[data-card]:focus-visible]:z-20",
+        inline ? "[--cw:118px] sm:[--cw:150px] lg:[--cw:178px]" : "w-full",
+        !expanded && "has-[[data-card]:focus-visible]:z-20 has-[[data-card]:focus-visible]:scale-[1.06]",
         expanded && "z-30",
         className,
       )}
@@ -196,12 +181,7 @@ function CardTrailer({ trailerKey, title, card }: { trailerKey: string; title: s
   const env = useTrailerEnv();
   const visible = usePageVisible();
   const inView = useInView(card, true);
-  const [due, setDue] = useState(false);
-  useEffect(() => {
-    const t = setTimeout(() => setDue(true), TRAILER_DELAY_MS);
-    return () => clearTimeout(t);
-  }, []);
-  if (!due || !shouldMountTrailer(env, { visible, inView })) return null;
+  if (!shouldMountTrailer(env, { visible, inView })) return null;
   return (
     <iframe
       title={`${title} trailer`}

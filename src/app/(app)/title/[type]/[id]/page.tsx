@@ -8,7 +8,7 @@ import { annotateAvailability, showPlayTarget, tmdbToCard } from "@/server/catal
 import { type CardItem, fmtDuration, tmdbImg } from "@/lib/types";
 import { Badge, ProgressBar } from "@/components/ui";
 import { Row } from "@/components/row";
-import { OnDemandEpisode, TitleActions, TitleTabs } from "./actions";
+import { OnDemandEpisode, TitleActions } from "./actions";
 
 export const dynamic = "force-dynamic";
 
@@ -59,12 +59,7 @@ export default async function TitlePage({
   const runtime: number | null = d ? (isTv ? d.episode_run_time?.[0] : d.runtime) ?? null : local?.runtime ?? null;
   const rating: number | null = d?.vote_average ?? local?.rating ?? null;
   const trailerKey = d ? pickTrailer(d.videos) : null;
-  type Person = { id: number; name: string; role: string; photo: string | null };
-  const makers: any[] = isTv ? d?.created_by ?? [] : (d?.credits?.crew ?? []).filter((c: any) => c.job === "Director");
-  const people: Person[] = [
-    ...makers.slice(0, 2).map((c: any) => ({ id: c.id, name: c.name, role: isTv ? "Creator" : "Director", photo: c.profile_path })),
-    ...(d?.credits?.cast ?? []).slice(0, 14).map((c: any) => ({ id: c.id, name: c.name, role: c.character, photo: c.profile_path })),
-  ].filter((c, i, all) => all.findIndex((x) => x.id === c.id) === i);
+  const cast: { id: number; name: string; character: string; profile_path: string | null }[] = (d?.credits?.cast ?? []).slice(0, 12);
 
   // Resolve what "Play" does
   let playHref: string | null = null;
@@ -124,69 +119,54 @@ export default async function TitlePage({
   }
 
   const bgUrl = tmdbImg(backdrop, "original");
-  const tall = tmdbImg(poster, "w780") ?? bgUrl;
-  const facts = [date?.slice(0, 4), runtime ? fmtDuration(runtime * 60) : null, isTv && d?.number_of_seasons ? `${d.number_of_seasons} season${d.number_of_seasons > 1 ? "s" : ""}` : null].filter(Boolean);
-  const sections = [
-    { id: "overview", label: "Overview" },
-    ...(isTv && seasons.length ? [{ id: "episodes", label: "Episodes" }] : []),
-    ...(people.length ? [{ id: "cast", label: "Cast" }] : []),
-    ...(similar.length ? [{ id: "similar", label: "Similar" }] : []),
-  ];
   return (
     <>
-      <header data-hero className="relative flex h-[70svh] min-h-[30rem] w-full items-end overflow-hidden md:h-[82vh] md:min-h-[34rem]">
-        {tall && (
-          <picture className="absolute inset-0">
-            {bgUrl && <source media="(min-width: 768px)" srcSet={bgUrl} />}
-            <img src={tall} alt="" className="size-full object-cover object-top" />
-          </picture>
-        )}
-        <div className="absolute inset-0 hidden bg-gradient-to-r from-bg via-bg/55 to-transparent md:block" />
-        <div className="absolute inset-x-0 bottom-0 h-3/4 bg-gradient-to-t from-bg via-bg/70 to-transparent" />
-        <div className="relative w-full px-4 pb-3 md:px-12 md:pb-10">
-          <div className="mx-auto max-w-2xl space-y-3 text-center md:mx-0 md:space-y-4 md:text-left">
-            <p className="text-[11px] font-bold uppercase tracking-[0.3em] text-white/70">{isTv ? "Series" : "Film"}</p>
-            <h1 className="line-clamp-3 text-balance break-words text-4xl font-extrabold leading-[1.05] tracking-tight drop-shadow-lg md:text-6xl">{title}</h1>
-            {genres.length > 0 && (
-              <ul className="flex flex-wrap justify-center gap-1.5 md:justify-start">
-                {genres.slice(0, 4).map((g) => <li key={g} className="liquid rounded-full px-2.5 py-1 text-xs text-white/90">{g}</li>)}
-              </ul>
-            )}
+      <div className="relative h-[58vh] min-h-[380px] w-full overflow-hidden sm:h-[68vh]">
+        {bgUrl && <img src={bgUrl} alt="" className="size-full object-cover object-top" />}
+        <div className="absolute inset-0 bg-gradient-to-r from-bg via-bg/60 to-transparent" />
+        <div className="absolute inset-x-0 bottom-0 h-3/4 bg-gradient-to-t from-bg to-transparent" />
+        <div className="absolute inset-x-0 bottom-0 px-4 pb-8 sm:px-12">
+          <div className="max-w-3xl space-y-4">
+            <div className="flex flex-wrap items-center gap-2">
+              {playHref ? <Badge tone="accent"><Library className="size-3" /> In your library</Badge> : <Badge>Not in your library</Badge>}
+              <Badge>{isTv ? "Series" : "Movie"}</Badge>
+            </div>
+            <h1 className="text-4xl font-extrabold tracking-tight drop-shadow-lg sm:text-6xl">{title}</h1>
+            <div className="flex flex-wrap items-center gap-3 text-sm text-white/80">
+              {rating ? <span className="font-semibold text-emerald-400">{Math.round(rating * 10)}% match</span> : null}
+              {date && <span>{date.slice(0, 4)}</span>}
+              {runtime ? <span>{fmtDuration(runtime * 60)}</span> : null}
+              {isTv && d?.number_of_seasons ? <span>{d.number_of_seasons} season{d.number_of_seasons > 1 ? "s" : ""}</span> : null}
+              {genres.length > 0 && <span className="text-white/60">{genres.join(" • ")}</span>}
+            </div>
             <TitleActions card={card} playHref={playHref} playLabel={playLabel} trailerKey={trailerKey} resumeFraction={resume ? resume.position / (resume.duration || 1) : null} stream={isTv ? { season: seasonNumber ?? 1, episode: episodes[0]?.number ?? 1 } : undefined} />
+            {!playHref && (
+              <p className="text-sm text-muted">
+                This title is not in your library yet.
+                {user.role === "ADMIN" && (
+                  <Link href={`/admin/media/new?tmdbId=${tmdbId}&type=${type}`} className="ml-2 inline-flex items-center gap-1 py-2.5 font-semibold text-violet-300 hover:underline pointer-fine:py-0"><Download className="size-3.5" /> Add to library</Link>
+                )}
+                {user.role === "ADMIN" && (
+                  <Link href={`/admin/media/new?tmdbId=${tmdbId}&type=${type}&source=torrent`} className="ml-3 inline-flex items-center gap-1 py-2.5 font-semibold text-violet-300 hover:underline pointer-fine:py-0"><Zap className="size-3.5" /> Stream via torrent</Link>
+                )}
+              </p>
+            )}
+            {user.role === "ADMIN" && local && <Link href="/admin/media" className="inline-flex items-center gap-1 text-xs text-muted hover:text-white"><Settings2 className="size-3.5" /> Manage in admin</Link>}
           </div>
         </div>
-      </header>
+      </div>
 
-      <div className="space-y-10 px-4 py-6 md:px-12">
-        <section id="overview" className="max-w-3xl scroll-mt-20 space-y-3">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-sm font-semibold text-white/75">
-            {rating ? <span className="text-emerald-400">{Math.round(rating * 10)}% match</span> : null}
-            {facts.map((f) => <span key={f}>{f}</span>)}
-            {playHref ? <Badge tone="accent"><Library className="size-3" /> In your library</Badge> : <Badge>Not in your library</Badge>}
-          </div>
+      <div className="grid gap-10 px-4 py-8 sm:px-12 lg:grid-cols-[1fr_320px]">
+        <div className="space-y-10">
+          {overview && <p className="max-w-3xl text-base leading-relaxed text-white/85">{overview}</p>}
           {resume && <div className="max-w-md"><p className="mb-1 text-xs text-muted">Resume from {fmtDuration(resume.position)}</p><ProgressBar value={resume.position / (resume.duration || 1)} /></div>}
-          {overview && <p className="text-base leading-relaxed text-white/85">{overview}</p>}
-          {!playHref && (
-            <p className="text-sm text-muted">
-              This title is not in your library yet.
-              {user.role === "ADMIN" && (
-                <Link href={`/admin/media/new?tmdbId=${tmdbId}&type=${type}`} className="ml-2 inline-flex items-center gap-1 py-2.5 font-semibold text-violet-300 hover:underline pointer-fine:py-0"><Download className="size-3.5" /> Add to library</Link>
-              )}
-              {user.role === "ADMIN" && (
-                <Link href={`/admin/media/new?tmdbId=${tmdbId}&type=${type}&source=torrent`} className="ml-3 inline-flex items-center gap-1 py-2.5 font-semibold text-violet-300 hover:underline pointer-fine:py-0"><Zap className="size-3.5" /> Stream via torrent</Link>
-              )}
-            </p>
-          )}
-          {user.role === "ADMIN" && local && <Link href="/admin/media" className="inline-flex items-center gap-1 text-xs text-muted hover:text-white"><Settings2 className="size-3.5" /> Manage in admin</Link>}
-        </section>
 
-        <div className="max-w-5xl">
           {isTv && seasons.length > 0 && (
-            <section id="episodes" className="scroll-mt-20">
+            <section>
               <div className="mb-4 flex flex-wrap items-center gap-2">
-                <h2 className="mr-3 text-xl font-bold">Episodes</h2>
+                <h2 className="mr-3 text-xl font-semibold">Episodes</h2>
                 {seasons.map((s) => (
-                  <Link key={s.number} replace scroll={false} href={`/title/tv/${tmdbId}?season=${s.number}`} className={`rounded-full px-4 py-2 text-sm transition pointer-fine:px-3.5 pointer-fine:py-1 ${s.number === seasonNumber ? "bg-white font-semibold text-black" : "bg-white/10 hover:bg-white/20"}`}>S{s.number}</Link>
+                  <Link key={s.number} replace scroll={false} href={`/title/tv/${tmdbId}?season=${s.number}`} className={`rounded-full px-4 py-2 text-sm transition pointer-fine:px-3.5 pointer-fine:py-1 ${s.number === seasonNumber ? "bg-accent text-white" : "bg-white/10 hover:bg-white/20"}`}>S{s.number}</Link>
                 ))}
               </div>
               <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface">
@@ -225,26 +205,25 @@ export default async function TitlePage({
           )}
         </div>
 
-        {people.length > 0 && (
-          <section id="cast" className="scroll-mt-20">
-            <h2 className="mb-3 text-xl font-bold">Cast &amp; Crew</h2>
-            <ul data-row="Cast and Crew" data-anchor="start" className="no-scrollbar -mx-4 flex gap-3 overflow-x-auto scroll-smooth px-4 py-1.5 md:-mx-12 md:px-12">
-              {people.map((c) => (
-                <li key={c.id} tabIndex={0} data-focusable className="relative aspect-[4/5] w-32 shrink-0 overflow-hidden rounded-xl bg-surface-2 md:w-40">
-                  {c.photo ? <img src={tmdbImg(c.photo, "w342")!} alt="" loading="lazy" className="size-full object-cover" /> : <span className="flex size-full items-center justify-center text-3xl font-bold text-white/25">{c.name.slice(0, 1)}</span>}
-                  <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/60 to-transparent p-2 pt-8">
-                    <span className="block truncate text-sm font-semibold">{c.name}</span>
-                    <span className="block truncate text-xs text-white/60">{c.role}</span>
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
+        <aside className="space-y-6 text-sm">
+          {poster && <img src={tmdbImg(poster, "w500")!} alt="" className="hidden w-48 rounded-xl shadow-2xl lg:block" />}
+          {cast.length > 0 && (
+            <div>
+              <h3 className="mb-2 font-semibold text-white/80">Cast</h3>
+              <ul className="space-y-2">
+                {cast.map((c) => (
+                  <li key={c.id} className="flex items-center gap-3">
+                    <span className="size-9 shrink-0 overflow-hidden rounded-full bg-surface-2">{c.profile_path && <img src={tmdbImg(c.profile_path, "w185")!} alt="" loading="lazy" className="size-full object-cover" />}</span>
+                    <span className="min-w-0"><span className="block truncate">{c.name}</span><span className="block truncate text-xs text-muted">{c.character}</span></span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </aside>
       </div>
 
-      {similar.length > 0 && <div id="similar" className="scroll-mt-20 pb-6"><Row title="More like this" items={similar} /></div>}
-      <TitleTabs sections={sections} />
+      {similar.length > 0 && <div className="pb-6"><Row title="More like this" items={similar} /></div>}
     </>
   );
 }

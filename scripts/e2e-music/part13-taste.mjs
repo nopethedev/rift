@@ -114,7 +114,7 @@ check("shared link is filled in and checked", await page.getByText(/That's a son
 // ---- app picker (plain)
 await page.goto(BASE + "/apps");
 await page.getByRole("heading", { name: /What do you want to do/ }).waitFor();
-check("app picker offers both apps", (await page.getByRole("button", { name: /Watch/ }).count()) === 1 && (await page.getByRole("button", { name: /Music/ }).count()) === 1);
+check("app picker offers both apps", (await page.getByRole("button", { name: /Stream/ }).count()) === 1 && (await page.getByRole("button", { name: /Music/ }).count()) === 1);
 
 // ---- cache: the same catalogue lookups aren't repeated
 const stats0 = await (await fetch("http://localhost:8098/__stats")).json();

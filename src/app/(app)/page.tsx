@@ -28,8 +28,8 @@ async function HeroSection({ kids, local }: { kids: boolean; local: Promise<Card
   const items = [...pool.filter((c) => c.available), ...pool.filter((c) => !c.available)].slice(0, 6);
   if (!items.length) {
     const l = (await local).filter((c) => c.backdropPath).slice(0, 5);
-    if (!l.length) return <div className="h-20" />;
-    return <Hero items={l} label="New in your library" />;
+    if (!l.length) return <div className="h-24" />;
+    return <Hero items={l} />;
   }
   return <Hero items={items} />;
 }
@@ -81,10 +81,10 @@ export default async function HomePage() {
   const sk = <RowSkeleton />;
   return (
     <>
-      <Suspense fallback={<div className="px-5 pb-4 pt-[4.5rem] sm:px-8 sm:pt-20 lg:px-12"><div className="skeleton h-[min(68svh,34rem)] min-h-[25rem] !rounded-2xl md:h-[calc(100svh-17rem)] md:max-h-[46rem] md:min-h-[27rem]" /></div>}>
+      <Suspense fallback={<div className="skeleton h-[68vh] min-h-[32rem] w-full !rounded-none sm:h-[80vh] sm:min-h-[40rem]" />}>
         <HeroSection kids={profile.isKids} local={local} />
       </Suspense>
-      <div className="space-y-3 pt-1">
+      <div className="relative z-10 -mt-16 space-y-8 sm:-mt-24">
         <Suspense fallback={null}><AsyncRow title="Continue Watching" load={cont} /></Suspense>
         <Suspense fallback={null}><AsyncRow title="My List" load={list} /></Suspense>
         <Suspense fallback={sk}><AsyncRow title="Recently Added to Your Library" load={local} /></Suspense>

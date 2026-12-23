@@ -162,7 +162,7 @@ const errs = []; page.on("pageerror", (e) => errs.push(e.message));
 await page.goto(BASE + "/");
 check("signed in without an app chosen: / opens the app picker", /\/apps$/.test(page.url()), page.url());
 await page.getByRole("heading", { name: /What do you want to do/ }).waitFor();
-check("the picker offers Watch and Music", (await page.getByRole("button", { name: /Watch/ }).count()) === 1 && (await page.getByRole("button", { name: /Music/ }).count()) === 1);
+check("the picker offers Stream and Music", (await page.getByRole("button", { name: /Stream/ }).count()) === 1 && (await page.getByRole("button", { name: /Music/ }).count()) === 1);
 await sleep(1000);
 await page.screenshot({ path: E + "/shot-apps.png" });
 await page.getByRole("button", { name: /Music/ }).click();
@@ -172,7 +172,7 @@ await page.getByRole("heading", { name: /Good (morning|afternoon|evening|night)/
 check("music home has the Spotify-style sidebar (Liked songs, Your Library)", (await page.getByRole("complementary", { name: "Library" }).getByText("Liked songs").count()) >= 1 && (await page.getByText("Your Library").count()) >= 1);
 await page.getByRole("heading", { name: "Trending now" }).waitFor({ timeout: 20000 });
 check("home shows online shelves (trending, new releases, popular artists)", (await page.getByRole("heading", { name: "New releases" }).count()) === 1 && (await page.getByRole("heading", { name: "Popular artists" }).count()) === 1);
-check("the Watch navbar is not shown in the music app", (await page.getByRole("link", { name: "TV Shows" }).count()) === 0);
+check("the Stream navbar is not shown in the music app", (await page.getByRole("link", { name: "TV Shows" }).count()) === 0);
 await page.screenshot({ path: E + "/shot-music-home.png" });
 const imgs = await page.$$eval("img", (els) => els.filter((i) => i.src.includes("/api/music/art")).length);
 check("remote artwork goes through the local proxy", imgs > 3, `${imgs}`);
@@ -220,21 +220,9 @@ check("search also shows catalogue artists/albums/songs", await until(async () =
 await page.getByRole("button", { name: "Account menu" }).click();
 await page.getByRole("link", { name: "Switch app" }).last().click();
 await page.waitForURL(/\/apps$/);
-await page.getByRole("button", { name: /Watch/ }).click();
+await page.getByRole("button", { name: /Stream/ }).click();
 await page.waitForURL((u) => u.pathname === "/");
-check("Watch has its own navbar", (await page.getByRole("link", { name: "TV Shows" }).count()) >= 1 && (await page.getByRole("complementary", { name: "Library" }).count()) === 0);
-// the switch in the middle swaps the whole interface, both ways
-const inSwitch = (name) => page.getByRole("group", { name: "Switch between Watch and Music" }).filter({ visible: true }).getByRole("link", { name });
-await inSwitch("Music").click();
-await page.waitForURL(/\/music$/);
-check("the switch opens Music", (await page.getByRole("link", { name: "TV Shows" }).count()) === 0);
-await inSwitch("Watch").click();
-await page.waitForURL((u) => u.pathname === "/");
-check("…and back to Watch", (await page.getByRole("link", { name: "TV Shows" }).count()) >= 1);
-const tvCtx = await browser.newContext({ storageState: state, userAgent: "Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0) AppleWebKit/537.36 TV Safari/537.36" });
-const tvPage = await tvCtx.newPage(); await tvPage.goto(BASE + "/");
-check("a TV opens straight into Watch, without the app picker", new URL(tvPage.url()).pathname === "/", tvPage.url());
-await tvCtx.close();
+check("Stream still works and keeps its own navbar", (await page.getByRole("link", { name: "TV Shows" }).count()) >= 1 && (await page.getByRole("link", { name: "Music", exact: true }).count()) === 0);
 // a new browser session (no session cookie) opening the site root is asked again; a direct /music link is not
 const fresh = await browser.newContext({ viewport: { width: 1280, height: 800 }, storageState: state });
 const p2 = await fresh.newPage(); await p2.goto(BASE + "/");

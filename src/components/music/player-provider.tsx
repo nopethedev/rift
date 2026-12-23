@@ -24,7 +24,6 @@ interface PlayerCtx {
   playRadio(trackId: string): Promise<void>;
   playPlaylist(id: string, o?: { shuffle?: boolean; startItemId?: string }): Promise<void>;
   toggle(): void;
-  pause(): void;
   next(): void;
   prev(): void;
   seek(t: number): void;
@@ -381,11 +380,6 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     if (a.paused) void a.play().then(() => setPlaying(true)).catch(() => {}); else { a.pause(); setPlaying(false); }
   }, [start]);
 
-  const pause = useCallback(() => {
-    const a = audio.current;
-    if (a && !a.paused) { a.pause(); setPlaying(false); }
-  }, []);
-
   const seek = useCallback((t: number) => {
     const a = audio.current;
     const p = playRef.current;
@@ -430,7 +424,6 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
       try { report(false); const q = await api<Queue>(`/api/music/playlists/${id}/play`, { method: "POST", body: o ?? {} }); setQueue(q); await start({ itemId: q.state.currentItemId ?? q.items[0].id }); } catch (e) { setError((e as Error).message); }
     },
     toggle,
-    pause,
     next() { skips.current = 0; netTries.current = 0; report(false); goNext(false); },
     prev() {
       const a = audio.current;
@@ -471,12 +464,10 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     if (!("mediaSession" in navigator)) return;
     const ms = navigator.mediaSession;
     const set = (a: MediaSessionAction, f: MediaSessionActionHandler | null) => { try { ms.setActionHandler(a, f); } catch { /* unsupported */ } };
-    // Watch has no music bar, so media keys (a TV remote's play button) must not start music out of sight there.
-    const shown = () => location.pathname.startsWith("/music") || location.pathname === "/discord";
-    set("play", () => { const a = audio.current; if (a?.paused && shown()) latest.current.toggle(); });
+    set("play", () => { const a = audio.current; if (a?.paused) latest.current.toggle(); });
     set("pause", () => { const a = audio.current; if (a && !a.paused) latest.current.toggle(); });
-    set("nexttrack", () => { if (shown()) latest.current.next(); });
-    set("previoustrack", () => { if (shown()) latest.current.prev(); });
+    set("nexttrack", () => latest.current.next());
+    set("previoustrack", () => latest.current.prev());
     set("seekto", (d) => { if (d.seekTime !== undefined) latest.current.seek(d.seekTime); });
     set("seekforward", (d) => latest.current.seek(latest.current.position + (d.seekOffset ?? 10)));
     set("seekbackward", (d) => latest.current.seek(latest.current.position - (d.seekOffset ?? 10)));

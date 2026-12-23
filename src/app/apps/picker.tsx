@@ -3,16 +3,18 @@ import { useRouter } from "next/navigation";
 import { Clapperboard, Music2, Users } from "lucide-react";
 import Link from "next/link";
 import { Avatar, Logo } from "@/components/brand";
-import { rememberApp, type AppId as App } from "@/lib/app-switch";
+
+type App = "stream" | "music";
 const APPS: { id: App; title: string; blurb: string; icon: typeof Music2; href: string }[] = [
-  { id: "stream", title: "Watch", blurb: "Movies and TV shows", icon: Clapperboard, href: "/" },
+  { id: "stream", title: "Stream", blurb: "Movies and TV shows", icon: Clapperboard, href: "/" },
   { id: "music", title: "Music", blurb: "Songs, albums and artists", icon: Music2, href: "/music" },
 ];
 
 export function AppPicker({ profile, last, musicHint }: { profile: { name: string; avatar: string }; last: App | null; musicHint: string }) {
   const router = useRouter();
   function choose(a: (typeof APPS)[number]) {
-    rememberApp(a.id);
+    document.cookie = `rift_app=${a.id}; path=/; SameSite=Lax`; // session cookie: asked again next time the browser is opened
+    document.cookie = `rift_app_last=${a.id}; path=/; SameSite=Lax; Max-Age=31536000`;
     router.replace(a.href);
   }
   return (

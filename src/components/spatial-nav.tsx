@@ -15,8 +15,6 @@ export const isTvMode = () => document.documentElement.classList.contains("tv");
 export function setTvMode(on: boolean) {
   document.documentElement.classList.toggle("tv", on);
   try { on ? localStorage.setItem(TV_STORAGE_KEY, "1") : localStorage.removeItem(TV_STORAGE_KEY); } catch { /* private mode */ }
-  // The server needs to know too: on a TV, Watch opens without asking which app.
-  document.cookie = `rift_tv=${on ? "1; Max-Age=31536000" : "; Max-Age=0"}; path=/; SameSite=Lax`;
 }
 
 /** Bars and panels that stay put while the page scrolls. */
@@ -168,8 +166,7 @@ export function SpatialNav() {
     let stored = false;
     try { stored = localStorage.getItem(TV_STORAGE_KEY) === "1"; } catch { /* ignore */ }
     if (q === "0") setTvMode(false);
-    else if (stored) setTvMode(true); // also refreshes the cookie
-    else if (q === "1" || TV_UA.test(navigator.userAgent)) document.documentElement.classList.add("tv");
+    else if (q === "1" || stored || TV_UA.test(navigator.userAgent)) document.documentElement.classList.add("tv");
 
     let keyboard = false; // the last input was a key: only then is there a selection worth restoring
     let lastMove = 0;
