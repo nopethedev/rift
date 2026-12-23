@@ -29,7 +29,13 @@ export const GET = route<{ id: string }>("profile", async ({ params, profile, au
   const show = ep?.titleRef;
   const next = ep ? await nextEpisodeFile(ep.titleId, ep.season, ep.number) : null;
 
-  const resumeSec = progress && !progress.completed && progress.positionSec > 10 ? progress.positionSec : 0;
+  // Rift Solo may have watched this further from its own sources: the newer position wins.
+  const tmdbId = show?.tmdbId ?? file.title?.tmdbId;
+  const external = tmdbId
+    ? await db.externalProgress.findUnique({ where: { profileId_mediaType_tmdbId_season_episode: { profileId: profile.id, mediaType: show ? "tv" : "movie", tmdbId, season: ep?.season ?? 0, episode: ep?.number ?? 0 } } })
+    : null;
+  const latest = external && (!progress || external.updatedAt > progress.updatedAt) ? external : progress;
+  const resumeSec = latest && !latest.completed && latest.positionSec > 10 ? latest.positionSec : 0;
   // Automatic subtitles: a title with no subtitles at all gets them generated (from where the viewer is), if switched on.
   await maybeAutoGenerate(file.id, auth.user, resumeSec, file.subtitles.length > 0);
   const subtitles = file.subtitles.length ? file.subtitles : await db.subtitle.findMany({ where: { mediaFileId: file.id }, orderBy: { createdAt: "asc" } });

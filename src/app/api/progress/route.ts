@@ -2,6 +2,8 @@ import { z } from "zod";
 import { db } from "@/server/db";
 import { route, body, HttpError } from "@/server/api";
 import { clearNow, presenceCfg, publicImage, setNow } from "@/server/presence";
+import { dismissTitle } from "@/server/dismiss";
+import { mediaTypeSchema } from "@/server/validators";
 import { tmdbImg } from "@/lib/types";
 
 const schema = z.object({
@@ -50,13 +52,15 @@ async function reportPresence(profileId: string, titleId: string, episode: { sea
   } catch { /* presence is best effort */ }
 }
 
+const dismissSchema = z.union([
+  z.object({ titleId: z.string().min(1).max(40) }),
+  z.object({ tmdbId: z.number().int().positive(), mediaType: mediaTypeSchema }),
+]);
+
 /** "Remove from Continue Watching": hides the title there. Resume position and watched episodes stay. */
 export const PATCH = route("profile", async ({ req, profile }) => {
-  const { titleId } = await body(req, z.object({ titleId: z.string().min(1).max(40) }));
-  // Raw timestamps matter: `updatedAt` orders the row, and the show's latest entry decides whether it is hidden.
-  const rows = await db.watchProgress.findMany({ where: { profileId: profile.id, titleId, hidden: false }, select: { id: true, updatedAt: true } });
-  await db.$transaction(rows.map((r) => db.watchProgress.update({ where: { id: r.id }, data: { hidden: true, updatedAt: r.updatedAt } })));
-  return { ok: true, hidden: rows.length };
+  const d = await body(req, dismissSchema);
+  return { ok: true, hidden: await dismissTitle(profile.id, d) };
 });
 
 /** Player closed — remove the active stream row. */

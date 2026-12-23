@@ -142,12 +142,12 @@ export const PosterCard = memo(function PosterCard({ item, className, inline = f
             {play ? (
               <Link data-optional href={play} aria-label="Play" className={round}><Play className="size-4 fill-current" /></Link>
             ) : onDemand && item.tmdbId ? (
-              <button data-optional type="button" onClick={() => playOnDemand(item)} aria-label="Play (streams on demand)" title="Play: streams on demand" className={round}><Zap className="size-4 fill-current" /></button>
+              <button data-optional type="button" onClick={() => playOnDemand(item, item.episode?.season, item.episode?.number)} aria-label="Play (streams on demand)" title="Play: streams on demand" className={round}><Zap className="size-4 fill-current" /></button>
             ) : null}
             <button data-optional type="button" onClick={() => toggleList(item)} aria-label={saved ? "Remove from My List" : "Add to My List"} className={round}>
               {saved ? <Check className="size-4" /> : <Plus className="size-4" />}
             </button>
-            {item.resumable && item.localId && (
+            {item.resumable && (
               <button type="button" onClick={remove} aria-label="Remove from Continue Watching" title="Remove from Continue Watching" className={round}><X className="size-4" /></button>
             )}
           </div>

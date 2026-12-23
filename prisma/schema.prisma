@@ -26,6 +26,8 @@ model Session {
   id         String   @id @default(cuid())
   tokenHash  String   @unique
   userId     String
+  // web = browser cookie; solo = a Rift Solo app's bearer token (only accepted by /v1)
+  kind       String   @default("web")
   profileId  String?
   userAgent  String?
   ip         String?
@@ -63,6 +65,8 @@ model Profile {
   musicState     MusicQueueState?
   musicPlays     MusicPlay[]
   musicSaved     MusicSaved[]
+  soloLibrary      SoloLibrary?
+  externalProgress ExternalProgress[]
 
   @@index([userId])
 }
@@ -442,4 +446,37 @@ model MusicSaved {
 
   @@unique([profileId, extKey])
   @@index([profileId, createdAt])
+}
+
+// The library document a profile's Rift Solo apps sync (see src/server/solo/library.ts). `seen` records what of it was in
+// Rift Music at the last sync, so additions and removals made on either side can be told apart.
+model SoloLibrary {
+  profileId String   @id
+  version   Int      @default(0)
+  data      String
+  seen      String
+  updatedAt DateTime @default(now()) @updatedAt
+  profile   Profile  @relation(fields: [profileId], references: [id], onDelete: Cascade)
+}
+
+// Watch progress for something played outside the library (Rift Solo's own sources). Library files use WatchProgress.
+model ExternalProgress {
+  id          String   @id @default(cuid())
+  profileId   String
+  tmdbId      Int
+  mediaType   String // movie | tv
+  season      Int      @default(0) // 0 for movies
+  episode     Int      @default(0)
+  title       String
+  posterPath  String?
+  episodeName String?
+  positionSec Float    @default(0)
+  durationSec Float    @default(0)
+  completed   Boolean  @default(false)
+  hidden      Boolean  @default(false)
+  updatedAt   DateTime @default(now()) @updatedAt
+  profile     Profile  @relation(fields: [profileId], references: [id], onDelete: Cascade)
+
+  @@unique([profileId, mediaType, tmdbId, season, episode])
+  @@index([profileId, updatedAt])
 }

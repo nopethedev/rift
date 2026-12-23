@@ -40,7 +40,7 @@ export const getAuth = cache(async (): Promise<AuthState | null> => {
   const token = (await cookies()).get(SESSION_COOKIE)?.value;
   if (!token) return null;
   const row = await db.session.findUnique({ where: { tokenHash: sha256(token) }, include: { user: true } });
-  if (!row || row.expiresAt < new Date() || row.user.disabled) return null;
+  if (!row || row.kind !== "web" || row.expiresAt < new Date() || row.user.disabled) return null; // app tokens are not browser cookies
   if (Date.now() - row.lastSeenAt.getTime() > 5 * 60_000) {
     db.session.update({ where: { id: row.id }, data: { lastSeenAt: new Date() } }).catch(() => {});
   }

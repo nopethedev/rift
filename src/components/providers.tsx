@@ -75,15 +75,16 @@ export function AppProviders({ children, onDemand = false }: { children: React.R
   }, [router]);
 
   // Keyed by the file it would resume: playing the title again (another episode, say) shows it again.
-  const goneKey = (i: CardItem) => `${i.localId}|${i.playFileId}|${i.progress?.position ?? ""}`;
+  const goneKey = (i: CardItem) => `${i.localId ?? `${i.type}-${i.tmdbId}`}|${i.playFileId}|${i.progress?.position ?? ""}`;
   const dismissed = useCallback((i: CardItem) => !!i.resumable && gone.has(goneKey(i)), [gone]);
   const dismiss = useCallback(async (i: CardItem) => {
-    if (!i.localId) return;
+    const which = i.localId ? { titleId: i.localId } : i.tmdbId ? { tmdbId: i.tmdbId, mediaType: i.type } : null;
+    if (!which) return;
     const key = goneKey(i);
     setGone((s) => new Set(s).add(key));
     setSheet(null);
     try {
-      await api("/api/progress", { method: "PATCH", body: { titleId: i.localId } });
+      await api("/api/progress", { method: "PATCH", body: which });
     } catch {
       setGone((s) => { const n = new Set(s); n.delete(key); return n; });
     }

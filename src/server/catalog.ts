@@ -81,48 +81,73 @@ export async function recentlyAdded(limit = 20): Promise<CardItem[]> {
 }
 
 /** Continue watching: unfinished items (and the next episode after a finished one), most recent first. A title the
- *  profile removed from the row stays out until it is played again. */
+ *  profile removed from the row stays out until it is played again. Includes what was watched in Rift Solo from its own
+ *  sources (ExternalProgress); for each title the latest thing watched, wherever, decides. */
 export async function continueWatching(profileId: string, limit = 20): Promise<CardItem[]> {
-  const rows = await db.watchProgress.findMany({
-    where: { profileId },
-    orderBy: { updatedAt: "desc" },
-    take: 200,
-    include: { mediaFile: { include: { episode: true, title: true } } },
-  });
+  const [rows, external] = await Promise.all([
+    db.watchProgress.findMany({
+      where: { profileId },
+      orderBy: { updatedAt: "desc" },
+      take: 200,
+      include: { mediaFile: { include: { episode: { include: { titleRef: true } }, title: true } } },
+    }),
+    db.externalProgress.findMany({ where: { profileId }, orderBy: { updatedAt: "desc" }, take: 100 }),
+  ]);
+  const events = [
+    ...rows.map((r) => ({ at: +r.updatedAt, local: r, ext: null })),
+    ...external.map((x) => ({ at: +x.updatedAt, local: null, ext: x })),
+  ].sort((a, b) => b.at - a.at);
+
   const out: CardItem[] = [];
-  const seenShows = new Set<string>();
-  for (const r of rows) {
+  const seen = new Set<string>();
+  const first = (key: string) => !seen.has(key) && !!seen.add(key);
+  for (const e of events) {
+    if (out.length >= limit) break;
+    if (e.ext) {
+      const x = e.ext;
+      if (!first(`${x.mediaType}-${x.tmdbId}`) || x.hidden || x.completed) continue;
+      out.push(await externalCard(x));
+      continue;
+    }
+    const r = e.local!;
     const f = r.mediaFile;
     if (f.status !== "ready") continue;
     if (f.episode) {
-      if (seenShows.has(f.episode.titleId)) continue;
-      seenShows.add(f.episode.titleId);
-      if (r.hidden) continue; // the latest thing watched decides for the whole show
-      const show = await db.title.findUnique({ where: { id: f.episode.titleId } });
-      if (!show) continue;
+      const show = f.episode.titleRef;
+      if (!first(show.tmdbId ? `tv-${show.tmdbId}` : show.id) || r.hidden) continue; // the latest thing watched decides for the whole show
       if (!r.completed) {
-        out.push(localToCard(show, { resumable: true, playFileId: f.id, progress: { position: r.positionSec, duration: r.durationSec }, subtitle: `S${f.episode.season}:E${f.episode.number}${f.episode.name ? " · " + f.episode.name : ""}` }));
+        out.push(localToCard(show, { resumable: true, playFileId: f.id, progress: { position: r.positionSec, duration: r.durationSec }, episode: { season: f.episode.season, number: f.episode.number }, subtitle: `S${f.episode.season}:E${f.episode.number}${f.episode.name ? " · " + f.episode.name : ""}` }));
       } else {
         const next = await nextEpisodeFile(f.episode.titleId, f.episode.season, f.episode.number);
-        if (next) out.push(localToCard(show, { resumable: true, playFileId: next.fileId, subtitle: next.label }));
+        if (next) out.push(localToCard(show, { resumable: true, playFileId: next.fileId, subtitle: next.label, episode: next.episode }));
       }
-    } else if (f.title && !r.completed && !r.hidden) {
+    } else if (f.title) {
+      if (!first(f.title.tmdbId ? `movie-${f.title.tmdbId}` : f.title.id) || r.completed || r.hidden) continue;
       out.push(localToCard(f.title, { resumable: true, playFileId: f.id, progress: { position: r.positionSec, duration: r.durationSec } }));
     }
-    if (out.length >= limit) break;
   }
   return out;
 }
 
+function externalCard(x: { tmdbId: number; mediaType: string; title: string; posterPath: string | null; season: number; episode: number; episodeName: string | null; positionSec: number; durationSec: number }): CardItem {
+  const tv = x.mediaType === "tv";
+  return {
+    key: `ext-${x.mediaType}-${x.tmdbId}`, tmdbId: x.tmdbId, localId: null, type: tv ? "tv" : "movie", title: x.title, posterPath: x.posterPath,
+    available: false, resumable: true, progress: { position: x.positionSec, duration: x.durationSec },
+    episode: tv ? { season: x.season, number: x.episode } : null,
+    subtitle: tv ? `S${x.season}:E${x.episode}${x.episodeName ? " · " + x.episodeName : ""}` : null,
+  };
+}
+
 /** The next playable episode after (season, number) in a show. */
-export async function nextEpisodeFile(titleId: string, season: number, number: number): Promise<{ fileId: string; label: string } | null> {
+export async function nextEpisodeFile(titleId: string, season: number, number: number): Promise<{ fileId: string; label: string; episode: { season: number; number: number } } | null> {
   const eps = await db.episode.findMany({
     where: { titleId, files: { some: { status: "ready" } } },
     orderBy: [{ season: "asc" }, { number: "asc" }],
     include: { files: { where: { status: "ready" }, take: 1, select: { id: true } } },
   });
   const next = eps.find((e) => e.season > season || (e.season === season && e.number > number));
-  return next ? { fileId: next.files[0].id, label: `S${next.season}:E${next.number}${next.name ? " · " + next.name : ""}` } : null;
+  return next ? { fileId: next.files[0].id, label: `S${next.season}:E${next.number}${next.name ? " · " + next.name : ""}`, episode: { season: next.season, number: next.number } } : null;
 }
 
 /** First playable episode of a show, resuming where this profile left off when possible. */

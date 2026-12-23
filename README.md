@@ -247,6 +247,15 @@ Details: the player reports what is playing on track change, pause, seek and eve
 ### Tests
 `npm test` builds its own throwaway SQLite database from `prisma/migrations` (no dev database or `.env` needed) and runs the matcher, queue logic, candidate signing, Spotify mappers and the worker pipeline (real FFmpeg, a synthetic engine: live-tail streaming, Range, de-duplication, preload cancel, cleanup, limits, eviction). With `yt-dlp` installed and `LAVALINK_JAR=/path/Lavalink.jar` (+ Java) the same suite also runs real yt-dlp and a real Lavalink node end to end (`worker/music/e2e.test.ts`). `scripts/e2e-music/` drives the whole stack in headless Chromium (`PARTS="part1-local part6-discover" scripts/e2e-music/run.sh` runs a subset; `part7-subtitles` runs when `WHISPER_MODEL_DIR` points at a Whisper model folder); `fake-catalog.mjs` stands in for Deezer / iTunes / Wikipedia so the feed, album art, artist pages and liked songs are tested without internet.
 
+## Rift Solo (phone, TV and desktop app)
+
+[Rift Solo](https://github.com/nopethedev/rift-solo) can sign in to this server: choose **My own Rift** in its sign-in, then enter the server address, a Rift username and password, and pick a profile.
+
+- **Music**: likes and playlists sync both ways with Rift Music, and songs that are in your library play from it.
+- **Watch** (Android and Android TV): Continue Watching and My List are shared with the website, and movies and episodes in your library play from it (direct play only, nothing is transcoded for the app).
+
+The app talks to `/v1/*` with its own token, which doesn't work on the website's API. Streams use signed links that expire after 8 hours; the signing key is created in `DATA_DIR/solo-link.key` (delete it to cancel every link). Accounts are still created by your admin, and resetting a password or disabling a user signs the app out too.
+
 ## Layout
 
 ```

@@ -21,6 +21,8 @@ export interface CardItem {
   progress?: { position: number; duration: number } | null;
   /** e.g. "S1:E3 · Pilot" for continue-watching rows. */
   subtitle?: string | null;
+  /** The episode a Continue Watching card resumes. */
+  episode?: { season: number; number: number } | null;
   /** The card is in the Continue Watching row and can be removed from it. */
   resumable?: boolean;
 }
