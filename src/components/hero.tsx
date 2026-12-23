@@ -85,8 +85,8 @@ export function Hero({ items, label = "Trending this week" }: { items: CardItem[
                 {play && (
                   <Link href={play} data-autofocus className="inline-flex items-center gap-2 rounded-full bg-white px-6 py-2.5 font-bold text-black transition hover:bg-white/85"><Play className="size-5 fill-black" /> Play</Link>
                 )}
-                <Link href={cardHref(it)} data-autofocus={play ? undefined : true} className={`inline-flex items-center gap-2 rounded-full px-5 py-2.5 font-bold transition ${play ? "bg-white/20 backdrop-blur hover:bg-white/30" : "bg-white text-black hover:bg-white/85"}`}><Info className="size-5" /> More info</Link>
-                <button onClick={() => toggleList(it)} aria-label={saved ? "Remove from My List" : "Add to My List"} className="flex size-11 items-center justify-center rounded-full bg-white/20 backdrop-blur transition hover:bg-white/30">
+                <Link href={cardHref(it)} data-autofocus={play ? undefined : true} className={`inline-flex items-center gap-2 rounded-full px-5 py-2.5 font-bold transition ${play ? "liquid" : "bg-white text-black hover:bg-white/85"}`}><Info className="size-5" /> More info</Link>
+                <button onClick={() => toggleList(it)} aria-label={saved ? "Remove from My List" : "Add to My List"} className="liquid flex size-11 items-center justify-center rounded-full transition">
                   {saved ? <Check className="size-5" /> : <Plus className="size-5" />}
                 </button>
               </div>
@@ -95,7 +95,7 @@ export function Hero({ items, label = "Trending this week" }: { items: CardItem[
         </div>
 
         <div className="pointer-events-none absolute right-3 top-3 md:bottom-6 md:right-6 md:top-auto">
-          <span className="flex items-center gap-1.5 rounded-md bg-black/60 px-2.5 py-1.5 text-xs font-semibold backdrop-blur">
+          <span className="liquid flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold">
             {it.available ? <><Library className="size-3.5 text-accent" /> In your library</> : <><TrendingUp className="size-3.5 text-accent" /> {label}</>}
           </span>
         </div>

@@ -92,3 +92,21 @@ html.tv [data-card]:focus-visible { box-shadow: 0 0 0 4px #fff, 0 22px 50px -8px
 /* Watch: a plain white frame for the selected card (no coloured glow), and no quick-action clutter on TVs. */
 [data-app="watch"] [data-card]:focus-visible, html.tv [data-app="watch"] [data-card]:focus-visible { box-shadow: 0 0 0 3px #fff, 0 18px 40px -8px rgba(0, 0, 0, 0.85); }
 html.tv [data-app="watch"] [data-card-actions] [data-optional] { display: none; }
+
+/*
+ * Liquid glass, for things that float over artwork: what's behind shows through, blurred and more saturated, with light
+ * catching the top edge. A utility so it can be switched per breakpoint (`max-md:liquid`).
+ */
+@utility liquid {
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.04) 42%, rgba(255, 255, 255, 0.02) 62%, rgba(255, 255, 255, 0.12)), rgba(22, 22, 28, 0.38);
+  -webkit-backdrop-filter: blur(16px) saturate(190%);
+  backdrop-filter: blur(16px) saturate(190%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), inset 0 -1px 0 rgba(255, 255, 255, 0.1), inset 0 0 16px rgba(255, 255, 255, 0.05), 0 12px 32px -14px rgba(0, 0, 0, 0.75);
+  &:is(a, button):hover { background-color: rgba(255, 255, 255, 0.16); }
+  /* TVs redraw blur too slowly for a smooth remote, and some people ask for solid surfaces: a flat tint instead. */
+  html.tv & { -webkit-backdrop-filter: none; backdrop-filter: none; background-color: rgba(34, 34, 40, 0.9); }
+  @media (prefers-reduced-transparency: reduce) { -webkit-backdrop-filter: none; backdrop-filter: none; background-color: rgba(34, 34, 40, 0.94); }
+}
+/* Menus carry small text, so they're a darker glass. */
+@utility liquid-menu { background-color: rgba(18, 18, 22, 0.8); }

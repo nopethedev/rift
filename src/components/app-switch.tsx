@@ -12,7 +12,7 @@ const APPS = [
 /** The Watch | Music switch in the middle of both top bars. Picking the other one swaps the whole interface. */
 export function AppSwitch({ active, className }: { active: AppId; className?: string }) {
   return (
-    <div role="group" aria-label="Switch between Watch and Music" className={clsx("flex shrink-0 rounded-full border border-white/10 bg-black/40 p-0.5 text-sm font-semibold backdrop-blur", className)}>
+    <div role="group" aria-label="Switch between Watch and Music" className={clsx("liquid flex shrink-0 rounded-full p-0.5 text-sm font-semibold", className)}>
       {APPS.map((a) => (
         <Link
           key={a.id} href={APP_HOME[a.id]} aria-current={a.id === active ? "true" : undefined} onClick={() => rememberApp(a.id)}

@@ -85,7 +85,7 @@ export const PosterCard = memo(function PosterCard({ item, className, inline = f
   const cardBox: React.CSSProperties = inline
     ? { width: expanded ? `calc(var(--cw) * ${WIDE})` : "var(--cw)", height: "calc(var(--cw) * 1.5)" }
     : { aspectRatio: "2 / 3" };
-  const round = "flex size-9 items-center justify-center rounded-full bg-black/60 backdrop-blur transition hover:bg-white hover:text-black";
+  const round = "liquid flex size-9 items-center justify-center rounded-full transition hover:!bg-white hover:text-black";
   const body = (
     <div
       className={clsx(

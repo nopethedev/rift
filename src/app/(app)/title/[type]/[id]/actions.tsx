@@ -33,11 +33,11 @@ export function TitleActions({ card, playHref, playLabel, trailerKey, stream }: 
   const saved = inList(card);
   const button = "flex min-w-18 flex-col items-center justify-center gap-1 rounded-2xl px-3 py-2 text-[11px] font-semibold leading-none transition md:min-w-0 md:flex-row md:gap-2 md:rounded-full md:py-3 md:text-base";
   const primary = `${button} bg-white text-black hover:bg-white/85 md:px-8`;
-  const secondary = `${button} hover:bg-white/10 md:bg-white/15 md:px-6 md:backdrop-blur md:hover:bg-white/25`;
+  const secondary = `${button} max-md:hover:bg-white/10 md:liquid md:px-6`;
   return (
     <>
       {/* Phones: one floating pill of icons with labels. Wider screens: ordinary buttons. */}
-      <div className="mx-auto flex w-fit max-w-full items-stretch justify-center gap-1 rounded-3xl border border-white/10 bg-black/55 p-1.5 shadow-2xl backdrop-blur-xl md:mx-0 md:w-auto md:flex-wrap md:items-center md:justify-start md:gap-3 md:border-0 md:bg-transparent md:p-0 md:shadow-none md:backdrop-blur-none">
+      <div className="max-md:liquid mx-auto flex w-fit max-w-full items-stretch justify-center gap-1 rounded-3xl p-1.5 md:mx-0 md:w-auto md:flex-wrap md:items-center md:justify-start md:gap-3 md:p-0">
         {playHref && (
           <Link href={playHref} data-autofocus className={primary}><Play className="size-5 fill-current" /> {playLabel}</Link>
         )}
@@ -78,7 +78,7 @@ export function TitleActions({ card, playHref, playLabel, trailerKey, stream }: 
 /** Phones: the page's own sections as a floating bar (in place of the app's tabs), like the streaming apps do. */
 export function TitleTabs({ sections }: { sections: { id: string; label: string }[] }) {
   return (
-    <nav aria-label="On this page" className="glass fixed inset-x-3 bottom-[max(0.6rem,env(safe-area-inset-bottom))] z-40 mx-auto flex max-w-md items-center justify-around rounded-full border border-white/10 p-1 text-sm font-semibold shadow-2xl md:hidden">
+    <nav aria-label="On this page" className="liquid fixed inset-x-3 bottom-[max(0.6rem,env(safe-area-inset-bottom))] z-40 mx-auto flex max-w-md items-center justify-around rounded-full p-1 text-sm font-semibold md:hidden">
       <Link href="/" aria-label="Home" className="rounded-full p-2.5 text-white/70"><Home className="size-5" /></Link>
       {sections.map((x) => (
         <button key={x.id} onClick={() => document.getElementById(x.id)?.scrollIntoView({ behavior: "smooth" })} className="rounded-full px-3 py-2.5 text-white/80 active:bg-white/15">{x.label}</button>

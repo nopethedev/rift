@@ -149,7 +149,7 @@ export default async function TitlePage({
             <h1 className="line-clamp-3 text-balance break-words text-4xl font-extrabold leading-[1.05] tracking-tight drop-shadow-lg md:text-6xl">{title}</h1>
             {genres.length > 0 && (
               <ul className="flex flex-wrap justify-center gap-1.5 md:justify-start">
-                {genres.slice(0, 4).map((g) => <li key={g} className="rounded-full border border-white/20 bg-black/30 px-2.5 py-1 text-xs text-white/85 backdrop-blur">{g}</li>)}
+                {genres.slice(0, 4).map((g) => <li key={g} className="liquid rounded-full px-2.5 py-1 text-xs text-white/90">{g}</li>)}
               </ul>
             )}
             <TitleActions card={card} playHref={playHref} playLabel={playLabel} trailerKey={trailerKey} resumeFraction={resume ? resume.position / (resume.duration || 1) : null} stream={isTv ? { season: seasonNumber ?? 1, episode: episodes[0]?.number ?? 1 } : undefined} />

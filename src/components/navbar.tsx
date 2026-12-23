@@ -50,16 +50,16 @@ export function Navbar({ profile, isAdmin }: { profile: { name: string; avatar: 
   return (
     <nav className={clsx(
       "fixed inset-x-0 top-0 z-40 flex h-16 items-center gap-2 pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] transition-colors duration-300 md:grid md:grid-cols-[1fr_auto_1fr] md:gap-4 lg:px-12",
-      solid ? "bg-bg/95 shadow-lg backdrop-blur" : "bg-gradient-to-b from-black/80 to-transparent",
+      solid ? "bg-gradient-to-b from-bg from-25% via-bg/80 to-transparent" : "bg-gradient-to-b from-black/80 to-transparent",
     )}>
       <div className="hidden justify-self-start md:block">{account}</div>
       <Link href="/" aria-label="Rift home" className={clsx("shrink-0 md:order-3 md:justify-self-end", searching && "hidden md:block")}><Logo /></Link>
 
       <div className={clsx("flex min-w-0 items-center justify-center gap-3 md:order-2", searching ? "flex-1" : "ml-auto md:ml-0")}>
         <AppSwitch active="stream" className={clsx(searching && "hidden lg:flex")} />
-        <div className={clsx("flex min-w-0 items-center gap-1", searching && "flex-1 md:flex-none")}>
-          <div className={clsx("flex items-center overflow-hidden rounded-full border transition-all", searching ? "min-w-0 flex-1 border-white/40 bg-black/60 md:w-80 md:flex-none" : "w-10 border-transparent")}>
-            <button data-search aria-label="Search" onClick={() => { setSearching(true); input.current?.focus(); }} className="flex size-10 shrink-0 items-center justify-center rounded-full hover:bg-white/10"><Search className="size-5" /></button>
+        <div className={clsx("liquid flex min-w-0 items-center gap-1 rounded-full p-0.5", searching && "flex-1 md:flex-none")}>
+          <div className={clsx("flex items-center overflow-hidden rounded-full border transition-all", searching ? "min-w-0 flex-1 border-white/30 bg-black/40 md:w-80 md:flex-none" : "w-9 border-transparent")}>
+            <button data-search aria-label="Search" onClick={() => { setSearching(true); input.current?.focus(); }} className="flex size-9 shrink-0 items-center justify-center rounded-full hover:bg-white/15"><Search className="size-5" /></button>
             {searching && (
               <>
                 <input ref={input} value={q} onChange={(e) => onSearch(e.target.value)} onBlur={() => !q && setSearching(false)} placeholder="Titles, people, genres" className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-white/40" />
@@ -70,7 +70,7 @@ export function Navbar({ profile, isAdmin }: { profile: { name: string; avatar: 
           <ul className={clsx("hidden items-center gap-1 text-sm font-semibold md:flex", searching && "md:hidden xl:flex")}>
             {LINKS.map((l) => (
               <li key={l.href}>
-                <Link href={l.href} aria-current={isOn(path, l.href) ? "page" : undefined} className={clsx("block whitespace-nowrap rounded-full px-3 py-2 transition lg:px-4", isOn(path, l.href) ? "bg-white/15 text-white" : "text-white/70 hover:text-white")}>{l.label}</Link>
+                <Link href={l.href} aria-current={isOn(path, l.href) ? "page" : undefined} className={clsx("block whitespace-nowrap rounded-full px-3 py-1.5 transition lg:px-4", isOn(path, l.href) ? "bg-white/20 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.3)]" : "text-white/75 hover:text-white")}>{l.label}</Link>
               </li>
             ))}
           </ul>
@@ -103,7 +103,7 @@ function AccountMenu({ profile, isAdmin }: { profile: { name: string; avatar: st
       {menu && (
         <>
           <div className="fixed inset-0 z-40" onClick={() => setMenu(false)} />
-          <div className="glass absolute right-0 z-50 mt-3 w-56 overflow-hidden rounded-xl border border-white/10 py-1.5 text-sm shadow-2xl md:left-0 md:right-auto">
+          <div className="liquid liquid-menu absolute right-0 z-50 mt-3 w-56 overflow-hidden rounded-2xl py-1.5 text-sm md:left-0 md:right-auto">
             <div className="flex items-center gap-3 border-b border-white/10 px-4 py-3"><Avatar avatar={profile.avatar} size={32} /><span className="truncate font-semibold">{profile.name}</span></div>
             <Link href="/apps" className="flex items-center gap-3 px-4 py-2.5 hover:bg-white/10"><LayoutGrid className="size-4" /> Switch app</Link>
             <Link href="/profiles" className="flex items-center gap-3 px-4 py-2.5 hover:bg-white/10"><Users className="size-4" /> Switch profile</Link>
@@ -126,11 +126,11 @@ export function MobileTabs() {
   const path = usePathname();
   if (path.startsWith("/title/")) return null;
   return (
-    <nav aria-label="Main" className="glass fixed inset-x-3 bottom-[max(0.6rem,env(safe-area-inset-bottom))] z-40 mx-auto grid max-w-md grid-cols-4 rounded-full border border-white/10 p-1 shadow-2xl md:hidden">
+    <nav aria-label="Main" className="liquid fixed inset-x-3 bottom-[max(0.6rem,env(safe-area-inset-bottom))] z-40 mx-auto grid max-w-md grid-cols-4 rounded-full p-1 md:hidden">
       {LINKS.map((l) => {
         const on = isOn(path, l.href);
         return (
-          <Link key={l.href} href={l.href} aria-current={on ? "page" : undefined} className={clsx("flex flex-col items-center gap-1 rounded-full px-2 py-1.5 text-[11px] leading-none transition", on ? "bg-white/10 font-semibold text-white" : "text-white/60")}>
+          <Link key={l.href} href={l.href} aria-current={on ? "page" : undefined} className={clsx("flex flex-col items-center gap-1 rounded-full px-2 py-1.5 text-[11px] leading-none transition", on ? "bg-white/20 font-semibold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.3)]" : "text-white/70")}>
             <l.icon className="size-5" strokeWidth={on ? 2.4 : 2} />
             {l.label}
           </Link>
