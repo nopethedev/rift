@@ -65,3 +65,15 @@ export function pickTrailer(videos?: { results?: { site: string; type: string; k
   const best = yt.find((v) => v.type === "Trailer" && v.official) ?? yt.find((v) => v.type === "Trailer") ?? yt.find((v) => v.type === "Teaser") ?? yt[0];
   return best?.key ?? null;
 }
+
+/** The title drawn in its own lettering (a transparent PNG), in the site's language or English. Null when TMDB has none. */
+export async function getLogo(type: "movie" | "tv", id: number): Promise<string | null> {
+  try {
+    const lang = (await getSettings()).tmdbLanguage.slice(0, 2);
+    const d = await tmdb<{ logos?: { file_path: string; iso_639_1: string | null }[] }>(`/${type}/${id}/images`, { include_image_language: [...new Set([lang, "en", "null"])].join(",") }, 24 * 60 * 60 * 1000);
+    const logos = (d.logos ?? []).filter((l) => l.file_path.endsWith(".png")); // best voted first
+    return (logos.find((l) => l.iso_639_1 === lang) ?? logos.find((l) => l.iso_639_1 === "en") ?? logos[0])?.file_path ?? null;
+  } catch {
+    return null;
+  }
+}

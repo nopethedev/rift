@@ -6,7 +6,7 @@ import { requireAppChoice } from "@/server/app-choice";
 import { db } from "@/server/db";
 import { tasteRows } from "@/server/taste";
 import { parseFavoriteGenres, sinceParam } from "@/lib/taste";
-import { tmdbConfigured } from "@/server/tmdb";
+import { getLogo, tmdbConfigured } from "@/server/tmdb";
 import { continueWatching, myList, recentlyAdded, recommendations, tmdbRow } from "@/server/catalog";
 import { Hero } from "@/components/hero";
 import { Row, RowSkeleton } from "@/components/row";
@@ -19,6 +19,8 @@ async function safe<T>(p: Promise<T>, fallback: T): Promise<T> {
   try { return await p; } catch { return fallback; }
 }
 
+const withLogos = (items: CardItem[]) => Promise.all(items.map(async (c) => ({ ...c, logoPath: c.tmdbId ? await getLogo(c.type, c.tmdbId) : null })));
+
 async function HeroSection({ kids, local }: { kids: boolean; local: Promise<CardItem[]> }) {
   const trending = kids
     ? await safe(tmdbRow("/discover/movie", { with_genres: "16|10751", sort_by: "popularity.desc", "certification.lte": "PG", certification_country: "US" }, "movie"), [])
@@ -29,9 +31,9 @@ async function HeroSection({ kids, local }: { kids: boolean; local: Promise<Card
   if (!items.length) {
     const l = (await local).filter((c) => c.backdropPath).slice(0, 5);
     if (!l.length) return <div className="h-24" />;
-    return <Hero items={l} />;
+    return <Hero items={await withLogos(l)} />;
   }
-  return <Hero items={items} />;
+  return <Hero items={await withLogos(items)} />;
 }
 
 async function AsyncRow({ title, load, href }: { title: string; load: Promise<CardItem[]>; href?: string }) {

@@ -7,6 +7,7 @@ import { type CardItem, tmdbImg } from "@/lib/types";
 import { cardHref, playHref } from "@/lib/links";
 import { Badge } from "./ui";
 import { useApp } from "./providers";
+import { TitleArt } from "./title-art";
 
 /** Cinematic hero banner rotating through featured titles. */
 export function Hero({ items }: { items: CardItem[] }) {
@@ -46,7 +47,9 @@ export function Hero({ items }: { items: CardItem[] }) {
               {it.rating ? <span className="text-sm font-semibold text-emerald-400">{Math.round(it.rating * 10)}% match</span> : null}
               {it.year ? <span className="text-sm text-white/70">{it.year}</span> : null}
             </div>
-            <h1 className="line-clamp-3 text-balance break-words text-3xl font-extrabold leading-tight tracking-tight drop-shadow-lg sm:text-5xl lg:text-6xl">{it.title}</h1>
+            <h1 className="line-clamp-3 text-balance break-words text-3xl font-extrabold leading-tight tracking-tight drop-shadow-lg sm:text-5xl lg:text-6xl">
+              <TitleArt title={it.title} logoPath={it.logoPath} className="h-24 w-full max-w-[16rem] sm:h-36 sm:max-w-md lg:h-44 lg:max-w-lg">{it.title}</TitleArt>
+            </h1>
             {it.overview && <p className="line-clamp-3 max-w-xl text-sm text-white/85 drop-shadow sm:text-base">{it.overview}</p>}
             <div className="flex flex-wrap items-center gap-3 pt-1">
               {play && (

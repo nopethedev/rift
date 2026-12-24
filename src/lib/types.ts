@@ -12,6 +12,8 @@ export interface CardItem {
   year?: number | null;
   posterPath?: string | null;
   backdropPath?: string | null;
+  /** The title's logo, where it was looked up (the home banner). */
+  logoPath?: string | null;
   overview?: string | null;
   rating?: number | null;
   /** True when at least one playable file exists locally. */

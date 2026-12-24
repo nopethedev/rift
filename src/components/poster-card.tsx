@@ -9,6 +9,7 @@ import { useApp } from "./providers";
 import { Badge, ProgressBar } from "./ui";
 import { shouldMountTrailer, trailerEmbedUrl } from "@/lib/trailer-policy";
 import { useDetails } from "./use-details";
+import { TitleArt } from "./title-art";
 import { useInView, usePageVisible, useTrailerEnv } from "./use-trailer";
 
 const HOVER_DELAY_MS = 700;
@@ -138,7 +139,9 @@ export const PosterCard = memo(function PosterCard({ item, className, inline = f
               {!item.available && !play && onDemand && <span className="inline-flex items-center gap-1 rounded-full bg-black/40 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-violet-200"><Zap className="size-3" /> Stream</span>}
               <Link href={cardHref(item)} aria-label="More info" className="ml-auto flex size-9 items-center justify-center rounded-full border border-white/40 bg-black/30 transition hover:border-white hover:bg-white/15"><ChevronDown className="size-4" /></Link>
             </div>
-            <p className="line-clamp-1 text-sm font-semibold drop-shadow">{item.title}</p>
+            <TitleArt title={item.title} logoPath={d?.logoPath} className="h-14 w-3/4">
+              <p className="line-clamp-1 text-sm font-semibold drop-shadow">{item.title}</p>
+            </TitleArt>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-white/80">
               {d?.rating ? <span className="font-semibold text-emerald-400">{Math.round(d.rating * 10)}% match</span> : null}
               {d?.certification && <Badge>{d.certification}</Badge>}

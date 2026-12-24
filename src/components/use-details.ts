@@ -4,7 +4,7 @@ import type { CardItem } from "@/lib/types";
 
 export interface Details {
   year: number | null; runtime: number | null; seasons: number | null; rating: number | null; certification: string | null;
-  genres: string[]; overview: string; trailerKey: string | null; backdropPath: string | null; available: boolean; playFileId: string | null;
+  genres: string[]; overview: string; trailerKey: string | null; backdropPath: string | null; logoPath: string | null; available: boolean; playFileId: string | null;
 }
 
 const cache = new Map<string, Details | null>();

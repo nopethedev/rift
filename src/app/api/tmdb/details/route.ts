@@ -1,6 +1,6 @@
 import { db } from "@/server/db";
 import { route, HttpError } from "@/server/api";
-import { getMovie, getTv, pickTrailer, TmdbError } from "@/server/tmdb";
+import { getLogo, getMovie, getTv, pickTrailer, TmdbError } from "@/server/tmdb";
 import { showPlayTarget } from "@/server/catalog";
 
 /** Lightweight details for hover previews. */
@@ -44,6 +44,7 @@ export const GET = route("profile", async ({ req, profile }) => {
     overview: d.overview,
     trailerKey: pickTrailer(d.videos),
     backdropPath: d.backdrop_path,
+    logoPath: await getLogo(type, id),
     available: !!playFileId,
     playFileId,
     playLabel: label,

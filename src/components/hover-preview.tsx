@@ -8,6 +8,7 @@ import { Badge } from "./ui";
 import { useApp } from "./providers";
 import { isLowPowerDevice, trailerEmbedUrl } from "@/lib/trailer-policy";
 import { useDetails } from "./use-details";
+import { TitleArt } from "./title-art";
 import { usePageVisible, useTrailerEnv } from "./use-trailer";
 import { cardHref, playHref } from "@/lib/links";
 
@@ -80,7 +81,9 @@ export function PreviewSheet({ item, onClose }: { item: CardItem; onClose: () =>
               )}
             <Link href={cardHref(item)} aria-label="More info" className="ml-auto flex size-9 items-center justify-center rounded-full border border-white/30 transition hover:border-white hover:bg-white/10"><ChevronDown className="size-4" /></Link>
           </div>
-          <p className="line-clamp-1 text-sm font-semibold">{item.title}</p>
+          <TitleArt title={item.title} logoPath={d?.logoPath} className="h-14 w-3/4">
+            <p className="line-clamp-1 text-sm font-semibold">{item.title}</p>
+          </TitleArt>
           <div className="flex flex-wrap items-center gap-2 text-xs text-white/70">
             {d?.rating ? <span className="font-semibold text-emerald-400">{Math.round(d.rating * 10)}% match</span> : null}
             {d?.certification && <Badge>{d.certification}</Badge>}

@@ -3,11 +3,12 @@ import Link from "next/link";
 import { Download, Library, Play, Settings2, Zap } from "lucide-react";
 import { db } from "@/server/db";
 import { requireProfile } from "@/server/auth";
-import { getMovie, getTv, getSeason, getRecommendations, pickTrailer, tmdbConfigured } from "@/server/tmdb";
+import { getMovie, getTv, getSeason, getRecommendations, getLogo, pickTrailer, tmdbConfigured } from "@/server/tmdb";
 import { annotateAvailability, showPlayTarget, tmdbToCard } from "@/server/catalog";
 import { type CardItem, fmtDuration, tmdbImg } from "@/lib/types";
 import { Badge, ProgressBar } from "@/components/ui";
 import { Row } from "@/components/row";
+import { TitleArt } from "@/components/title-art";
 import { OnDemandEpisode, TitleActions } from "./actions";
 
 export const dynamic = "force-dynamic";
@@ -48,6 +49,7 @@ export default async function TitlePage({
   const configured = await tmdbConfigured();
   let d: any = null;
   if (configured) d = await (isTv ? getTv(tmdbId) : getMovie(tmdbId)).catch(() => null);
+  const logoPath = configured ? await getLogo(isTv ? "tv" : "movie", tmdbId) : null;
   if (!d && !local) notFound();
 
   const title: string = d ? (isTv ? d.name : d.title) : local!.title;
@@ -131,7 +133,9 @@ export default async function TitlePage({
               {playHref ? <Badge tone="accent"><Library className="size-3" /> In your library</Badge> : <Badge>Not in your library</Badge>}
               <Badge>{isTv ? "Series" : "Movie"}</Badge>
             </div>
-            <h1 className="text-4xl font-extrabold tracking-tight drop-shadow-lg sm:text-6xl">{title}</h1>
+            <h1 className="text-4xl font-extrabold tracking-tight drop-shadow-lg sm:text-6xl">
+              <TitleArt title={title} logoPath={logoPath} className="h-24 w-full max-w-[18rem] sm:h-40 sm:max-w-lg">{title}</TitleArt>
+            </h1>
             <div className="flex flex-wrap items-center gap-3 text-sm text-white/80">
               {rating ? <span className="font-semibold text-emerald-400">{Math.round(rating * 10)}% match</span> : null}
               {date && <span>{date.slice(0, 4)}</span>}
